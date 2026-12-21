@@ -96,6 +96,7 @@ public:
     std::vector<float> eval_logits_for_test(std::span<const uint32_t> prompt_ids, bool run_codi);
 
 private:
+    friend struct CapiBridge;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     explicit Engine(std::unique_ptr<Impl> impl);

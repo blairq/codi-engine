@@ -4,7 +4,7 @@ Motor de inferencia independiente, determinista y saturador de ancho de banda de
 
 ## Arquitectura
 
-- `include/codi/format.hpp`: Contrato binario POD inmutable v1 (`.codi` / `.bacodi`, secciones alineadas a `4096 B`, tensores a `256 B`).
+- `include/codi/format.hpp`: Contrato binario POD inmutable v1 (`.codi` / `.bacodi`, secciones alineadas a `16384 B`, tensores a `256 B`).
 - `include/codi/engine.hpp`: API pública C++20 (`codi::Engine`: carga `mmap`, `prefill`, `step_codi`, `decode`, `hibernate`/`wake`, métricas `TurnStats`).
 - `python/codi_dev/`: Modo `development` y oráculo numérico de referencia (`format_io.py`, `hadamard.py`, `quant.py`, `oracle.py`, `exporter.py`).
 - `tests/`: Suite de verificación de paridad binaria C++20 vs Python, round-trip de cuantización y validación end-to-end de invariancia Hadamard + CODI `K=4`.

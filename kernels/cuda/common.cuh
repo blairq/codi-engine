@@ -1,0 +1,192 @@
+// kernels/cuda/common.cuh — Primitivas CUDA/PTX comunes y declaraciones de los 6 super-kernels
+#pragma once
+
+#include "codi/format.hpp"
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace codi::cuda_kernels {
+
+inline constexpr int kQsaNumSplits = 16;
+
+#ifdef __CUDACC__
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ float warp_reduce_max(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x * sigmoid_f32(x);
+}
+
+__device__ __forceinline__ float softplus_f32(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+// Fast Walsh-Hadamard Transform normalizada (/sqrt(N)) in-place en shared memory para N potencia de 2.
+// Requiere __syncthreads() seguro (todos los hilos del bloque participan).
+__device__ __forceinline__ void fwht_smem_norm(float* smem, int n, int tid, int bdim) {
+    for (int len = 1; len < n; len <<= 1) {
+        int step = len << 1;
+        for (int idx = tid; idx < (n >> 1); idx += bdim) {
+            int blk = idx / len;
+            int off = idx % len;
+            int i0 = blk * step + off;
+            int i1 = i0 + len;
+            float a = smem[i0];
+            float b = smem[i1];
+            smem[i0] = a + b;
+            smem[i1] = a - b;
+        }
+        __syncthreads();
+    }
+    float inv_sqrt_n = rsqrtf(static_cast<float>(n));
+    for (int i = tid; i < n; i += bdim) {
+        smem[i] *= inv_sqrt_n;
+    }
+    __syncthreads();
+}
+
+#endif // __CUDACC__
+
+// 1) Super-Kernel GEMV + RMSNorm + Embed Lookup
+void launch_embed_lookup(
+    const void* embed_w,
+    codi::fmt::Dtype embed_dtype,
+    const uint32_t* d_token_id,
+    float* d_out_x,
+    int hidden_size,
+    cudaStream_t stream);
+
+void launch_rmsnorm(
+    const float* d_x,
+    const float* d_weight_or_null,
+    float* d_out,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+void launch_gemv(
+    const float* d_x,
+    const void* d_w,
+    const __half* d_scales_or_null,
+    const float* d_bias_or_null,
+    float* d_y,
+    int out_f,
+    int in_f,
+    codi::fmt::Dtype dtype,
+    bool add_residual,
+    cudaStream_t stream);
+
+// 2) Super-Kernel GDN Fusionado (conv1d + SiLU + Delta FP32 + RMSNormGated SiLU(z) + H_out)
+void launch_gdn_fused(
+    const float* d_qkvz,
+    const float* d_ab,
+    const float* d_conv_w,
+    const float* d_conv_b_or_null,
+    const float* d_A_log,
+    const float* d_dt_bias,
+    const float* d_norm_w,
+    float* d_conv_state,
+    float* d_conv_out_scratch,
+    float* d_recurrent_state,
+    float* d_out_rot,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int conv_kernel,
+    int had_out_block,
+    float rms_norm_eps,
+    cudaStream_t stream);
+
+// 3) Super-Kernel QSA Prep + Write KV (q/k norm + mRoPE parcial + H_D + KV INT8/FP32)
+void launch_qsa_prep_write(
+    const float* d_qkvg,
+    const float* d_q_norm_w,
+    const float* d_k_norm_w,
+    const int32_t* d_cur_pos,
+    float* d_q_work,
+    float* d_gate_out_or_null,
+    void* d_k_cache,
+    __half* d_k_scales_or_null,
+    void* d_v_cache,
+    __half* d_v_scales_or_null,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool attn_output_gate,
+    int rotary_dim,
+    float rope_theta,
+    float rms_norm_eps,
+    bool kv_int8,
+    cudaStream_t stream);
+
+// 4) Super-Kernel QSA Decode Split-K + Reduce + Gate + Hadamard
+void launch_qsa_decode_and_reduce(
+    const float* d_q_work,
+    const float* d_gate_or_null,
+    const void* d_k_cache,
+    const __half* d_k_scales_or_null,
+    const void* d_v_cache,
+    const __half* d_v_scales_or_null,
+    const int32_t* d_cur_pos,
+    float* d_part_o,
+    float* d_part_ml,
+    float* d_attn_out,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int had_o_block,
+    bool kv_int8,
+    cudaStream_t stream);
+
+// 5) Super-Kernel MLP SwiGLU + Hadamard H512/H_blk
+void launch_mlp_swiglu_had(
+    const float* d_gate_up,
+    float* d_mlp_act,
+    int intermediate_size,
+    int had_down_block,
+    cudaStream_t stream);
+
+// 6) Super-Kernel Puente CODI Kronecker + Incremento cur_pos + Argmax Determinista
+void launch_codi_bridge(
+    float* d_x_res,
+    const float* d_h_outer_or_null,
+    const float* d_gamma_final,
+    int32_t* d_cur_pos,
+    int hidden_size,
+    int h_outer_dim,
+    float rms_norm_eps,
+    bool is_rotated,
+    cudaStream_t stream);
+
+void launch_increment_pos(int32_t* d_cur_pos, cudaStream_t stream);
+
+void launch_argmax_deterministic(
+    const float* d_logits,
+    const uint32_t* d_act_to_orig_or_null,
+    float* d_block_vals,
+    uint32_t* d_block_idxs,
+    uint32_t* d_out_token_id,
+    int vocab_size,
+    cudaStream_t stream);
+
+} // namespace codi::cuda_kernels

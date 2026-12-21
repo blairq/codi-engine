@@ -9,7 +9,7 @@ namespace codi::fmt {
 
 inline constexpr uint8_t  MAGIC[4]       = {'C', 'O', 'D', 'I'};
 inline constexpr uint32_t FORMAT_VERSION = 1;
-inline constexpr uint64_t PAGE_ALIGN     = 4096;
+inline constexpr uint64_t PAGE_ALIGN     = 16384; // 16 KB (Apple Silicon MTLDevice zero-copy + Linux 4 KB compatible)
 inline constexpr uint64_t TENSOR_ALIGN   = 256;
 inline constexpr uint64_t NO_SCALE_IDX   = UINT64_MAX;
 

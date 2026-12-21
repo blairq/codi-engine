@@ -65,6 +65,20 @@ PROFILES: dict[str, dict[str, Any]] = {
         "sensitive_layers": set(),
         "kv_int8": True,
     },
+    "w4_lm8_g32": {
+        # Perfil ganador medido en v10-codi-es: W4_SYM_G32 + actorder en capas,
+        # lm_head podado en W8_SYM_PC, in_proj_a/b en W16_FP16, KV INT8 H256
+        "mlp": Dtype.W4_SYM_G32,
+        "gdn_qkvz": Dtype.W4_SYM_G32,
+        "gdn_ab": Dtype.W16_FP16,
+        "gdn_out": Dtype.W4_SYM_G32,
+        "attn_qkvg": Dtype.W4_SYM_G32,
+        "attn_o": Dtype.W4_SYM_G32,
+        "lm_head": Dtype.W8_SYM_PC,
+        "embed": Dtype.FP16,
+        "sensitive_layers": set(),
+        "kv_int8": True,
+    },
     "w4_smart_mix": {
         # Precisión mixta quirúrgica:
         # - MLPs y GDN principales en W4_SYM_G64

@@ -16,7 +16,7 @@ import xxhash
 
 MAGIC = b"CODI"
 FORMAT_VERSION = 1
-PAGE_ALIGN = 4096
+PAGE_ALIGN = 16384  # 16 KB (Apple Silicon zero-copy + Linux 4 KB compatible)
 TENSOR_ALIGN = 256
 NO_SCALE_IDX = (1 << 64) - 1
 
