@@ -1,0 +1,28 @@
+# Build & CMake
+build/
+dist/
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+test_format_parity_bin
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Model artifacts & large binaries
+*.bacodi
+*.codi
+*.bin
+*.npy
+*.safetensors
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
