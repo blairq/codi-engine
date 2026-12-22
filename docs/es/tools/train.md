@@ -1,0 +1,273 @@
+# Guía de Entrenamiento e Instrumentación del Tool Tree
+
+> Idioma: **Español** | [English Version](../../en/tools/train.md) | [Documentación Completa (ES)](../README.md) | [Arquitectura (EN)](../../en/architecture.md) | [Hugging Face Hub (EN)](../../en/huggingface-hub.md)
+
+Esta guía explica paso a paso cómo estructurar el corpus JSONL, diseñar e instrumentar un **Tool Tree jerárquico** (1..4 niveles), entrenar adaptadores modulares **`.toolpack`** (`CODITP01`), calibrar routers **`MlpRouterTree`** (`CODIRT01`), recalibrar localmente una sub-rama sin tocar el resto del árbol y publicar releases versionados en Hugging Face Hub mediante [`tools/train/codi_train.py`](../../../tools/train/codi_train.py).
+
+---
+
+## 1. Formato del Corpus JSONL (Sin `<tools>` ni System Prompt por Defecto)
+
+`codi-engine` hornea el conocimiento de las herramientas directamente en los pesos modulares LoRA en lugar de inyectar miles de tokens `<tools>` en cada prompt. Por defecto, [`tools/train/dataset.py`](../../../tools/train/dataset.py) elimina los bloques `<tools>...</tools>` cuando `--bake-tools` está activo y **no inyecta ningún system prompt por defecto** (`DEFAULT_SHORT_SYSTEM = ""`).
+
+El cargador soporta de forma transparente dos formatos JSONL (incluso mezclados en un mismo archivo):
+
+### Formato A — `prompt` / `completion`
+
+```json
+{"prompt": "<|im_start|>user\nAgendá una reunión de arquitectura mañana a las 10:00 con Lucía<|im_end|>\n<|im_start|>assistant\n", "completion": "<tool_call>\n<function=calendar_create_event>\n<parameter=title>Reunión de arquitectura</parameter>\n<parameter=date>mañana</parameter>\n<parameter=time>10:00</parameter>\n<parameter=attendees>Lucía</parameter>\n</function>\n</tool_call><|im_end|>", "kind": "tool"}
+{"prompt": "<|im_start|>user\nExplicá la diferencia entre TCP y UDP en dos oraciones.<|im_end|>\n<|im_start|>assistant\n", "completion": "TCP está orientado a conexión y garantiza entrega ordenada y confiable. UDP es sin conexión y prioriza menor latencia sobre confiabilidad.<|im_end|>", "kind": "prose"}
+```
+
+### Formato B — OpenAI `messages`
+
+```json
+{"messages": [{"role": "user", "content": "Creá una rama llamada feat/auth desde main"}, {"role": "assistant", "content": "<tool_call>\n<function=git_create_branch>\n<parameter=name>feat/auth</parameter>\n<parameter=base>main</parameter>\n</function>\n</tool_call>"}], "kind": "tool"}
+```
+
+- Valores de `kind`: `"tool"`, `"prose"` u `"other"` (si se omite, se infiere automáticamente a partir de `<tool_call>` / `<function=`).
+- Campo opcional `"think"` (o prefijo `<think>...</think>`): se utiliza como traza docente en entrenamiento monolítico CODI (`codi_train.py train --codi-steps K`).
+- **Dataset multi-rama para el router (`router`):** cada fila agrega el campo `"branch"` con valor `"prose"`, `"<nombre_rama>"` o compuesto `"<rama_a>+<rama_b>"`:
+
+```json
+{"prompt": "<|im_start|>user\n¿Cuál es la capital de Japón?<|im_end|>\n<|im_start|>assistant\n", "branch": "prose"}
+{"prompt": "<|im_start|>user\nSilenciá las notificaciones de audio<|im_end|>\n<|im_start|>assistant\n", "branch": "audio"}
+{"prompt": "<|im_start|>user\nListá los pull requests abiertos en el repo api<|im_end|>\n<|im_start|>assistant\n", "branch": "devops/git"}
+{"prompt": "<|im_start|>user\nSilenciá el audio y agendá una daily a las 9<|im_end|>\n<|im_start|>assistant\n", "branch": "audio+calendar"}
+```
+
+Inspeccioná cualquier corpus antes de entrenar:
+
+```bash
+python3 tools/train/codi_train.py inspect \
+  --data ./data/calendar/ \
+  --tokenizer Qwen/Qwen3.5-4B \
+  --bake-tools
+```
+
+---
+
+## 2. Cómo Diseñar e Instrumentar el Árbol de Herramientas (1..4 Niveles)
+
+Un Tool Tree bien diseñado mantiene cada hoja acotada (idealmente 5–30 herramientas afines) y separa limpiamente **prosa**, **derivación** y **clarificación por falta de datos**:
+
+```text
+Raíz (Nivel 1 — root.codirouter, parent="")
+├── clase 0: prose                  <-- NO es un .toolpack (0 LoRA, base congelada a 242,3 tok/s)
+├── escalation                      <-- Rama hermana Nivel 1 (derivación a modelo mayor / flujo externo)
+├── audio                           <-- Rama Nivel 1 (o nodo padre de audio/*)
+│   ├── audio/mixer                 <-- Hoja Nivel 2 (--parent audio --tree-depth 2)
+│   └── audio/dsp                   <-- Hoja Nivel 2 (--parent audio --tree-depth 2)
+├── calendar                        <-- Hoja Nivel 1 (incluye casos falta_dato propios de calendar)
+└── devops                          <-- Nodo padre Nivel 1 (devops.codirouter, parent="devops")
+    ├── devops/git                  <-- Hoja Nivel 2 (--parent devops --tree-depth 2)
+    └── devops/k8s                  <-- Nodo padre Nivel 2 (devops_k8s.codirouter)
+        └── devops/k8s/logs         <-- Hoja Nivel 3 (--parent devops/k8s --tree-depth 3)
+```
+
+### Tres Reglas Clave de Instrumentación
+
+1. **Nivel 1 raíz — Prosa es siempre `clase 0` (`0` LoRA):**
+   - Nunca entrenes un `.toolpack` para conversación general.
+   - Incluí ejemplos variados de prosa (`"branch": "prose"`) en el dataset del router raíz y pasá `--negatives ./prose_negatives.jsonl` al entrenar cada rama para calibrar con precisión su sonda binaria y prototipo negativo.
+2. **Nivel 1 — Derivación / Escalamiento como rama hermana dedicada:**
+   - Cuando un pedido requiere derivar a un modelo más grande o a un flujo externo mediante una llamada estructurada (p. ej. `<function=escalate_request>`), entrenalo como una rama propia de Nivel 1 (`--branch escalation`).
+   - Así compite limpiamente contra las ramas de dominio en el router raíz (y puede usarse como fallback ante baja confianza cuando no es prosa).
+3. **Hojas — `falta_dato` / Clarificación adentro de cada hoja `.toolpack`:**
+   - Saber si falta un parámetro obligatorio (por ejemplo, fecha/hora en `calendar_create_event`, o rama destino en `git_merge`) depende de las entidades y el esquema de **esa** rama específica.
+   - Incluí entre `10 %` y `20 %` de ejemplos `falta_dato` dentro del corpus de cada hoja `.toolpack` (ya sea mediante una herramienta estructurada `<function=request_clarification>` o una pregunta breve y directa), evitando que el modelo adivine parámetros inexistentes o caiga erróneamente en prosa.
+
+---
+
+## 3. Selección del Perfil `.toolpack`
+
+El formato `.toolpack` es disperso y almacena únicamente los pares `(layer_idx, target_id)` del perfil seleccionado (`Qwen3.5-4B`, 32 capas):
+
+| Perfil `.toolpack` | Capas activas | Proyecciones (`LoraTargetId`) | Tamaño FP16 (`r=8`) | Tamaño FP16 (`r=16`) | Cuándo usarlo |
+|---|---|---|---:|---:|---|
+| `toolpack_lite` | `16..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `4,50 MiB` | `9,00 MiB` | Hojas chicas (1–8 tools), despliegues CPU / edge |
+| **`toolpack_std`** *(default)* | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/V/O`, `MLP_DOWN` | **`7,34 MiB`** | **`14,69 MiB`** | Mejor balance general calidad / tamaño / velocidad |
+| **`toolpack_rich`** | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/K/V/O`, `MLP_GATE/UP/DOWN` | `13,34 MiB` | **`26,69 MiB`** | Ramas densas (10–30+ tools) o esquemas complejos |
+| `toolpack_all_mid` | `0..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `9,00 MiB` | `18,00 MiB` | Dominios con sintaxis muy distinta al modelo base |
+| `toolpack_full` | `0..31` | Las 10 proyecciones principales (`0..9`) | `29,06 MiB` | `58,13 MiB` | Macro-ramas de 50+ herramientas |
+
+> **Por qué la mitad superior (`16..31`) es el estándar:** las capas `0..15` extraen la semántica compartida durante `prefill + K pasos CODI` en el modelo base congelado, mientras las capas `16..31` gobiernan la elección de herramienta, extracción de argumentos y sintaxis `<tool_call>`, reduciendo el archivo a la mitad y minimizando interferencia en composición `top-2`.
+
+---
+
+## 4. Comandos Exactos del Pipeline (`codi_train.py`)
+
+### Paso 1 — `prepare-base`: Preparar el Modelo Base Congelado (`.bacodi`)
+
+Se ejecuta **una sola vez** por linaje de modelo base. Exporta un `.bacodi` limpio (`0` `<tools>`, `0` system prompt por defecto, vocabulario amplio de `49.152` tokens protegiendo bytes, etiquetas XML y puntuación JSON, rotación Hadamard `Q_res` en `FP64`) junto con `base_meta.json` (`base_fingerprint_sha256`):
+
+```bash
+python3 tools/train/codi_train.py prepare-base \
+  --base Qwen/Qwen3.5-4B \
+  --output ./runs/base \
+  --model-prefix base \
+  --profiles w4_lm8_g32,e8_mlp_w3_gdn \
+  --vocab-max 49152 \
+  --codi-steps 4 \
+  --vocab-corpus ./data/all_domains_sample.jsonl \
+  --device cuda:0
+```
+
+### Paso 2 — `toolpack`: Entrenar y Exportar Ramas Modulares
+
+Durante el entrenamiento, `prefill + K pasos CODI` corren bajo `model.disable_adapter(), torch.no_grad()` y el gradiente fluye **solo** por `commit_steps = 1` + tokens de salida. Al exportar, las matrices LoRA se pre-rotan en `FP64` al espacio `Q_res`, se balancean por norma de Frobenius a `FP16`, se verifica paridad `< 2e-3` y se empaqueta el Trie propio (`Sección 4`) y el prototipo de router (`Sección 1B`):
+
+```bash
+# Rama hoja Nivel 1: calendar (incluye casos falta_dato propios)
+python3 tools/train/codi_train.py toolpack \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --branch calendar \
+  --description "Eventos de calendario, recordatorios y disponibilidad" \
+  --data ./data/calendar/ \
+  --negatives ./data/prose_negatives.jsonl \
+  --output ./runs/toolpacks/calendar.toolpack \
+  --profile toolpack_std \
+  --lora-r 16 --lora-alpha 16 \
+  --epochs 4 --lr 3e-4 --batch-size 8 --micro-batch 1 \
+  --commit-steps 1 --device cuda:0
+
+# Rama dedicada Nivel 1: derivación / escalamiento
+python3 tools/train/codi_train.py toolpack \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --branch escalation \
+  --description "Derivación de consultas complejas a modelo externo" \
+  --data ./data/escalation/ \
+  --negatives ./data/prose_negatives.jsonl \
+  --output ./runs/toolpacks/escalation.toolpack \
+  --profile toolpack_lite \
+  --lora-r 16 --lora-alpha 16 \
+  --epochs 3 --device cuda:0
+
+# Sub-rama jerárquica Nivel 2: devops/git (con --parent devops)
+python3 tools/train/codi_train.py toolpack \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --branch devops/git \
+  --parent devops \
+  --tree-depth 2 \
+  --description "Ramas Git, commits, diffs y pull requests" \
+  --data ./data/devops_git/ \
+  --negatives ./data/prose_negatives.jsonl \
+  --output ./runs/toolpacks/devops_git.toolpack \
+  --profile toolpack_std \
+  --lora-r 16 --lora-alpha 16 \
+  --epochs 4 --device cuda:0
+```
+
+### Paso 3 — `router`: Calibrar el Routing Conjunto sobre $z_{K-1}$ (~10 s)
+
+Calibra el router sobre los estados latentes post-CODI $z_{K-1}$ del modelo base congelado **sin re-entrenar ningún LoRA**:
+
+```bash
+python3 tools/train/codi_train.py router \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --toolpacks ./runs/toolpacks \
+  --data ./data/val_multibranch.jsonl \
+  --prose-threshold 0.50 \
+  --multi-branch-tau 0.45 \
+  --multi-branch-ratio 0.65 \
+  --device cuda:0
+```
+
+Para árboles densos (8+ ramas), exportá un router MLP de 2 capas `CODIRT01` (`~2,5 MiB`) por nodo padre con `write_codirouter()` en [`tools/train/toolpack_io.py`](../../../tools/train/toolpack_io.py) (eleva la precisión OOD de 8 ramas de `61,2 %` lineal a `85,3 %` con MLP).
+
+### Paso 4 — `manifest` y `publish-hf`: Generar Manifiesto y Publicar en Hugging Face Hub
+
+`codi_train.py manifest` inspecciona los binarios `.bacodi`, `.toolpack` y `.codirouter` mediante [`python/codi_runtime/hub.py`](../../../python/codi_runtime/hub.py), genera el archivo `codi-manifest.json` (`~2 KB`, `codi_hub_manifest_v1`) junto con la Model Card estándar `README.md`, y `publish-hf` publica todo en 1 solo repositorio de Hugging Face Hub creando los tags nativos del bundle (`v1.0.0`) y por rama (`tp/<branch>-v1`). Ver [docs/en/huggingface-hub.md](../../en/huggingface-hub.md) para el esquema completo y los endpoints `/v1/hub/install`.
+
+```bash
+# Generar codi-manifest.json (~2 KB) + Model Card README.md (preparando archivos en ./release)
+python3 tools/train/codi_train.py manifest \
+  --bacodi ./runs/base \
+  --toolpacks ./runs/toolpacks \
+  --routers ./runs/routers \
+  --output-dir ./release \
+  --stage-files \
+  --repo-id org/qwen3.5-4b-codi-tooltree \
+  --version v1.0.0 \
+  --base Qwen/Qwen3.5-4B \
+  --language en,es \
+  --notes "Release inicial del Tool Tree"
+
+# Publicar release completo en 1 solo repositorio de Hugging Face Hub (tags v1.0.0 + tp/<branch>-v1)
+python3 tools/train/codi_train.py publish-hf \
+  --output-dir ./release \
+  --repo-id org/qwen3.5-4b-codi-tooltree \
+  --version v1.0.0 \
+  --tag-toolpacks \
+  --commit-message "Release inicial v1.0.0"
+```
+
+---
+
+## 5. Recalibración Local de una Sola Sub-Rama
+
+Una ventaja central de `MlpRouterTree` es la **iteración localizada**. Si actualizás las herramientas de `devops/git` o agregás una nueva hija `devops/ci` debajo de `devops`:
+
+1. **Re-entrená ÚNICAMENTE la hoja afectada** (`devops_git.toolpack` o `devops_ci.toolpack`) contra el mismo `.bacodi` base congelado (`~5–10 min`). El resto de los `.toolpack` no se modifica.
+2. **Recalibrá ÚNICAMENTE el router del padre `devops`** (`routers/devops.codirouter`, `parent="devops"`) usando solo los ejemplos de las hijas `devops/*` (`~10 s`). Ni `root.codirouter` ni las ramas hermanas (`audio`, `calendar`, `escalation`) necesitan re-entrenarse.
+3. **Actualizá en caliente** con `POST /v1/toolpacks/load` y publicá un tag individual (`tp/devops-git-v2`) en Hugging Face Hub **sin duplicar la base de `2,26 GiB`** gracias a la deduplicación por contenido de Git LFS:
+
+```bash
+# 1. Re-entrenar solo devops/git
+python3 tools/train/codi_train.py toolpack \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --branch devops/git --parent devops --tree-depth 2 \
+  --data ./data/devops_git_v2/ \
+  --output ./runs/toolpacks/devops_git.toolpack \
+  --profile toolpack_std --lora-r 16 --epochs 4
+
+# 2. Recalibrar solo el sub-grupo de devops
+python3 tools/train/codi_train.py router \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --toolpacks ./runs/toolpacks/devops_git.toolpack,./runs/toolpacks/devops_k8s.toolpack \
+  --data ./data/val_devops_subbranch.jsonl
+
+# 3. Actualizar incrementalmente el manifiesto y publicar + etiquetar solo la rama (tp/devops-git-v2)
+python3 tools/train/codi_train.py publish-hf \
+  --toolpacks ./runs/toolpacks/devops_git.toolpack \
+  --routers ./runs/routers/devops.codirouter \
+  --output-dir ./release --stage-files \
+  --repo-id org/qwen3.5-4b-codi-tooltree \
+  --version v1.0.1 --tag-toolpacks \
+  --notes "Actualizacion devops/git v2 + router devops recalibrado"
+```
+
+---
+
+## 6. Pipeline Monolítico SFT / CODI (`inspect`, `train`, `export`, `all`)
+
+Si necesitás un único archivo `.bacodi` fusionado sin hot-plug modular, `codi_train.py` mantiene el flujo monolítico completo:
+
+```bash
+# Flujo completo: inspect -> train (CODI K=4 con BPTT) -> export (.bacodi w4 + e8)
+python3 tools/train/codi_train.py all \
+  --config tools/train/example_config.json \
+  --data ./data/corpus_monolitico/ \
+  --output ./runs/monolitico \
+  --codi-steps 4 --bake-tools --fsdp
+```
+
+---
+
+## Verificación y Evaluación
+
+Tras entrenar el árbol, validá la precisión de routing, la exactitud de funciones por rama y la preservación de prosa con [`tools/eval_tooltree_detailed.py`](../../../tools/eval_tooltree_detailed.py):
+
+```bash
+python3 tools/eval_tooltree_detailed.py \
+  --model ./runs/base/base-w4_lm8_g32.bacodi \
+  --toolpacks-dir ./runs/toolpacks \
+  --router ./runs/routers/root.codirouter \
+  --data ./data/val_multibranch.jsonl
+```

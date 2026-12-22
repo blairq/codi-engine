@@ -26,9 +26,12 @@ if str(_PY_ROOT) not in sys.path:
     sys.path.insert(0, str(_PY_ROOT))
 
 from codi_runtime import (  # noqa: E402
+    CodiHubClient,
     CodiRuntime,
     ContinuousBatchScheduler,
     PrometheusMetrics,
+    check_manifest_compatibility,
+    inspect_bacodi,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -53,7 +56,35 @@ class CodiHTTPServer(ThreadingHTTPServer):
         self.created_ts = int(time.time())
         self.toolpacks_dir: Path | None = None
         self.known_toolpacks: dict[str, dict[str, Any]] = {}  # abs_path -> {name, path, file_bytes}
+        self.hub_client = CodiHubClient()
+        self._engine_compat_cache: dict[str, Any] | None = None
         super().__init__(server_address, CodiRequestHandler)
+
+    def get_engine_compat_info(self) -> dict[str, Any]:
+        """Build compatibility dict for validating codi-manifest.json against the loaded engine."""
+        if self._engine_compat_cache is not None:
+            return dict(self._engine_compat_cache)
+        hw = self.runtime.hardware_info()
+        info: dict[str, Any] = {
+            "hidden_size": int(hw.get("hidden_size") or 0),
+            "num_layers": int(hw.get("num_layers") or 0),
+        }
+        model_path = getattr(self.runtime, "model_path", None)
+        if not hw.get("mock") and model_path and Path(model_path).is_file():
+            try:
+                binfo = inspect_bacodi(model_path, verify_sha256=False)
+                info.update(
+                    {
+                        "arch": binfo.get("arch"),
+                        "is_rotated": binfo.get("is_rotated"),
+                        "sign_seed": binfo.get("sign_seed"),
+                        "base_fingerprint_sha256": binfo.get("base_fingerprint_sha256"),
+                    }
+                )
+            except Exception:
+                pass
+        self._engine_compat_cache = info
+        return dict(info)
 
     def register_toolpack_path(self, path: str | Path, branch_name: str | None = None) -> None:
         p = Path(path).expanduser().resolve()
@@ -333,6 +364,18 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._handle_toolpack_load()
             return
 
+        if route == "/v1/hub/inspect":
+            if not self._check_auth():
+                return
+            self._handle_hub_inspect()
+            return
+
+        if route == "/v1/hub/install":
+            if not self._check_auth():
+                return
+            self._handle_hub_install()
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
 
     def do_DELETE(self) -> None:
@@ -392,6 +435,121 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             return
         self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
         self._send_json(HTTPStatus.OK, {"status": "loaded", "toolpack": info.to_dict()})
+
+    def _handle_hub_inspect(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        repo_id = body.get("repo_id")
+        if not isinstance(repo_id, str) or not repo_id.strip():
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "'repo_id' must be a non-empty Hugging Face repository ID"}},
+            )
+            return
+        revision = str(body.get("revision") or "main").strip() or "main"
+        token = body.get("token")
+        try:
+            manifest = self.server.hub_client.fetch_manifest(repo_id.strip(), revision=revision, token=token)
+        except ImportError as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"message": str(exc)}})
+            return
+        except FileNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
+            return
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": {"message": str(exc)}})
+            return
+
+        eng_info = self.server.get_engine_compat_info()
+        compatible, reasons = check_manifest_compatibility(manifest, engine_info=eng_info)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "repo_id": repo_id.strip(),
+                "revision": revision,
+                "compatible": compatible,
+                "reasons": reasons,
+                "engine_compat": manifest.get("engine_compat") or {},
+                "releases": manifest.get("releases") or {},
+                "toolpacks": manifest.get("toolpacks") or {},
+                "routers": manifest.get("routers") or {},
+            },
+        )
+
+    def _handle_hub_install(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        repo_id = body.get("repo_id")
+        branch = body.get("branch")
+        if not isinstance(repo_id, str) or not repo_id.strip():
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "'repo_id' must be a non-empty Hugging Face repository ID"}},
+            )
+            return
+        if not isinstance(branch, str) or not branch.strip():
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "'branch' must be a non-empty toolpack branch name"}},
+            )
+            return
+
+        version = str(body.get("version") or "latest").strip() or "latest"
+        revision = str(body.get("revision") or "main").strip() or "main"
+        load_now = bool(body.get("load", False))
+        token = body.get("token")
+        eng_info = self.server.get_engine_compat_info()
+
+        try:
+            tp_path = self.server.hub_client.download_toolpack(
+                repo_id.strip(),
+                branch.strip(),
+                version=version,
+                token=token,
+                revision=revision,
+                engine_info=eng_info,
+            )
+        except ImportError as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"message": str(exc)}})
+            return
+        except (KeyError, FileNotFoundError) as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": {"message": str(exc)}})
+            return
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": {"message": str(exc)}})
+            return
+
+        self.server.register_toolpack_path(tp_path, branch_name=branch.strip())
+        loaded_info = None
+        if load_now:
+            try:
+                loaded_info = self.server.runtime.load_toolpack(tp_path)
+                self.server.register_toolpack_path(tp_path, branch_name=loaded_info.branch_name)
+                self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": {"message": str(exc)}})
+                return
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
+                return
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "status": "loaded" if load_now else "installed",
+                "repo_id": repo_id.strip(),
+                "branch": branch.strip(),
+                "version": version,
+                "path": str(tp_path.resolve()),
+                "loaded": load_now,
+                "toolpack": loaded_info.to_dict() if loaded_info is not None else None,
+            },
+        )
 
     def _handle_chat_completions(self) -> None:
         body = self._read_json_body()

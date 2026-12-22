@@ -9,6 +9,8 @@ Subcommands:
   prepare-base  Prepare & export a clean frozen base .bacodi ready for hot-plug .toolpacks.
   toolpack      Train & export a modular .toolpack (CODITP01) LoRA branch + Trie + router.
   router        Calibrate the joint Tool Tree router across installed .toolpacks (~10s).
+  manifest      Generate/merge codi-manifest.json + HF Model Card README.md for a single HF repo.
+  publish-hf    Generate/update manifest + Model Card and publish/tag to Hugging Face Hub.
   all           Run inspect -> train -> export (and -> mtp only with --with-mtp).
 
 All subcommands accept `--config path/to/config.json`; explicit CLI flags always
@@ -18,14 +20,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _p in (str(ROOT), str(ROOT / "python")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+from codi_runtime.hub import (
+    MANIFEST_FILENAME,
+    CodiHubClient,
+    build_codi_manifest,
+    build_hf_model_card,
+)
 from tools.train.dataset import inspect_corpus
 from tools.train.exporter_bacodi import ExportConfig, export_bacodi_profiles
 from tools.train.prepare_base import PrepareBaseConfig, prepare_base_model
@@ -148,6 +158,59 @@ def _add_mtp_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mtp-system-prompt", default=None, help="Generic system prompt used for prose extraction.")
 
 
+def _add_hub_manifest_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--config", default=None, help="Path to JSON config file.")
+    p.add_argument(
+        "--bacodi",
+        dest="bacodi_paths",
+        action="append",
+        default=None,
+        help="Path to .bacodi file or directory (repeatable or comma-separated).",
+    )
+    p.add_argument(
+        "--toolpacks",
+        dest="toolpacks_paths",
+        action="append",
+        default=None,
+        help="Directory or .toolpack file(s) (repeatable or comma-separated).",
+    )
+    p.add_argument(
+        "--routers",
+        dest="routers_paths",
+        action="append",
+        default=None,
+        help="Optional directory or .codirouter file(s) (repeatable or comma-separated).",
+    )
+    p.add_argument(
+        "--output-dir",
+        "--output",
+        dest="output_dir",
+        default=None,
+        help="Target directory where codi-manifest.json and README.md are written.",
+    )
+    p.add_argument("--version", dest="release_version", default=None, help="Release version tag (default: v1.0.0).")
+    p.add_argument("--revision", default=None, help="Git revision recorded in manifest (default: main for manifest, --version for publish-hf).")
+    p.add_argument("--repo-id", dest="repo_id", default=None, help="Hugging Face repo ID (e.g. org/my-codi-model).")
+    p.add_argument("--base", "--base-model", dest="base_model", default=None, help="Upstream base model ID (default: Qwen/Qwen3.5-4B).")
+    p.add_argument("--language", default=None, help="Language code(s) for manifest & Model Card (default: en).")
+    p.add_argument("--license", dest="license_id", default=None, help="SPDX license identifier for HF Model Card (default: apache-2.0).")
+    p.add_argument("--description", default=None, help="Short human-readable description for HF Model Card.")
+    p.add_argument("--notes", default=None, help="Release notes stored in codi-manifest.json.")
+    p.add_argument("--base-profile", dest="base_profile", default=None, help="Default base profile for this release (auto if omitted).")
+    p.add_argument(
+        "--existing-manifest",
+        dest="existing_manifest",
+        default=None,
+        help="Existing codi-manifest.json to merge with (defaults to <output-dir>/codi-manifest.json if present).",
+    )
+    p.add_argument(
+        "--stage-files",
+        action="store_true",
+        help="Copy artifacts outside --output-dir into <output-dir>/{base,toolpacks,routers} before generating manifest.",
+    )
+    p.add_argument("--skip-readme", action="store_true", help="Do not generate/overwrite README.md Model Card.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="codi_train.py",
@@ -197,7 +260,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prepare & export a clean frozen base .bacodi (0 <tools>, 0 default system prompt) for .toolpack branches.",
     )
     p_pb.add_argument("--config", default=None, help="Path to JSON config file.")
-    p_pb.add_argument("--base", dest="base_model", default=None, help="Base HF model ID or local path.")
+    p_pb.add_argument("--base", dest="base_model", default=None, help="Base HF model ID or local path (default: Qwen/Qwen3.5-4B).")
     p_pb.add_argument("--output", dest="output_dir", default=None, help="Output directory for base .bacodi and base_meta.json.")
     p_pb.add_argument("--model-prefix", default=None, help="Filename prefix for base .bacodi files (default: base).")
     p_pb.add_argument("--profiles", default=None, help="Comma-separated .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).")
@@ -213,38 +276,63 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export without system prefix snapshot (default: True).",
     )
     p_pb.add_argument("--rotate-hadamard", action=argparse.BooleanOptionalAction, default=None, help="Apply FP64 Hadamard rotation (default: True).")
-    p_pb.add_argument("--n-calib", type=int, default=None, help="Number of calibration texts for rotated Hessians.")
+    p_pb.add_argument("--sign-seed", type=int, default=None, help="Deterministic Hadamard sign seed (default: 20260924).")
+    p_pb.add_argument("--had-down-block", type=int, default=None, help="Hadamard block size for MLP down_proj (default: 512).")
+    p_pb.add_argument("--had-o-block", type=int, default=None, help="Hadamard block size for attention o_proj (default: 256).")
+    p_pb.add_argument("--had-out-block", type=int, default=None, help="Hadamard block size for GDN out_proj (default: 128).")
+    p_pb.add_argument("--n-calib", type=int, default=None, help="Number of calibration texts for rotated Hessians (default: 12).")
+    p_pb.add_argument("--pretune-epochs", type=float, default=None, help="Epochs for optional neutral CODI pre-tuning (default: 1.0).")
+    p_pb.add_argument("--pretune-lr", type=float, default=None, help="Peak LR for optional neutral CODI pre-tuning (default: 1e-4).")
+    p_pb.add_argument("--pretune-lora-r", type=int, default=None, help="LoRA rank for optional neutral CODI pre-tuning (default: 16).")
+    p_pb.add_argument("--pretune-batch-size", type=int, default=None, help="Effective batch size for optional pre-tuning (default: 8).")
+    p_pb.add_argument("--pretune-micro-batch", type=int, default=None, help="Micro-batch size for optional pre-tuning (default: 2).")
+    p_pb.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
+    p_pb.add_argument("--seed", type=int, default=None, help="Random seed (default: 7).")
     p_pb.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
 
     # toolpack
+    _tp_profile_choices = sorted(TOOLPACK_PROFILES)
     p_tp = sub.add_parser(
         "toolpack",
         help="Train & export a single modular .toolpack (CODITP01) LoRA branch + Trie + router.",
     )
     p_tp.add_argument("--config", default=None, help="Path to JSON config file.")
-    p_tp.add_argument("--base", dest="base_model", default=None, help="Frozen base HF model ID or base_merged/ path.")
+    p_tp.add_argument("--base", dest="base_model", default=None, help="Frozen base HF model ID or base_merged/ path (default: Qwen/Qwen3.5-4B).")
     p_tp.add_argument("--bacodi", dest="bacodi_path", default=None, help="Path to frozen base .bacodi file.")
     p_tp.add_argument("--branch", dest="branch_name", default=None, help="Unique branch name (e.g. calendar, devops/git).")
-    p_tp.add_argument("--parent", dest="parent_branch", default=None, help="Optional parent branch name for hierarchical levels 2..4.")
+    p_tp.add_argument("--parent", dest="parent_branch", default=None, help="Optional parent branch name for hierarchical levels 2..4 (default: '').")
     p_tp.add_argument("--description", default=None, help="Short branch description stored in metadata JSON.")
     p_tp.add_argument("--data", dest="data_path", default=None, help="Branch JSONL corpus file or directory.")
     p_tp.add_argument("--negatives", dest="negatives_path", default=None, help="Optional prose/negative JSONL corpus.")
     p_tp.add_argument("--output", dest="output_path", default=None, help="Output .toolpack file path.")
-    p_tp.add_argument("--profile", choices=sorted(TOOLPACK_PROFILES), default=None, help="Layer/projection profile (default: toolpack_std).")
-    p_tp.add_argument("--lora-r", type=int, default=None, help="LoRA rank r (default: 8).")
-    p_tp.add_argument("--lora-alpha", type=float, default=None, help="LoRA alpha (default: 8.0).")
+    p_tp.add_argument(
+        "--profile",
+        choices=_tp_profile_choices,
+        default=None,
+        help=(
+            f"Layer/projection profile (default: toolpack_std; choices: {', '.join(_tp_profile_choices)}). "
+            "Use toolpack_rich for upper-half GDN+Attn+MLP gate/up/down coverage."
+        ),
+    )
+    p_tp.add_argument("--lora-r", type=int, default=None, help="LoRA rank r (default: 16).")
+    p_tp.add_argument("--lora-alpha", type=float, default=None, help="LoRA alpha (default: 16.0).")
     p_tp.add_argument("--lora-dropout", type=float, default=None, help="LoRA dropout (default: 0.05).")
-    p_tp.add_argument("--epochs", type=float, default=None, help="Training epochs (default: 3.0).")
+    p_tp.add_argument("--epochs", type=float, default=None, help="Training epochs (default: 4.0).")
     p_tp.add_argument("--lr", type=float, default=None, help="Peak learning rate (default: 3e-4).")
     p_tp.add_argument("--batch-size", type=int, default=None, help="Effective batch size (default: 8).")
-    p_tp.add_argument("--micro-batch", type=int, default=None, help="Micro-batch size (default: 2).")
-    p_tp.add_argument("--commit-steps", type=int, default=None, help="Post-routing CODI commit steps with LoRA (default: 1).")
+    p_tp.add_argument("--micro-batch", type=int, default=None, help="Micro-batch size (default: 1).")
+    p_tp.add_argument("--grad-clip", type=float, default=None, help="Max L2 gradient norm (default: 1.0).")
+    p_tp.add_argument("--commit-steps", type=int, default=None, help="Post-routing CODI commit steps with LoRA enabled (default: 1).")
     p_tp.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
-    p_tp.add_argument("--function-weight", type=float, default=None, help="Loss multiplier for tool examples (default: 4.0).")
+    p_tp.add_argument("--function-weight", type=float, default=None, help="Loss multiplier for <function=...> tokens (default: 4.0).")
+    p_tp.add_argument("--param-weight", type=float, default=None, help="Loss multiplier for <parameter=...> tokens (default: 2.5).")
+    p_tp.add_argument("--per-example-norm", action=argparse.BooleanOptionalAction, default=None, help="Normalize token weights per example (default: True).")
+    p_tp.add_argument("--neg-mix-ratio", type=float, default=None, help="Fraction of negative/prose examples mixed into training (default: 0.12).")
     p_tp.add_argument("--max-steps", type=int, default=None, help="Stop after N steps (0 = full epochs).")
-    p_tp.add_argument("--tree-depth", type=int, default=None, help="Tree depth 1..4 (default: 1).")
+    p_tp.add_argument("--tree-depth", type=int, default=None, help="Hierarchical Tool Tree depth 1..4 (default: 1).")
     p_tp.add_argument("--priority", type=int, default=None, help="Deterministic tie-break priority (default: 0).")
-    p_tp.add_argument("--seed", type=int, default=None, help="Random seed.")
+    p_tp.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
+    p_tp.add_argument("--seed", type=int, default=None, help="Random seed (default: 7).")
     p_tp.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
 
     # router
@@ -253,16 +341,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Calibrate the joint Tool Tree router across installed .toolpacks (~10s, no LoRA retraining).",
     )
     p_rt.add_argument("--config", default=None, help="Path to JSON config file.")
-    p_rt.add_argument("--base", dest="base_model", default=None, help="Frozen base HF model ID or base_merged/ path.")
+    p_rt.add_argument("--base", dest="base_model", default=None, help="Frozen base HF model ID or base_merged/ path (default: Qwen/Qwen3.5-4B).")
     p_rt.add_argument("--bacodi", dest="bacodi_path", default=None, help="Path to frozen base .bacodi file.")
     p_rt.add_argument("--toolpacks", default=None, help="Directory or comma-separated list of .toolpack files.")
     p_rt.add_argument("--data", dest="data_path", default=None, help="Multi-branch labeled JSONL file (`branch`: prose | <name> | <a+b>).")
     p_rt.add_argument("--l2-reg", type=float, default=None, help="L2 regularization strength (default: 0.01).")
+    p_rt.add_argument("--max-iter", type=int, default=None, help="Maximum L-BFGS iterations for calibration (default: 200).")
     p_rt.add_argument("--prose-threshold", type=float, default=None, help="Prose cutoff threshold (default: 0.50).")
     p_rt.add_argument("--multi-branch-tau", type=float, default=None, help="Minimum score for 2nd branch in top-2 (default: 0.45).")
     p_rt.add_argument("--multi-branch-ratio", type=float, default=None, help="Minimum q2/q1 ratio for top-2 (default: 0.65).")
     p_rt.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
+    p_rt.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
     p_rt.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
+
+    # manifest
+    p_man = sub.add_parser(
+        "manifest",
+        help="Generate or incrementally merge codi-manifest.json + HF Model Card README.md for a single HF repo.",
+    )
+    _add_hub_manifest_args(p_man)
+
+    # publish-hf
+    p_pub = sub.add_parser(
+        "publish-hf",
+        help="Generate/update codi-manifest.json + README.md and publish + tag to Hugging Face Hub.",
+    )
+    _add_hub_manifest_args(p_pub)
+    p_pub.add_argument("--local-dir", dest="local_dir", default=None, help="Alias for --output-dir (staged repo directory to upload).")
+    p_pub.add_argument("--token", default=None, help="Hugging Face API token (defaults to HF_TOKEN / cached login).")
+    p_pub.add_argument("--private", action=argparse.BooleanOptionalAction, default=True, help="Create repo as private if it does not exist (default: True).")
+    p_pub.add_argument("--create-repo", action=argparse.BooleanOptionalAction, default=True, help="Create HF repo if missing (default: True).")
+    p_pub.add_argument("--tag-toolpacks", action=argparse.BooleanOptionalAction, default=True, help="Create native per-toolpack Git tags tp/<branch>-<ver> (default: True).")
+    p_pub.add_argument("--commit-message", default=None, help="Custom HF commit message.")
+    p_pub.add_argument("--dry-run", action="store_true", help="Generate manifest/README and print planned upload + tags without contacting HF Hub.")
 
     # all
     p_all = sub.add_parser("all", help="Run full pipeline: inspect -> train -> export (and -> mtp with --with-mtp).")
@@ -413,6 +524,183 @@ def _build_router_config(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> 
     return RouterTrainConfig(**merged)
 
 
+def _flatten_path_list(val: Any) -> list[str]:
+    if not val:
+        return []
+    raw_items = [val] if isinstance(val, (str, Path)) else list(val)
+    out: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def _stage_artifact_paths(paths: list[str], dest_subdir: Path, suffix: str) -> list[Path]:
+    dest_subdir.mkdir(parents=True, exist_ok=True)
+    staged: list[Path] = []
+    for raw in paths:
+        p = Path(raw).expanduser()
+        files = sorted(p.rglob(f"*{suffix}")) if p.is_dir() else [p]
+        for f in files:
+            if not f.is_file():
+                continue
+            target = dest_subdir / f.name
+            if f.resolve() != target.resolve():
+                shutil.copy2(f, target)
+            staged.append(target)
+    return staged
+
+
+def _run_manifest_build(
+    args: argparse.Namespace,
+    cfg_dict: dict[str, Any],
+    *,
+    default_revision: str,
+) -> tuple[Path, dict[str, Any], str]:
+    defaults: dict[str, Any] = {
+        "bacodi_paths": [],
+        "toolpacks_paths": [],
+        "routers_paths": [],
+        "output_dir": "",
+        "release_version": "v1.0.0",
+        "revision": "",
+        "repo_id": "",
+        "base_model": "Qwen/Qwen3.5-4B",
+        "language": "en",
+        "license_id": "apache-2.0",
+        "description": "",
+        "notes": "",
+        "base_profile": None,
+        "existing_manifest": None,
+    }
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    if not cli_overrides.get("output_dir") and getattr(args, "local_dir", None):
+        cli_overrides["output_dir"] = args.local_dir
+    merged = merge_config_and_cli(cfg_dict, "hub", cli_overrides, defaults)
+
+    out_dir_str = merged["output_dir"]
+    if not out_dir_str:
+        raise SystemExit(f"{args.command}: missing --output-dir (or output_dir in --config)")
+    out_dir = Path(out_dir_str).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bacodi_list = _flatten_path_list(merged["bacodi_paths"])
+    tp_list = _flatten_path_list(merged["toolpacks_paths"])
+    rt_list = _flatten_path_list(merged["routers_paths"])
+    release_version = str(merged["release_version"] or "v1.0.0")
+    revision = str(merged["revision"] or default_revision or "main")
+    repo_id = str(merged["repo_id"] or out_dir.name)
+
+    existing_path: Optional[Path] = None
+    if merged["existing_manifest"]:
+        existing_path = Path(merged["existing_manifest"]).expanduser()
+    elif (out_dir / MANIFEST_FILENAME).is_file():
+        existing_path = out_dir / MANIFEST_FILENAME
+
+    # If publishing an already-staged directory without re-passing --bacodi/--toolpacks, reuse manifest
+    if not bacodi_list and not tp_list and not rt_list:
+        if existing_path and existing_path.is_file():
+            manifest = json.loads(existing_path.read_text(encoding="utf-8"))
+            return out_dir, manifest, repo_id
+        raise SystemExit(
+            f"{args.command}: specify at least --bacodi or --toolpacks (or point --output-dir to a directory with {MANIFEST_FILENAME})"
+        )
+
+    if getattr(args, "stage_files", False):
+        if bacodi_list:
+            bacodi_list = [str(p) for p in _stage_artifact_paths(bacodi_list, out_dir / "base", ".bacodi")]
+        if tp_list:
+            tp_list = [str(p) for p in _stage_artifact_paths(tp_list, out_dir / "toolpacks", ".toolpack")]
+        if rt_list:
+            rt_list = [str(p) for p in _stage_artifact_paths(rt_list, out_dir / "routers", ".codirouter")]
+
+    manifest = build_codi_manifest(
+        base_bacodi=bacodi_list or None,
+        toolpacks_dir=tp_list or None,
+        routers_dir=rt_list or None,
+        release_version=release_version,
+        revision=revision,
+        base_model=str(merged["base_model"]),
+        language=str(merged["language"]),
+        existing_manifest=existing_path,
+        notes=str(merged["notes"] or ""),
+        base_profile=merged["base_profile"],
+        repo_root=out_dir,
+        license_id=str(merged["license_id"] or "apache-2.0"),
+    )
+
+    manifest_out = out_dir / MANIFEST_FILENAME
+    manifest_out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"[manifest] Wrote {manifest_out} (release={release_version}, revision={revision})", flush=True)
+
+    if not getattr(args, "skip_readme", False):
+        card = build_hf_model_card(
+            manifest,
+            repo_id=repo_id,
+            description=str(merged["description"] or ""),
+        )
+        readme_out = out_dir / "README.md"
+        readme_out.write_text(card, encoding="utf-8")
+        print(f"[manifest] Wrote {readme_out} (HF Model Card for {repo_id})", flush=True)
+
+    return out_dir, manifest, repo_id
+
+
+def _cmd_manifest(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
+    _run_manifest_build(args, cfg_dict, default_revision="main")
+    return 0
+
+
+def _cmd_publish_hf(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
+    release_version = str(getattr(args, "release_version", None) or (cfg_dict.get("hub") or {}).get("release_version") or "v1.0.0")
+    out_dir, manifest, repo_id = _run_manifest_build(args, cfg_dict, default_revision=release_version)
+    if not (getattr(args, "repo_id", None) or (cfg_dict.get("hub") or {}).get("repo_id")):
+        raise SystemExit("publish-hf: missing --repo-id (e.g. user/my-codi-model)")
+
+    rel_entry = (manifest.get("releases") or {}).get(release_version) or (manifest.get("releases") or {}).get("latest") or {}
+    tp_tags: dict[str, str] | list[str] = (
+        dict(rel_entry.get("toolpacks") or {}) if getattr(args, "tag_toolpacks", True) else []
+    )
+    planned_tags = ([release_version] if release_version != "main" else []) + [
+        f"tp/{b}-{v}" for b, v in sorted((tp_tags if isinstance(tp_tags, dict) else {}).items())
+    ]
+
+    if getattr(args, "dry_run", False):
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "repo_id": repo_id,
+                    "local_dir": str(out_dir),
+                    "release_version": release_version,
+                    "private": bool(args.private),
+                    "create_repo": bool(args.create_repo),
+                    "planned_tags": planned_tags,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            flush=True,
+        )
+        return 0
+
+    client = CodiHubClient(token=getattr(args, "token", None))
+    res = client.publish_to_hf(
+        repo_id=repo_id,
+        local_dir=out_dir,
+        release_version=release_version,
+        toolpack_tags=tp_tags,
+        create_repo=bool(args.create_repo),
+        private=bool(args.private),
+        token=getattr(args, "token", None),
+        commit_message=getattr(args, "commit_message", None),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -451,6 +739,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rcfg = _build_router_config(args, cfg_dict)
         train_router(rcfg)
         return 0
+
+    if args.command == "manifest":
+        return _cmd_manifest(args, cfg_dict)
+
+    if args.command == "publish-hf":
+        return _cmd_publish_hf(args, cfg_dict)
 
     if args.command == "all":
         tcfg = _build_train_config(args, cfg_dict)

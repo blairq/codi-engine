@@ -69,7 +69,7 @@ La secuencia canónica por turno es:
 
 En `python/codi_dev/hadamard.py` (`rotate_qwen35_model`), la rotación ortogonal global del flujo residual para `Qwen3.5-4B` ($D = 2560 = 20 \times 128$) es:
 
-$$Q_{\text{res}} = \operatorname{diag}(s)\,(H_{20} \otimes H_{128}), \qquad s \in \{+1,-1\}^{2560}\;(\text{seed}=20260924)$$
+$$Q_{\text{res}} = \mathrm{diag}(s)\,(H_{20} \otimes H_{128}), \qquad s \in \{+1,-1\}^{2560}\;(\text{seed}=20260924)$$
 
 Aunque $H_{20}$ (Paley) **no es simétrica** ($H_{20}^T \neq H_{20}$), $Q_{\text{res}}$ es estrictamente ortogonal:
 
@@ -80,18 +80,18 @@ En notación vector-columna (consistente con `F.linear(x, W)` donde $W \in \math
 - Las normas RMS del residual (`input_layernorm`, `post_attention_layernorm`) fueron absorbidas en los pesos base y fijadas en identidad (`in_norm_w == nullptr`, `post_norm_w == nullptr`). Para Qwen3.5, la escala efectiva absorbida es:
   $$g_{\text{in}} = \mathbf{1} + w_{\text{input\_layernorm}}, \qquad g_{\text{mlp}} = \mathbf{1} + w_{\text{post\_attention\_layernorm}}$$
 - Dado que la norma euclidiana es invariante bajo transformaciones ortogonales ($\|Q_{\text{res}}^T x\|_2 = \|x\|_2$), el runtime calcula:
-  $$\hat{x}_{\text{rot}} = \operatorname{rms\_norm\_unit}(x_{\text{rot}}) = Q_{\text{res}}^T \hat{x}$$
+  $$\hat{x}_{\text{rot}} = \mathrm{rms\_norm\_unit}(x_{\text{rot}}) = Q_{\text{res}}^T \hat{x}$$
 
 Considere ahora un adapter LoRA entrenado sobre el modelo base **sin rotar**, con $\Delta W = \frac{\alpha}{r} B A$, donde $A \in \mathbb{R}^{r \times d_{\text{in}}}$ y $B \in \mathbb{R}^{d_{\text{out}} \times r}$.
 
 #### Caso 1: Proyecciones de entrada desde el flujo residual
 Aplica a: `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `q_proj`, `k_proj`, `v_proj`, `gate_proj`, `up_proj`.  
 En el modelo original sin rotar:
-$$y = (W + \tfrac{\alpha}{r} B A)\,(\operatorname{diag}(g)\,\hat{x}) = W \operatorname{diag}(g)\,\hat{x} + \tfrac{\alpha}{r} B\,\bigl(A \operatorname{diag}(g)\bigr)\,\hat{x}$$
+$$y = (W + \tfrac{\alpha}{r} B A)\,(\mathrm{diag}(g)\,\hat{x}) = W \mathrm{diag}(g)\,\hat{x} + \tfrac{\alpha}{r} B\,\bigl(A \mathrm{diag}(g)\bigr)\,\hat{x}$$
 Insertando $Q_{\text{res}} Q_{\text{res}}^T = I_D$ y definiendo:
-$$\boxed{A_{\text{rot}} = \bigl(A \operatorname{diag}(g)\bigr)\,Q_{\text{res}}, \qquad B_{\text{rot}} = \tfrac{\alpha}{r}\,B}$$
+$$\boxed{A_{\text{rot}} = \bigl(A \mathrm{diag}(g)\bigr)\,Q_{\text{res}}, \qquad B_{\text{rot}} = \tfrac{\alpha}{r}\,B}$$
 se cumple **exactamente**:
-$$W'\hat{x}_{\text{rot}} + B_{\text{rot}}(A_{\text{rot}}\hat{x}_{\text{rot}}) = W \operatorname{diag}(g) Q_{\text{res}} Q_{\text{res}}^T \hat{x} + \tfrac{\alpha}{r} B A \operatorname{diag}(g) Q_{\text{res}} Q_{\text{res}}^T \hat{x} = y$$
+$$W'\hat{x}_{\text{rot}} + B_{\text{rot}}(A_{\text{rot}}\hat{x}_{\text{rot}}) = W \mathrm{diag}(g) Q_{\text{res}} Q_{\text{res}}^T \hat{x} + \tfrac{\alpha}{r} B A \mathrm{diag}(g) Q_{\text{res}} Q_{\text{res}}^T \hat{x} = y$$
 *(La salida $y$ de estas proyecciones entra a `conv1d`, `q_norm`/`k_norm` o `SwiGLU` en su base natural no rotada, por lo que $B$ **no** se multiplica por $Q_{\text{res}}^T$.)*
 
 > **Detalle crítico de `mlp.w_gate_up` en `codi-engine`:** en `exporter.py` (`_interleave_gate_up`), `mlp.w_gate_up` está intercalado en bloques de `had_down_block = 512` (`[gate_blk0; up_blk0; gate_blk1; up_blk1; ...]`). Al guardar `MLP_GATE` y `MLP_UP` como entradas separadas en `.toolpack`, **cero ceros** se desperdician en $B_{\text{rot}}$ y el kernel escribe cada fila lógica `row` en:
@@ -101,15 +101,15 @@ $$W'\hat{x}_{\text{rot}} + B_{\text{rot}}(A_{\text{rot}}\hat{x}_{\text{rot}}) = 
 
 #### Caso 2: Proyecciones de salida hacia el flujo residual
 Aplica a: `gdn.out_proj` ($H_{\text{blk}} = H_{128}$), `attn.o_proj` ($H_{\text{blk}} = H_{256}$), `mlp.down_proj` ($H_{\text{blk}} = H_{512}$).  
-En el runtime, la activación de entrada ya fue rotada online por bloques simétricos ortogonales ($H_{\text{blk}}^T = H_{\text{blk}}$, $H_{\text{blk}}^2 = I$): $u_{\text{rot}} = \operatorname{diag}(H_{\text{blk}})\,u$. La salida se acumula en `ws.x_res`, que vive en espacio $Q_{\text{res}}^T$. Definiendo:
-$$\boxed{A_{\text{rot}} = A\,\operatorname{diag}(H_{\text{blk}}), \qquad B_{\text{rot}} = \tfrac{\alpha}{r}\,Q_{\text{res}}^T B}$$
+En el runtime, la activación de entrada ya fue rotada online por bloques simétricos ortogonales ($H_{\text{blk}}^T = H_{\text{blk}}$, $H_{\text{blk}}^2 = I$): $u_{\text{rot}} = \mathrm{diag}(H_{\text{blk}})\,u$. La salida se acumula en `ws.x_res`, que vive en espacio $Q_{\text{res}}^T$. Definiendo:
+$$\boxed{A_{\text{rot}} = A\,\mathrm{diag}(H_{\text{blk}}), \qquad B_{\text{rot}} = \tfrac{\alpha}{r}\,Q_{\text{res}}^T B}$$
 se cumple **exactamente**:
-$$W' u_{\text{rot}} + B_{\text{rot}}(A_{\text{rot}} u_{\text{rot}}) = Q_{\text{res}}^T W \operatorname{diag}(H_{\text{blk}})^2 u + \tfrac{\alpha}{r} Q_{\text{res}}^T B A \operatorname{diag}(H_{\text{blk}})^2 u = Q_{\text{res}}^T (W + \Delta W) u$$
+$$W' u_{\text{rot}} + B_{\text{rot}}(A_{\text{rot}} u_{\text{rot}}) = Q_{\text{res}}^T W \mathrm{diag}(H_{\text{blk}})^2 u + \tfrac{\alpha}{r} Q_{\text{res}}^T B A \mathrm{diag}(H_{\text{blk}})^2 u = Q_{\text{res}}^T (W + \Delta W) u$$
 **Resultado:** en inferencia basta calcular `y += g_m * (B_rot @ (A_rot @ x_rot))` directamente en espacio Hadamard, **sin des-rotar ni re-rotar absolutamente nada**.
 
 #### Balanceo de Norma para Precisión FP16 (sin underflow)
 Dado que en LoRA $\|A\|_F$ y $\|\tfrac{\alpha}{r} B\|_F$ pueden diferir en 1–2 órdenes de magnitud, al exportar a `FP16` en FP64 aplicamos re-escalado exacto invariante al producto:
-$$c = \sqrt{\frac{\|B_{\text{rot}}\|_F + 10^{-12}}{\|A_{\text{rot}}\|_F + 10^{-12}}}, \qquad A_{\text{rot}}^{\text{fp16}} = \operatorname{fp16}(c \cdot A_{\text{rot}}), \qquad B_{\text{rot}}^{\text{fp16}} = \operatorname{fp16}(c^{-1} \cdot B_{\text{rot}})$$
+$$c = \sqrt{\frac{\|B_{\text{rot}}\|_F + 10^{-12}}{\|A_{\text{rot}}\|_F + 10^{-12}}}, \qquad A_{\text{rot}}^{\text{fp16}} = \mathrm{fp16}(c \cdot A_{\text{rot}}), \qquad B_{\text{rot}}^{\text{fp16}} = \mathrm{fp16}(c^{-1} \cdot B_{\text{rot}})$$
 Esto preserva $B_{\text{rot}}^{\text{fp16}} A_{\text{rot}}^{\text{fp16}} = B_{\text{rot}} A_{\text{rot}}$ y maximiza el rango dinámico efectivo de IEEE-754 `FP16` (error máximo $< 10^{-3}$). Cuando el `.bacodi` base no está rotado (`FLAG_HADAMARD_ROTATED == 0`), se omite $Q_{\text{res}}$, $H_{\text{blk}}$ y $g_{\text{in}}/g_{\text{mlp}}$ (solo se pliega $\alpha/r$ y el balanceo $c$) y se deja `TP_FLAG_HADAMARD_ROTATED = 0`.
 
 #### Tabla Maestra de Proyecciones (`LoraTargetId`)
@@ -162,7 +162,7 @@ El formato `.toolpack` es **disperso** (solo almacena los pares `(layer_idx, tar
 #### Característica canónica de routing (read-only e invariante bajo $Q_{\text{res}}$)
 Al finalizar `step_codi_batch(K)`, `ws.x_res[slot_id]` contiene $z_{K-1} \in \mathbb{R}^D$ (pre-norma final, en base rotada $Q_{\text{res}}^T$). Dado que $Q_{\text{res}}$ es ortogonal, tanto la similitud coseno como el producto interno con vectores rotados son **100 % exactos sin des-rotar**:
 
-$$\hat{x} = \frac{z_{K-1}}{\|z_{K-1}\|_2 + 10^{-8}}, \qquad x_{\text{unit}} = \sqrt{D}\,\hat{x} = \operatorname{rms\_norm\_unit}(z_{K-1})$$
+$$\hat{x} = \frac{z_{K-1}}{\|z_{K-1}\|_2 + 10^{-8}}, \qquad x_{\text{unit}} = \sqrt{D}\,\hat{x} = \mathrm{rms\_norm\_unit}(z_{K-1})$$
 
 *(En `train_toolpack.py`, el equivalente exacto sobre el modelo HF sin rotar es la salida de `backbone.layers[-1]` — antes de `backbone.norm` — normalizada y rotada vía `apply_q_res(v, signs, h_outer, transpose=False)`.)*
 
@@ -173,7 +173,7 @@ Cada `.toolpack` almacena obligatoriamente su prototipo normalizado $\hat{p}_m \
    $$s_m = \langle \hat{x}, \hat{p}_m \rangle - \lambda_{\text{neg}} \max\!\bigl(0, \langle \hat{x}, \hat{p}_{m,\text{neg}} \rangle\bigr)$$
    Convertido a probabilidad calibrada comparable con umbral $\tau_m$:
    $$q_m = \sigma\!\left(\frac{s_m - \tau_m}{T_m}\right) \quad (T_m = 0.05\text{ por defecto en modo coseno})$$
-   *(Para decisiones puras por umbral de coseno sin sigmoide, `score_raw = s_m` y el umbral directo es `threshold_tau`, p.ej. `0.35`; si `router_mode == 0` y no se mezcla con packs modo `1`, se compara `s_m >= max(threshold_tau, prose_threshold_cos)` directamente y se mapea $q_m = \operatorname{clamp}((s_m + 1)/2, 0, 1)$ para los pesos.)*
+   *(Para decisiones puras por umbral de coseno sin sigmoide, `score_raw = s_m` y el umbral directo es `threshold_tau`, p.ej. `0.35`; si `router_mode == 0` y no se mezcla con packs modo `1`, se compara `s_m >= max(threshold_tau, prose_threshold_cos)` directamente y se mapea $q_m = \mathrm{clamp}((s_m + 1)/2, 0, 1)$ para los pesos.)*
 2. **Modo `1 = LINEAR_CALIBRATED` (sonda logística por rama o `train_router` conjunto en ~10 s):**
    $$\ell_m = \frac{\langle x_{\text{unit}}, w_m \rangle + b_m}{T_m}, \qquad q_m = \sigma(\ell_m) \in (0, 1)$$
    Si **todos** los candidatos del nivel actual están en modo `1` calibrado conjuntamente, se permite además normalización softmax con clase implícita `prose` ($\ell_{\text{prose}} = 0$):
@@ -670,7 +670,7 @@ Prepara el modelo base `Qwen3.5-4B` limpio y congelado:
      - Incluye 10–15 % de ejemplos negativos/prosa en el entrenamiento para que el adapter no fuerce `<tool_call>` ante falsos positivos marginales.
      - Reporta `hecho=step total=total_steps unidad=pasos` en cada paso.
   4. **`calibrar_router`:** sobre los $z_{K-1}$ extraídos en Etapa 2:
-     - Calcula prototipo positivo $\hat{p}_m = \operatorname{L2Norm}(\operatorname{mean}(\hat{z}_{\text{pos}}))$ y negativo $\hat{p}_{m,\text{neg}} = \operatorname{L2Norm}(\operatorname{mean}(\hat{z}_{\text{neg}}))$.
+     - Calcula prototipo positivo $\hat{p}_m = \mathrm{L2Norm}(\mathrm{mean}(\hat{z}_{\text{pos}}))$ y negativo $\hat{p}_{m,\text{neg}} = \mathrm{L2Norm}(\mathrm{mean}(\hat{z}_{\text{neg}}))$.
      - Ajusta regresión logística binaria L2 ($\lambda = 10^{-2}$, L-BFGS en PyTorch FP32, < 1 s) sobre $x_{\text{unit}}$ para obtener $(w_m, b_m)$ y busca `threshold_tau` óptimo en validación (max F1 con tasa de falsos positivos en prosa $< 1\,\%$).
      - Rota $\hat{p}_m$, $\hat{p}_{m,\text{neg}}$ y $w_m$ en FP64 mediante `apply_q_res(..., transpose=False)` si el `.bacodi` está rotado.
   5. **`rotar_exportar`:**
