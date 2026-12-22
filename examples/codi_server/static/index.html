@@ -623,11 +623,15 @@
 
     <div class="toolbar">
       <div class="chip-row">
-        <button type="button" class="quick-btn" data-prompt="Apagá las luces del estudio 2">Apagá las luces del estudio 2</button>
-        <button type="button" class="quick-btn" data-prompt="Pasá a cámara 3 y subí el micrófono del conductor">Pasá a cámara 3 y subí el micrófono</button>
-        <button type="button" class="quick-btn" data-prompt="Explicame en 2 líneas qué hace CODI">Explicame en 2 líneas qué hace CODI</button>
+        <button type="button" class="quick-btn" data-prompt="Pasá a Noticiero">Pasá a Noticiero</button>
+        <button type="button" class="quick-btn" data-prompt="Silenciá el micrófono del conductor">Silenciá mic conductor</button>
+        <button type="button" class="quick-btn" data-prompt="Cargá el discurso de cierre">Cargá discurso de cierre</button>
+        <button type="button" class="quick-btn" data-prompt="¿Qué tengo que revisar antes de activar el lobby?">Charla (prosa)</button>
       </div>
       <div class="chip-row">
+        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
+          <input id="useStateCheck" type="checkbox" checked /> Con Estado estudio
+        </label>
         <button id="burst4Btn" type="button" class="burst-btn">Ráfaga ×4 alertas</button>
         <button id="burst8Btn" type="button" class="burst-btn">Ráfaga ×8 alertas</button>
       </div>
@@ -816,6 +820,29 @@
     return wrap;
   }
 
+  const STUDIO_STATE = JSON.stringify({
+    escena_actual: 'Cocina',
+    escena_armada: 'Pantalla completa',
+    escenas: ['Pantalla completa', 'Noticiero', 'Mosaico', 'Cocina', 'Tribuna'],
+    fuentes_de_la_escena_actual: [
+      { nombre: 'Videowall', visible: true },
+      { nombre: 'Reloj', visible: true }
+    ],
+    audio: [
+      { nombre: 'Micrófono conductor', db: -6, muteado: false },
+      { nombre: 'Música', db: -18, muteado: false }
+    ],
+    prompter_archivos: ['apertura.txt', 'cierre.txt'],
+    transmision_activa: true,
+    grabacion_activa: false
+  });
+
+  function buildUserPayload(rawText) {
+    const useState = document.getElementById('useStateCheck')?.checked;
+    if (!useState || rawText.startsWith('Estado:')) return rawText;
+    return `Estado: ${STUDIO_STATE}\nPedido: ${rawText}`;
+  }
+
   async function sendChat(text) {
     const prompt = (text !== undefined ? text : promptInput.value).trim();
     if (!prompt) return;
@@ -835,7 +862,7 @@
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
-          messages: [{ role: 'user', content: prompt }],
+          messages: [{ role: 'user', content: buildUserPayload(prompt) }],
           max_tokens: maxTokens,
           priority,
           stream: useStream,
@@ -918,14 +945,14 @@
   }
 
   const BURST_PROMPTS = [
-    'Alerta: apagá las luces del estudio 2 inmediatamente',
-    'Alerta: pasá a cámara 3 y subí el micrófono del conductor',
-    'Alerta crítica: activar gráfica de emergencia en aire',
-    'Alerta: encendé iluminación del estudio 1 para corte en vivo',
-    'Alerta: pasá a cámara 3 por cambio de plano urgente',
-    'Alerta: apagá luces de estudio 2 al finalizar bloque',
-    'Alerta crítica: activar modo emergencia en control central',
-    'Alerta: explicame en 1 línea el estado de CODI'
+    'Pasá a Noticiero',
+    'Silenciá el micrófono del conductor',
+    'Cargá el discurso de cierre',
+    'Armá la escena Tribuna en previo',
+    'Ocultá la fuente Reloj',
+    'Empezá a grabar',
+    'Mutear Música',
+    '¿Qué tengo que revisar antes de activar el lobby?'
   ];
 
   async function runBurst(n) {
@@ -942,7 +969,7 @@
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
-          messages: [{ role: 'user', content: prompt }],
+          messages: [{ role: 'user', content: buildUserPayload(prompt) }],
           max_tokens: 64,
           priority: 0,
           stream: false

@@ -646,13 +646,14 @@ class CodiRuntime:
         sys_msgs = [m for m in messages if m.get("role") == "system"]
 
         # Fast path: single user turn on top of baked prefix snapshot
+        asst_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n" if int(self.info.codi_k) > 0 else "<|im_start|>assistant\n"
         if has_snap and not sys_msgs and len(non_sys) == 1 and non_sys[0].get("role") == "user":
             user_text = non_sys[0].get("content", "").strip()
             if self.prefix_text and self.prefix_text.endswith("<|im_start|>user\n"):
-                return f"{user_text}<|im_end|>\n<|im_start|>assistant\n", True
+                return f"{user_text}<|im_end|>\n{asst_suffix}", True
             if self.prefix_text and self.prefix_text.endswith("<|im_end|>\n"):
-                return f"<|im_start|>user\n{user_text}<|im_end|>\n<|im_start|>assistant\n", True
-            return f"{user_text}<|im_end|>\n<|im_start|>assistant\n", True
+                return f"<|im_start|>user\n{user_text}<|im_end|>\n{asst_suffix}", True
+            return f"{user_text}<|im_end|>\n{asst_suffix}", True
 
         # Multi-turn on top of prefix snapshot
         if has_snap and not sys_msgs and non_sys:
@@ -665,7 +666,7 @@ class CodiRuntime:
                     parts.append(f"{content}<|im_end|>\n")
                 else:
                     parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
-            parts.append("<|im_start|>assistant\n")
+            parts.append(asst_suffix)
             return "".join(parts), True
 
         # Full prompt without prefix snapshot
@@ -682,7 +683,7 @@ class CodiRuntime:
             role = m.get("role", "user")
             content = m.get("content", "").strip()
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
-        parts.append("<|im_start|>assistant\n")
+        parts.append(asst_suffix)
         return "".join(parts), False
 
     def encode(self, text: str) -> list[int]:
