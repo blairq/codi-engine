@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import csv
+import hashlib
 import io
 import json
 import os
@@ -916,6 +917,50 @@ class StudioApp:
         candidates = sorted((self.workdir / "base").glob("*.bacodi"))
         return str(candidates[0]) if candidates else ""
 
+    def _branch_fingerprint(
+        self,
+        branch: str,
+        tree_spec: dict[str, Any],
+        tools_schema: list[Any],
+        bacodi_path: str,
+    ) -> str:
+        h = hashlib.sha256()
+        b_meta = ((tree_spec or {}).get("branches") or {}).get(branch) or {}
+        tools_list = sorted(str(t) for t in (b_meta.get("tools") or []))
+        h.update(json.dumps({
+            "branch": branch,
+            "parent": str(b_meta.get("parent") or ""),
+            "description": str(b_meta.get("description") or ""),
+            "tools": tools_list,
+        }, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        tset = set(tools_list)
+        for item in sorted(tools_schema or [], key=lambda x: str((x.get("function") or x).get("name") or "")):
+            fn = item.get("function") or item
+            if str(fn.get("name") or "") in tset:
+                h.update(json.dumps(fn, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        bp = Path(bacodi_path) if bacodi_path else None
+        if bp and bp.is_file():
+            st_b = bp.stat()
+            h.update(f"bacodi:{bp.name}:{st_b.st_size}".encode("utf-8"))
+        data_file = self.workdir / "split" / f"{branch}.jsonl"
+        if data_file.is_file():
+            h.update(data_file.read_bytes())
+        return h.hexdigest()[:16]
+
+    def _fingerprints_path(self) -> Path:
+        return self.workdir / "toolpacks" / ".fingerprints.json"
+
+    def _load_fingerprints(self) -> dict[str, str]:
+        data = self._read_json(self._fingerprints_path())
+        return data if isinstance(data, dict) else {}
+
+    def _save_branch_fingerprint(self, branch: str, fp: str) -> None:
+        fps = self._load_fingerprints()
+        fps[branch] = fp
+        p = self._fingerprints_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(fps, indent=2, sort_keys=True), encoding="utf-8")
+
     def get_workspace_snapshot(self) -> dict[str, Any]:
         self._ensure_dirs()
         st = self.load_state()
@@ -969,6 +1014,25 @@ class StudioApp:
         readme_md = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
 
         branches_dict = (tree_spec or {}).get("branches") or {}
+        saved_fps = self._load_fingerprints()
+        active_bacodi_str = str((active_bacodi or {}).get("path") or "")
+        tp_names = {p.stem for p in (self.workdir / "toolpacks").glob("*.toolpack")}
+        branch_sync: dict[str, dict[str, Any]] = {}
+        for b_name in branches_dict:
+            cur_fp = self._branch_fingerprint(b_name, tree_spec, tools_schema, active_bacodi_str)
+            has_tp = b_name in tp_names
+            if not has_tp:
+                b_status = "untrained"
+            elif saved_fps.get(b_name) == cur_fp:
+                b_status = "up_to_date"
+            else:
+                b_status = "modified"
+            branch_sync[b_name] = {
+                "status": b_status,
+                "fingerprint": cur_fp,
+                "has_toolpack": has_tp,
+            }
+
         step_status = {
             "1": bool(active_bacodi and active_bacodi.get("valid")),
             "2": len(tools_schema) > 0 and len(branches_dict) > 0,
@@ -1006,6 +1070,7 @@ class StudioApp:
             },
             "cdnv": cdnv_report,
             "toolpacks": toolpacks,
+            "branch_sync": branch_sync,
             "routers": routers,
             "eval_report": eval_report,
             "manifest": {
@@ -1363,8 +1428,10 @@ class StudioApp:
             return
 
         base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
-        branches = params.get("branches") or []
-        if not branches:
+        train_router = bool(params.get("train_router", True))
+        if "branches" in params and isinstance(params["branches"], list):
+            branches = [str(b) for b in params["branches"] if str(b).strip()]
+        else:
             tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
             branches = list((tree_spec.get("branches") or {}).keys())
 
@@ -1374,13 +1441,17 @@ class StudioApp:
         epochs = float(params.get("epochs") or 4.0)
         lr = str(params.get("lr") or "3e-4").strip()
         device = str(params.get("device") or "cuda:0").strip()
-        train_router = bool(params.get("train_router", True))
 
         total_stages = len(branches) + (1 if train_router else 0)
+        if total_stages == 0:
+            job.emit({"type": "log", "line": "[studio] All branches are up-to-date and router recalibration is disabled. Nothing to do."})
+            job.finish(0, {"toolpacks": [p.name for p in sorted((self.workdir / "toolpacks").glob("*.toolpack"))]})
+            return
         stage_names = [f"train:{b}" for b in branches] + (["router"] if train_router else [])
-        job.emit({"type": "progress", "steps": stage_names, "phase": stage_names[0] if stage_names else "train", "done": 0, "total": total_stages, "unit": "branches", "pct": 0.0, "detail": "Starting training"})
+        job.emit({"type": "progress", "steps": stage_names, "phase": stage_names[0] if stage_names else "train", "done": 0, "total": total_stages, "unit": "branches", "pct": 0.0, "detail": "Starting incremental training"})
 
         tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
         branches_meta = tree_spec.get("branches") if isinstance(tree_spec.get("branches"), dict) else {}
         negatives_path = self.workdir / "split" / "prosa_neg.jsonl"
         for idx, branch in enumerate(branches):
@@ -1435,6 +1506,8 @@ class StudioApp:
             if rc != 0 or job.cancelled:
                 job.finish(rc)
                 return
+            fp = self._branch_fingerprint(str(branch), tree_spec, tools_schema, bacodi)
+            self._save_branch_fingerprint(str(branch), fp)
 
         if train_router and not job.cancelled:
             router_cal = self.workdir / "split" / "router_cal.jsonl"

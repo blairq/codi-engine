@@ -3093,18 +3093,51 @@ async function applyCdnvFix(action, ba, bb, parentName = "", rewrittenDescriptio
   }
 }
 
-/* ---------- Step 5: Train Panel ---------- */
+/* ---------- Step 5: Train Panel (Incremental Fingerprints) ---------- */
+function selectTrainBranches(mode) {
+  const sync = (state.ws && state.ws.branch_sync) || {};
+  document.querySelectorAll(".t-branch-cb").forEach(cb => {
+    if (mode === "all") cb.checked = true;
+    else if (mode === "none") cb.checked = false;
+    else {
+      const st = (sync[cb.value] && sync[cb.value].status) || "untrained";
+      cb.checked = st !== "up_to_date";
+    }
+  });
+}
+
 function renderTrainPanel(ws) {
   const checks = document.getElementById("s5-branch-checks");
   const branches = Object.keys((ws.specs && ws.specs.tree_spec && ws.specs.tree_spec.branches) || {});
   const splitB = (ws.corpus && ws.corpus.split_summary && ws.corpus.split_summary.branches) || {};
-  checks.innerHTML = branches.length ? branches.map(b => {
-    const cnt = splitB[b] ? ` (${splitB[b].train_count})` : "";
-    return `<label class="checkbox-row" style="background:var(--bg);border:1px solid var(--border);padding:6px 10px;border-radius:4px;">
-      <input type="checkbox" class="t-branch-cb" value="${esc(b)}" checked />
-      <span class="mono">${esc(b)}${cnt}</span>
-    </label>`;
-  }).join("") : `<span style="color:var(--muted);font-size:12.5px;">Define branches in Step 2 first.</span>`;
+  const sync = ws.branch_sync || {};
+  if (branches.length) {
+    const dirtyCount = branches.filter(b => ((sync[b] && sync[b].status) || "untrained") !== "up_to_date").length;
+    const hdr = `<div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+      <span style="font-size:12px;color:var(--text-2);">${dirtyCount === 0 ? "✓ Todas las ramas están al día (solo se re-calibrará el router si está tildado)." : `Incremental: ${dirtyCount} de ${branches.length} rama(s) modificadas o nuevas tildadas automáticamente.`}</span>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-sm" onclick="selectTrainBranches('dirty')">Solo modificadas</button>
+        <button type="button" class="btn btn-sm" onclick="selectTrainBranches('all')">Seleccionar todas</button>
+      </div>
+    </div>`;
+    checks.innerHTML = hdr + branches.map(b => {
+      const cnt = splitB[b] ? ` (${splitB[b].train_count})` : "";
+      const st = (sync[b] && sync[b].status) || "untrained";
+      const checked = st !== "up_to_date" ? "checked" : "";
+      const badge = st === "up_to_date"
+        ? `<span class="chip ok" style="font-size:10px;padding:1px 6px;">✓ al día</span>`
+        : (st === "modified"
+            ? `<span class="chip warn" style="font-size:10px;padding:1px 6px;">● modificada</span>`
+            : `<span class="chip" style="font-size:10px;padding:1px 6px;">○ nueva</span>`);
+      return `<label class="checkbox-row" style="background:var(--bg);border:1px solid var(--border);padding:6px 10px;border-radius:4px;">
+        <input type="checkbox" class="t-branch-cb" value="${esc(b)}" ${checked} />
+        <span class="mono">${esc(b)}${cnt}</span>
+        ${badge}
+      </label>`;
+    }).join("");
+  } else {
+    checks.innerHTML = `<span style="color:var(--muted);font-size:12.5px;">Define branches in Step 2 first.</span>`;
+  }
 
   const box = document.getElementById("s5-toolpacks-box");
   const tps = ws.toolpacks || [];
@@ -3410,7 +3443,12 @@ function runTrainTree() {
     goStep(3); return;
   }
   const branches = Array.from(document.querySelectorAll(".t-branch-cb:checked")).map(cb => cb.value);
-  if (!branches.length) { showToast(es ? "Seleccioná al menos una rama para entrenar." : "Select at least one branch", "err"); return; }
+  const trainRouter = document.getElementById("t-router").checked;
+  const hasExistingPacks = !!(state.ws && state.ws.toolpacks && state.ws.toolpacks.length > 0);
+  if (!branches.length && !(trainRouter && hasExistingPacks)) {
+    showToast(es ? "Seleccioná al menos una rama para entrenar (o activá Router si ya tenés .toolpacks al día)." : "Select at least one branch to train.", "err");
+    return;
+  }
   launchJob("train-tree", {
     base_model: state.selectedModel,
     branches,
@@ -3419,7 +3457,7 @@ function runTrainTree() {
     epochs: Number(document.getElementById("t-epochs").value),
     lr: document.getElementById("t-lr").value.trim(),
     device: document.getElementById("t-device").value,
-    train_router: document.getElementById("t-router").checked
+    train_router: trainRouter
   });
 }
 
