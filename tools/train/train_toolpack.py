@@ -1092,10 +1092,12 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
             return self.out_proj(core_attn_out)
 
+        import inspect
+        _gdn_native_cache = "cache" in inspect.signature(Qwen3_5GatedDeltaNet.forward).parameters
         for _mod in model.modules():
             if hasattr(_mod, "recurrent_gated_delta_rule"):
                 _mod.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
-            if isinstance(_mod, Qwen3_5GatedDeltaNet):
+            if isinstance(_mod, Qwen3_5GatedDeltaNet) and not _gdn_native_cache:
                 _mod.forward = types.MethodType(_gdn_forward_with_cached_continuation, _mod)
     except Exception:
         pass

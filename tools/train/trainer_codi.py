@@ -123,6 +123,10 @@ def _patch_hybrid_gdn() -> None:
 
     if getattr(q.Qwen3_5GatedDeltaNet, "_codi_prefix_patched", False):
         return
+    import inspect
+    if "cache" in inspect.signature(q.Qwen3_5GatedDeltaNet.forward).parameters:
+        q.Qwen3_5GatedDeltaNet._codi_prefix_patched = True
+        return
     orig_fwd = q.Qwen3_5GatedDeltaNet.forward
 
     def forward(self, hidden_states, cache_params=None, attention_mask=None):
