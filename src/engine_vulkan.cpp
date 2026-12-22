@@ -190,6 +190,7 @@ struct PcGemvW4 { uint32_t out_f; uint32_t in_f; uint32_t group_size; uint32_t h
 struct PcGemvW8 { uint32_t out_f; uint32_t in_f; uint32_t has_bias; uint32_t add_residual; };
 struct PcGemvFp { uint32_t out_f; uint32_t in_f; uint32_t has_bias; uint32_t add_residual; };
 struct PcGemvLloyd { uint32_t out_f; uint32_t in_f; uint32_t bits; uint32_t has_bias; uint32_t add_residual; };
+struct PcGemmCoop { uint32_t M; uint32_t N; uint32_t K; uint32_t group_size; uint32_t has_bias; uint32_t add_residual; };
 struct PcGdnConv { uint32_t conv_dim; uint32_t conv_k; uint32_t has_bias; };
 struct PcGdnDelta { uint32_t num_k_heads; uint32_t num_v_heads; uint32_t head_k_dim; uint32_t head_v_dim; };
 struct PcGdnNorm { uint32_t head_v_dim; uint32_t z_offset; uint32_t had_out_block; float eps; };
@@ -220,10 +221,12 @@ public:
 
     VkPhysicalDeviceProperties       dev_props{};
     VkPhysicalDeviceMemoryProperties mem_props{};
-    uint32_t subgroup_size = 32;
+    uint32_t subgroup_size = 32;          // Active wave/subgroup size (32 on RDNA2/3/3.5/4, 64 on Vega/GCN5)
+    bool     use_required_subgroup_size = false;
     bool     fp16_supported = false;
     bool     storage_16bit = false;
     bool     storage_8bit = false;
+    bool     coop_mat_supported = false;
     VkDeviceSize min_ssbo_align = 256;
 
     VkCommandPool    cmd_pool = VK_NULL_HANDLE;
@@ -256,6 +259,8 @@ public:
     ComputePipeline p_gemv_fp16;
     ComputePipeline p_gemv_fp32;
     ComputePipeline p_gemv_lloyd;
+    ComputePipeline p_gemv_e8;
+    ComputePipeline p_gemm_w4_coop;
     ComputePipeline p_gdn_conv;
     ComputePipeline p_gdn_delta;
     ComputePipeline p_gdn_norm;
@@ -277,6 +282,7 @@ public:
     BufferSlice d_gamma_final;
     BufferSlice d_act_to_orig;
     BufferSlice d_orig_to_act;
+    BufferSlice d_e8_cb;
     bool        embed_is_pruned = false;
     WorkspaceVk ws{};
 
@@ -536,7 +542,8 @@ public:
     }
 
     bool create_pipeline(const uint32_t* spv_code, size_t spv_bytes, uint32_t num_bindings,
-                         uint32_t pc_size, ComputePipeline& out, std::string* err_out) {
+                         uint32_t pc_size, ComputePipeline& out, std::string* err_out,
+                         bool allow_wave32 = true) {
         std::vector<VkDescriptorSetLayoutBinding> bindings(num_bindings);
         for (uint32_t i = 0; i < num_bindings; ++i) {
             bindings[i].binding = i;
@@ -579,12 +586,19 @@ public:
             return false;
         }
 
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{};
+        req_sg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+        req_sg.requiredSubgroupSize = subgroup_size;
+
         VkComputePipelineCreateInfo cp_ci{};
         cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cp_ci.stage.module = mod;
         cp_ci.stage.pName = "main";
+        if (allow_wave32 && use_required_subgroup_size) {
+            cp_ci.stage.pNext = &req_sg;
+        }
         cp_ci.layout = out.layout;
 
         VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &out.pipeline);
@@ -642,6 +656,8 @@ public:
             case fmt::Dtype::W2_LLOYD_G64:
             case fmt::Dtype::W3_LLOYD_G64:
                 return p_gemv_lloyd;
+            case fmt::Dtype::W2_E8_G64:
+                return p_gemv_e8;
             case fmt::Dtype::FP32:
             default:
                 return p_gemv_fp32;
@@ -650,6 +666,9 @@ public:
 
     VkDescriptorSet make_gemv_dset(const BufferSlice& x_buf, const VkTensor& w, const BufferSlice& y_buf) {
         const auto& p = gemv_pipeline_for(w.dtype);
+        if (w.dtype == fmt::Dtype::W2_E8_G64) {
+            return make_dset(p.dsl, {x_buf, w.data, w.scales, w.bias, y_buf, d_e8_cb});
+        }
         if (w.dtype == fmt::Dtype::W4_SYM_G32 || w.dtype == fmt::Dtype::W4_SYM_G64 ||
             w.dtype == fmt::Dtype::W8_SYM_PC ||
             w.dtype == fmt::Dtype::W2_LLOYD_G64 || w.dtype == fmt::Dtype::W3_LLOYD_G64) {
@@ -861,13 +880,22 @@ public:
 
     bool init_vulkan_instance_and_device(std::string* err_out) {
         if (instance == VK_NULL_HANDLE) {
+            uint32_t loader_ver = VK_API_VERSION_1_2;
+            if (auto fn_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+                    vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
+                uint32_t v = 0;
+                if (fn_ver(&v) == VK_SUCCESS && v >= VK_API_VERSION_1_3) {
+                    loader_ver = VK_API_VERSION_1_3;
+                }
+            }
+
             VkApplicationInfo app{};
             app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
             app.pApplicationName = "codi-engine-vulkan";
             app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
             app.pEngineName = "codi-engine";
             app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-            app.apiVersion = VK_API_VERSION_1_2;
+            app.apiVersion = loader_ver;
 
             VkInstanceCreateInfo ici{};
             ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -914,7 +942,7 @@ public:
                 queue_family = qf;
             }
         } else {
-            // Auto-select: prefer INTEGRATED_GPU (e.g. RADV RAPHAEL / Vega 7 / 780M), fallback to DISCRETE, then any
+            // Auto-select: prefer INTEGRATED_GPU (e.g. RADV RAPHAEL / Vega 7 / 780M / Iris Xe), fallback to DISCRETE, then any
             for (int pass = 0; pass < 3 && phys_dev == VK_NULL_HANDLE; ++pass) {
                 for (uint32_t i = 0; i < dev_count; ++i) {
                     VkPhysicalDeviceProperties p{};
@@ -936,43 +964,152 @@ public:
             return false;
         }
 
-        // Query properties + subgroup properties
+        // Probe available device extensions dynamically (100% vendor-agnostic)
+        uint32_t ext_count = 0;
+        vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> avail_exts(ext_count);
+        vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &ext_count, avail_exts.data());
+        auto has_ext = [&](const char* name) -> bool {
+            for (const auto& e : avail_exts) {
+                if (std::strcmp(e.extensionName, name) == 0) return true;
+            }
+            return false;
+        };
+
+        const bool has_sg_ctrl_ext  = has_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        const bool has_coop_mat_ext = has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+
+        // Query properties + subgroup properties + subgroup size control properties
+        VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_props{};
+        sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
         VkPhysicalDeviceSubgroupProperties sg_props{};
         sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        sg_props.pNext = &sg_ctrl_props;
         VkPhysicalDeviceProperties2 props2{};
         props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props2.pNext = &sg_props;
         vkGetPhysicalDeviceProperties2(phys_dev, &props2);
+
         dev_props = props2.properties;
+        const bool is_vk13_dev = (dev_props.apiVersion >= VK_API_VERSION_1_3);
         subgroup_size = sg_props.subgroupSize ? sg_props.subgroupSize : 32u;
         min_ssbo_align = std::max<VkDeviceSize>(256, dev_props.limits.minStorageBufferOffsetAlignment);
         vkGetPhysicalDeviceMemoryProperties(phys_dev, &mem_props);
 
-        // Query optional Vulkan 1.2 FP16/16-bit/8-bit storage features (with clean fallback to FP32)
+        // Query optional Vulkan 1.2 / 1.3 / CooperativeMatrix features dynamically
         VkPhysicalDeviceVulkan12Features feat12_avail{};
         feat12_avail.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         VkPhysicalDevice16BitStorageFeatures feat16_avail{};
         feat16_avail.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+        VkPhysicalDeviceSubgroupSizeControlFeatures sg_ctrl_feat_avail{};
+        sg_ctrl_feat_avail.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat_avail{};
+        coop_feat_avail.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+
+        void* feat_chain = &feat12_avail;
         feat12_avail.pNext = &feat16_avail;
+        void** tail_pnext = &feat16_avail.pNext;
+        if (is_vk13_dev || has_sg_ctrl_ext) {
+            *tail_pnext = &sg_ctrl_feat_avail;
+            tail_pnext = &sg_ctrl_feat_avail.pNext;
+        }
+        if (has_coop_mat_ext) {
+            *tail_pnext = &coop_feat_avail;
+            tail_pnext = &coop_feat_avail.pNext;
+        }
+
         VkPhysicalDeviceFeatures2 feat2_avail{};
         feat2_avail.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        feat2_avail.pNext = &feat12_avail;
+        feat2_avail.pNext = feat_chain;
         vkGetPhysicalDeviceFeatures2(phys_dev, &feat2_avail);
 
         fp16_supported = (feat12_avail.shaderFloat16 == VK_TRUE);
         storage_16bit  = (feat16_avail.storageBuffer16BitAccess == VK_TRUE);
         storage_8bit   = (feat12_avail.storageBuffer8BitAccess == VK_TRUE);
 
+        // Automatic Wave32 on RDNA 2/3/3.5/4 (or any GPU supporting requiredSubgroupSize=32), Wave64 on Vega/GCN5!
+        use_required_subgroup_size = false;
+        if ((is_vk13_dev || has_sg_ctrl_ext) &&
+            sg_ctrl_feat_avail.subgroupSizeControl == VK_TRUE &&
+            sg_ctrl_props.minSubgroupSize <= 32u &&
+            sg_ctrl_props.maxSubgroupSize >= 32u &&
+            (sg_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) {
+            subgroup_size = 32u;
+            use_required_subgroup_size = true;
+        }
+
+        // Probe VK_KHR_cooperative_matrix (16x16x16 FP16 -> FP32 subgroup WMMA for RDNA 3 / 3.5 / 4 / Turing+)
+        coop_mat_supported = false;
+        if (has_coop_mat_ext && coop_feat_avail.cooperativeMatrix == VK_TRUE &&
+            fp16_supported &&
+            feat12_avail.vulkanMemoryModel == VK_TRUE &&
+            feat12_avail.vulkanMemoryModelDeviceScope == VK_TRUE &&
+            codi::vk_spv::k_has_gemm_w4_coop) {
+            auto fn_coop_props = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (fn_coop_props) {
+                uint32_t prop_count = 0;
+                if (fn_coop_props(phys_dev, &prop_count, nullptr) == VK_SUCCESS && prop_count > 0) {
+                    std::vector<VkCooperativeMatrixPropertiesKHR> cprops(prop_count);
+                    for (auto& cp : cprops) cp.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    if (fn_coop_props(phys_dev, &prop_count, cprops.data()) == VK_SUCCESS) {
+                        for (const auto& cp : cprops) {
+                            if (cp.MSize == 16u && cp.NSize == 16u && cp.KSize == 16u &&
+                                cp.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cp.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cp.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                cp.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                cp.scope == VK_SCOPE_SUBGROUP_KHR) {
+                                coop_mat_supported = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enable only verified extensions and features
+        std::vector<const char*> enabled_exts;
+        if (use_required_subgroup_size && !is_vk13_dev && has_sg_ctrl_ext) {
+            enabled_exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        }
+        if (coop_mat_supported) {
+            enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        }
+
         VkPhysicalDeviceVulkan12Features feat12_enable{};
         feat12_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         feat12_enable.shaderFloat16 = fp16_supported ? VK_TRUE : VK_FALSE;
         feat12_enable.storageBuffer8BitAccess = storage_8bit ? VK_TRUE : VK_FALSE;
         feat12_enable.uniformAndStorageBuffer8BitAccess = feat12_avail.uniformAndStorageBuffer8BitAccess;
+        if (coop_mat_supported) {
+            feat12_enable.vulkanMemoryModel = VK_TRUE;
+            feat12_enable.vulkanMemoryModelDeviceScope = VK_TRUE;
+        }
 
         VkPhysicalDevice16BitStorageFeatures feat16_enable{};
         feat16_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
         feat16_enable.storageBuffer16BitAccess = storage_16bit ? VK_TRUE : VK_FALSE;
+
+        VkPhysicalDeviceSubgroupSizeControlFeatures sg_ctrl_enable{};
+        sg_ctrl_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        sg_ctrl_enable.subgroupSizeControl = VK_TRUE;
+
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_enable{};
+        coop_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        coop_enable.cooperativeMatrix = VK_TRUE;
+
         feat12_enable.pNext = &feat16_enable;
+        void** en_tail = &feat16_enable.pNext;
+        if (use_required_subgroup_size) {
+            *en_tail = &sg_ctrl_enable;
+            en_tail = &sg_ctrl_enable.pNext;
+        }
+        if (coop_mat_supported) {
+            *en_tail = &coop_enable;
+            en_tail = &coop_enable.pNext;
+        }
 
         float q_prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -986,6 +1123,8 @@ public:
         dci.pNext = &feat12_enable;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
+        dci.ppEnabledExtensionNames = enabled_exts.empty() ? nullptr : enabled_exts.data();
 
         if (vkCreateDevice(phys_dev, &dci, nullptr, &device) != VK_SUCCESS) {
             if (err_out) *err_out = "vkCreateDevice failed";
@@ -1053,6 +1192,12 @@ public:
         if (!create_pipeline(k_gemv_fp16, k_gemv_fp16_bytes, 4, sizeof(PcGemvFp), p_gemv_fp16, err_out)) return false;
         if (!create_pipeline(k_gemv_fp32, k_gemv_fp32_bytes, 4, sizeof(PcGemvFp), p_gemv_fp32, err_out)) return false;
         if (!create_pipeline(k_gemv_lloyd, k_gemv_lloyd_bytes, 5, sizeof(PcGemvLloyd), p_gemv_lloyd, err_out)) return false;
+        if (!create_pipeline(k_gemv_e8, k_gemv_e8_bytes, 6, sizeof(PcGemvFp), p_gemv_e8, err_out)) return false;
+        if (coop_mat_supported && k_has_gemm_w4_coop) {
+            if (!create_pipeline(k_gemm_w4_coop, k_gemm_w4_coop_bytes, 5, sizeof(PcGemmCoop), p_gemm_w4_coop, err_out)) {
+                coop_mat_supported = false; // clean fallback if driver rejects coopmat pipeline
+            }
+        }
         if (!create_pipeline(k_gdn_conv1d_silu, k_gdn_conv1d_silu_bytes, 5, sizeof(PcGdnConv), p_gdn_conv, err_out)) return false;
         if (!create_pipeline(k_gdn_delta, k_gdn_delta_bytes, 6, sizeof(PcGdnDelta), p_gdn_delta, err_out)) return false;
         if (!create_pipeline(k_gdn_norm_gate_had, k_gdn_norm_gate_had_bytes, 3, sizeof(PcGdnNorm), p_gdn_norm, err_out)) return false;
@@ -1063,7 +1208,7 @@ public:
         if (!create_pipeline(k_codi_bridge, k_codi_bridge_bytes, 3, sizeof(PcCodiBridge), p_codi_bridge, err_out)) return false;
         if (!create_pipeline(k_argmax_stage1, k_argmax_stage1_bytes, 3, sizeof(PcArgmax1), p_argmax1, err_out)) return false;
         if (!create_pipeline(k_argmax_stage2, k_argmax_stage2_bytes, 4, sizeof(PcArgmax2), p_argmax2, err_out)) return false;
-        if (!create_pipeline(k_increment_pos, k_increment_pos_bytes, 1, 0, p_inc_pos, err_out)) return false;
+        if (!create_pipeline(k_increment_pos, k_increment_pos_bytes, 1, 0, p_inc_pos, err_out, /*allow_wave32=*/false)) return false;
 
         // Parse manifest & flags
         const auto& m = file.manifest();
@@ -1092,6 +1237,10 @@ public:
         ws.dummy       = alloc_ctrl(64);
         ws.logits      = alloc_ctrl(static_cast<VkDeviceSize>(m.active_vocab_size) * sizeof(float));
         vram_state_bytes += ctrl_bytes;
+
+        // Upload 4 KB canonical E8P codebook once for W2_E8_G64 layers
+        d_e8_cb = upload_bytes(codi::vk_spv::k_e8_abs_cb_u32, sizeof(codi::vk_spv::k_e8_abs_cb_u32), false, err_out);
+        if (!d_e8_cb.valid()) return false;
 
         // Upload Hadamard / CODI bridge arrays
         if (file.has_hadamard()) {
@@ -1303,6 +1452,8 @@ public:
             destroy_pipeline(p_gemv_fp16);
             destroy_pipeline(p_gemv_fp32);
             destroy_pipeline(p_gemv_lloyd);
+            destroy_pipeline(p_gemv_e8);
+            destroy_pipeline(p_gemm_w4_coop);
             destroy_pipeline(p_gdn_conv);
             destroy_pipeline(p_gdn_delta);
             destroy_pipeline(p_gdn_norm);
@@ -1672,16 +1823,18 @@ int codi_vulkan_get_device_info(codi_engine_t* eng,
                                 size_t name_cap,
                                 uint32_t* out_subgroup_size,
                                 uint32_t* out_fp16_supported,
-                                uint32_t* out_device_type) {
+                                uint32_t* out_device_type,
+                                uint32_t* out_coop_mat_supported) {
     if (!eng) return -1;
     const auto& e = *eng->eng;
     if (name_buf && name_cap > 0) {
         std::strncpy(name_buf, e.dev_props.deviceName, name_cap - 1);
         name_buf[name_cap - 1] = '\0';
     }
-    if (out_subgroup_size)  *out_subgroup_size  = e.subgroup_size;
-    if (out_fp16_supported) *out_fp16_supported = e.fp16_supported ? 1u : 0u;
-    if (out_device_type)    *out_device_type    = static_cast<uint32_t>(e.dev_props.deviceType);
+    if (out_subgroup_size)      *out_subgroup_size      = e.subgroup_size;
+    if (out_fp16_supported)     *out_fp16_supported     = e.fp16_supported ? 1u : 0u;
+    if (out_device_type)        *out_device_type        = static_cast<uint32_t>(e.dev_props.deviceType);
+    if (out_coop_mat_supported) *out_coop_mat_supported = e.coop_mat_supported ? 1u : 0u;
     return 0;
 }
 

@@ -16,6 +16,7 @@ add_library(codi::headers ALIAS codi_headers)
 
 option(CODI_BUILD_TESTS "Build C++ unit tests" ON)
 option(CODI_ENABLE_CUDA "Build CUDA/PTX backend" ON)
+option(CODI_ENABLE_VULKAN "Build Vulkan 1.2+ SPIR-V backend if Vulkan and glslc are available" ON)
 set(CODI_CUDA_ARCH "86" CACHE STRING "CUDA SM architecture (default 86 for RTX 3090)")
 
 if(CODI_ENABLE_CUDA)
@@ -55,6 +56,42 @@ if(CODI_ENABLE_CUDA)
     add_executable(codi-cli src/codi_cli.cpp)
     target_link_libraries(codi-cli PRIVATE codi)
     target_compile_options(codi-cli PRIVATE -O3 -Wall -Wextra -Werror)
+endif()
+
+if(CODI_ENABLE_VULKAN)
+    find_package(Vulkan QUIET)
+    find_program(CODI_GLSLC_EXECUTABLE glslc)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Vulkan_FOUND AND CODI_GLSLC_EXECUTABLE AND Python3_FOUND)
+        set(CODI_VK_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/vulkan-gen")
+        set(CODI_VK_EMBED_HDR "${CODI_VK_OUT_DIR}/vulkan_shaders_embedded.hpp")
+        file(GLOB CODI_VK_SHADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/vulkan/*.comp")
+
+        add_custom_command(
+            OUTPUT "${CODI_VK_EMBED_HDR}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan.py"
+                    --shaders-only --out-dir "${CODI_VK_OUT_DIR}"
+            DEPENDS ${CODI_VK_SHADERS} "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_vulkan.py"
+            COMMENT "Compiling Vulkan SPIR-V compute shaders"
+            VERBATIM
+        )
+
+        add_library(codi_vulkan SHARED
+            src/bacodi_mmap.cpp
+            src/engine_vulkan.cpp
+            "${CODI_VK_EMBED_HDR}"
+        )
+        target_include_directories(codi_vulkan
+            PUBLIC
+                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
+                ${CODI_VK_OUT_DIR}
+        )
+        target_link_libraries(codi_vulkan PRIVATE Vulkan::Vulkan)
+        target_compile_options(codi_vulkan PRIVATE -O3 -Wall -Wextra -Wno-missing-field-initializers)
+        add_library(codi::vulkan ALIAS codi_vulkan)
+    endif()
 endif()
 
 if(CODI_BUILD_TESTS)

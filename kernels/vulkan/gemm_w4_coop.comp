@@ -1,0 +1,101 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Batched Prefill GEMM W4 (WMMA 16x16x16 FP16 -> FP32) for RDNA 3 / 3.5 / 4 via VK_KHR_cooperative_matrix.
+// Computes Y[M, N] = X[M, K] * W_dequant[N, K]^T for canonical W4_SYM_G32 / W4_SYM_G64.
+// grid = (ceil(N/16), ceil(M/16), 1), local_size_x = 32 (1 Wave32 per 16x16 tile).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf     { float x[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf     { uint  w_u32[]; };
+layout(set = 0, binding = 2) readonly buffer ScaleBuf { uint  s_u32[]; };
+layout(set = 0, binding = 3) readonly buffer BiasBuf  { float bias[]; };
+layout(set = 0, binding = 4) buffer YBuf              { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint group_size; // 32 or 64
+    uint has_bias;
+    uint add_residual;
+} pc;
+
+shared float16_t s_A[16 * 16];
+shared float16_t s_B[16 * 16];
+shared float     s_C[16 * 16];
+
+void main() {
+    uint tile_n = gl_WorkGroupID.x * 16u;
+    uint tile_m = gl_WorkGroupID.y * 16u;
+    uint tid = gl_LocalInvocationID.x; // 0..31
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint words_per_row = pc.K >> 3u;
+    uint n_groups = pc.K / pc.group_size;
+    uint half_g = pc.group_size >> 1u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        // Load A tile [16, 16] from X[tile_m..+15, k0..+15]
+        for (uint idx = tid; idx < 256u; idx += 32u) {
+            uint r = idx >> 4u;
+            uint c = idx & 15u;
+            uint gm = tile_m + r;
+            uint gk = k0 + c;
+            float v = (gm < pc.M && gk < pc.K) ? x[gm * pc.K + gk] : 0.0;
+            s_A[idx] = float16_t(v);
+        }
+
+        // Dequantize B tile [16, 16] (K-major: s_B[k*16 + n]) from canonical W4
+        for (uint idx = tid; idx < 256u; idx += 32u) {
+            uint k_loc = idx >> 4u;
+            uint n_loc = idx & 15u;
+            uint gn = tile_n + n_loc;
+            uint gk = k0 + k_loc;
+            float wv = 0.0;
+            if (gn < pc.N && gk < pc.K) {
+                uint g = gk / pc.group_size;
+                uint pos_in_g = gk - g * pc.group_size;
+                uint s_idx = gn * n_groups + g;
+                vec2 sh = unpackHalf2x16(s_u32[s_idx >> 1u]);
+                float sc = ((s_idx & 1u) == 0u) ? sh.x : sh.y;
+
+                uint byte_in_g = (pos_in_g < half_g) ? pos_in_g : (pos_in_g - half_g);
+                uint byte_off = g * half_g + byte_in_g;
+                uint word = w_u32[gn * words_per_row + (byte_off >> 2u)];
+                uint bval = (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+                uint nib = (pos_in_g < half_g) ? (bval & 0xFu) : ((bval >> 4u) & 0xFu);
+                wv = float(int(nib) - 8) * sc;
+            }
+            s_B[idx] = float16_t(wv);
+        }
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+        coopMatLoad(matA, s_A, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB, s_B, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        matC = coopMatMulAdd(matA, matB, matC);
+        barrier();
+    }
+
+    coopMatStore(matC, s_C, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (uint idx = tid; idx < 256u; idx += 32u) {
+        uint r = idx >> 4u;
+        uint c = idx & 15u;
+        uint gm = tile_m + r;
+        uint gn = tile_n + c;
+        if (gm < pc.M && gn < pc.N) {
+            float val = s_C[idx];
+            if (pc.has_bias != 0u) val += bias[gn];
+            uint out_idx = gm * pc.N + gn;
+            y[out_idx] = (pc.add_residual != 0u) ? (y[out_idx] + val) : val;
+        }
+    }
+}

@@ -1,5 +1,6 @@
 # Build & CMake
 build/
+build-vulkan/
 dist/
 *.o
 *.a

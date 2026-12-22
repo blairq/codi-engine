@@ -1,0 +1,93 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Canonical .bacodi W2_E8_G64 GEMV (retículo vectorial E8P 2-bit, group_size=64).
+// 4 rows per workgroup, 64 threads per row (256 threads total -> 1 uvec4/thread loads 4 KB E8 codebook into smem).
+// Works identically on Wave32 (RDNA 2/3/3.5/4) and Wave64 (Vega/GCN5).
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf     { vec2  x2[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf     { uvec4 w128[]; };
+layout(set = 0, binding = 2) readonly buffer ScaleBuf { uint  s_u32[]; };
+layout(set = 0, binding = 3) readonly buffer BiasBuf  { float bias[]; };
+layout(set = 0, binding = 4) buffer YBuf              { float y[]; };
+layout(set = 0, binding = 5) readonly buffer E8CbBuf  { uvec4 cb_u4[]; };
+
+layout(push_constant) uniform PC {
+    uint out_f;
+    uint in_f;
+    uint has_bias;
+    uint add_residual;
+} pc;
+
+shared uvec4 s_cb[256];
+shared float s_row[4][16];
+
+float dot8_e8(uint code16, uint xb) {
+    uint cb_idx = code16 & 0xFFu;
+    uint s = code16 >> 8u;
+    uvec4 c = s_cb[cb_idx];
+    // Apply 8 sign bits branchlessly: bit k -> XOR 0x8000 on half k
+    uint m0 = ((s & 0x01u) << 15u) | ((s & 0x02u) << 30u);
+    uint m1 = ((s & 0x04u) << 13u) | ((s & 0x08u) << 28u);
+    uint m2 = ((s & 0x10u) << 11u) | ((s & 0x20u) << 26u);
+    uint m3 = ((s & 0x40u) << 9u)  | ((s & 0x80u) << 24u);
+    float d = dot(unpackHalf2x16(c.x ^ m0), x2[xb + 0u]);
+    d += dot(unpackHalf2x16(c.y ^ m1), x2[xb + 1u]);
+    d += dot(unpackHalf2x16(c.z ^ m2), x2[xb + 2u]);
+    d += dot(unpackHalf2x16(c.w ^ m3), x2[xb + 3u]);
+    return d;
+}
+
+void main() {
+    uint tx = gl_LocalInvocationID.x; // 0..63
+    uint ty = gl_LocalInvocationID.y; // 0..3
+    uint tid = ty * 64u + tx;         // 0..255
+
+    // Load 4 KB E8 codebook into shared memory (1 uvec4 per thread)
+    s_cb[tid] = cb_u4[tid];
+    barrier();
+
+    uint row = gl_WorkGroupID.x * 4u + ty;
+    float acc = 0.0;
+
+    if (row < pc.out_f) {
+        uint n_groups = pc.in_f >> 6u; // group_size = 64 -> 1 uvec4 (16 B = 8 uint16) per group
+        uint row_base = row * n_groups;
+        for (uint g = tx; g < n_groups; g += 64u) {
+            uvec4 blk = w128[row_base + g];
+            uint s_idx = row_base + g;
+            vec2 sh = unpackHalf2x16(s_u32[s_idx >> 1u]);
+            float sc = ((s_idx & 1u) == 0u) ? sh.x : sh.y;
+
+            uint xb = g * 32u; // 64 floats = 32 vec2
+            float p = dot8_e8(blk.x & 0xFFFFu, xb + 0u)
+                    + dot8_e8(blk.x >> 16u,    xb + 4u)
+                    + dot8_e8(blk.y & 0xFFFFu, xb + 8u)
+                    + dot8_e8(blk.y >> 16u,    xb + 12u)
+                    + dot8_e8(blk.z & 0xFFFFu, xb + 16u)
+                    + dot8_e8(blk.z >> 16u,    xb + 20u)
+                    + dot8_e8(blk.w & 0xFFFFu, xb + 24u)
+                    + dot8_e8(blk.w >> 16u,    xb + 28u);
+            acc = fma(p, sc, acc);
+        }
+    }
+
+    float sg = subgroupAdd(acc);
+    uint sg_size = min(gl_SubgroupSize, 64u);
+    uint sub_in_row = tx / sg_size;
+    if ((tx % sg_size) == 0u) {
+        s_row[ty][sub_in_row] = sg;
+    }
+    barrier();
+
+    if (tx == 0u && row < pc.out_f) {
+        uint n_sub = 64u / sg_size;
+        float tot = 0.0;
+        for (uint s = 0u; s < n_sub; ++s) {
+            tot += s_row[ty][s];
+        }
+        if (pc.has_bias != 0u) tot += bias[row];
+        y[row] = (pc.add_residual != 0u) ? (y[row] + tot) : tot;
+    }
+}
