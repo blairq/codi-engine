@@ -27,7 +27,7 @@ STUDIO_TOKEN = os.environ.get("CODI_STUDIO_TOKEN", "").strip()
 
 def _http(method: str, path: str, body: dict[str, Any] | None = None, timeout: int = 30) -> Any:
     url = STUDIO_URL + path
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": "codi-studio-mcp/1.0"}
     if STUDIO_TOKEN:
         headers["Authorization"] = f"Bearer {STUDIO_TOKEN}"
     data = None
