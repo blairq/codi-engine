@@ -1852,10 +1852,20 @@ def make_handler(app: StudioApp, api_token: str = ""):
                         self._send_json({"error": "Job not found"}, 404)
                         return
                     qs = parse_qs(parsed.query)
-                    tail = max(1, min(500, int((qs.get("tail") or ["80"])[0])))
-                    hist, _, _ = job.subscribe()
-                    logs = [e.get("line", "") for e in hist if e.get("type") == "log"][-tail:]
-                    self._send_json({"id": job.id, "status": job.status, "rc": job.rc, "progress": job.progress, "logs": logs})
+                    tail = max(1, min(500, int((qs.get("tail") or ["150"])[0])))
+                    with job._lock:
+                        hist = list(job._history)
+                    logs: list[str] = []
+                    for e in hist:
+                        t = e.get("type")
+                        if t == "log":
+                            logs.append(str(e.get("line", "")))
+                        elif t == "progress":
+                            if e.get("detail"):
+                                logs.append(f"[progress:{e.get('phase') or ''}] {e.get('done', '')}/{e.get('total', '')} {e.get('unit', '')} — {e.get('detail')}")
+                            if e.get("result"):
+                                logs.append(f"[result] {e.get('result')}")
+                    self._send_json({"id": job.id, "status": job.status, "rc": job.rc, "progress": job.progress, "logs": logs[-tail:]})
                     return
 
             if path == "/api/test-server/status":

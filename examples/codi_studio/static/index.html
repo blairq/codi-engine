@@ -2650,17 +2650,65 @@ function goNextStep() {
 }
 
 function attachJobStream(jobId, title) {
-  if (state.sse) state.sse.close();
+  if (state.sse) { state.sse.close(); state.sse = null; }
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
   state.activeJobId = jobId;
   document.getElementById("console-job-title").textContent = `${title} (#${jobId})`;
   document.getElementById("btn-cancel-job").style.display = "inline-flex";
   const nextBtn = document.getElementById("btn-next-step");
   if (nextBtn) nextBtn.style.display = "none";
   updateConsoleProgress({ phase: "running", pct: 0, done: 0, total: 0 }, "running");
+  appendLog(`[studio] Starting ${title} (#${jobId})...`);
+
+  let finished = false;
+  let lastSseAt = 0;
+
+  const finishJobUi = async (rc, status, cancelled) => {
+    if (finished) return;
+    finished = true;
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    state.activeJobId = null;
+    document.getElementById("btn-cancel-job").style.display = "none";
+    const ok = rc === 0 && !cancelled;
+    updateConsoleProgress({ phase: status, pct: ok ? 100 : 0, done: 0, total: 0 }, ok ? "done" : "error");
+    appendLog(`[studio] Finished (rc=${rc}, status=${status})`);
+    showToast(ok ? `${title}: OK` : `${title}: ${status} (rc=${rc})`, ok ? "ok" : "err");
+    await refreshWorkspace();
+    const nb = document.getElementById("btn-next-step");
+    if (nb && ok && state.step < 7) {
+      nb.textContent = state.lang === "es" ? `Siguiente: Paso ${state.step + 1} →` : `Next: Step ${state.step + 1} →`;
+      nb.style.display = "inline-flex";
+    }
+  };
+
+  // Automatic HTTP polling fallback (Google Colab proxy often buffers/drops SSE)
+  const pollOnce = async () => {
+    if (finished) return;
+    // Skip poll if SSE delivered fresh data within the last 2s
+    if (lastSseAt && (Date.now() - lastSseAt) < 2000) return;
+    try {
+      const j = await api(`/api/jobs/${jobId}/logs?tail=250`);
+      if (j.logs && j.logs.length) {
+        const body = document.getElementById("console-body");
+        body.textContent = j.logs.join("\n") + "\n";
+        body.scrollTop = body.scrollHeight;
+      }
+      if (j.progress) {
+        updateConsoleProgress(j.progress, j.status === "running" ? "running" : (j.rc === 0 ? "done" : "error"));
+      }
+      if (j.status && j.status !== "running") {
+        await finishJobUi(j.rc ?? 0, j.status, j.status === "cancelled");
+      }
+    } catch (_) {}
+  };
+  state.pollTimer = setInterval(pollOnce, 1200);
+  setTimeout(pollOnce, 600);
 
   const es = new EventSource(`/api/jobs/${jobId}/stream`);
   state.sse = es;
   es.onmessage = async (ev) => {
+    lastSseAt = Date.now();
     const data = JSON.parse(ev.data);
     if (data.type === "log") {
       appendLog(data.line);
@@ -2669,25 +2717,13 @@ function attachJobStream(jobId, title) {
       if (data.detail) appendLog(`[progress:${data.phase || ""}] ${data.done ?? ""}/${data.total ?? ""} ${data.unit || ""} — ${data.detail}`);
       if (data.result) appendLog(`[result] ${data.result}`);
     } else if (data.type === "done") {
-      es.close();
-      state.sse = null;
-      state.activeJobId = null;
-      document.getElementById("btn-cancel-job").style.display = "none";
-      const ok = data.rc === 0 && !data.cancelled;
-      updateConsoleProgress({ phase: data.status, pct: ok ? 100 : 0, done: 0, total: 0 }, ok ? "done" : "error");
-      appendLog(`[studio] Finished (rc=${data.rc}, status=${data.status})`);
-      showToast(ok ? `${title}: OK` : `${title}: ${data.status} (rc=${data.rc})`, ok ? "ok" : "err");
-      await refreshWorkspace();
-      const nb = document.getElementById("btn-next-step");
-      if (nb && ok && state.step < 7) {
-        nb.textContent = state.lang === "es" ? `Siguiente: Paso ${state.step + 1} →` : `Next: Step ${state.step + 1} →`;
-        nb.style.display = "inline-flex";
-      }
+      await finishJobUi(data.rc, data.status, !!data.cancelled);
     }
   };
   es.onerror = () => {
     es.close();
-    state.sse = null;
+    if (state.sse === es) state.sse = null;
+    pollOnce();
   };
 }
 
