@@ -1582,9 +1582,19 @@ class StudioApp:
 # HTTP Request Handler
 # ---------------------------------------------------------------------------
 
-def make_handler(app: StudioApp):
+def make_handler(app: StudioApp, api_token: str = ""):
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def _check_api_token(self) -> bool:
+            if not api_token:
+                return True
+            auth = (self.headers.get("Authorization") or "").strip()
+            tok = auth[7:].strip() if auth.lower().startswith("bearer ") else (self.headers.get("X-API-Key") or "").strip()
+            if tok == api_token:
+                return True
+            self._send_json({"error": "Unauthorized: invalid or missing Bearer token"}, 401)
+            return False
 
         def log_message(self, fmt: str, *args: Any) -> None:
             # Keep terminal output clean; log only errors
@@ -1696,6 +1706,9 @@ def make_handler(app: StudioApp):
                 self._send_bytes(index_file.read_bytes(), "text/html; charset=utf-8")
                 return
 
+            if path.startswith("/api/") and not self._check_api_token():
+                return
+
             if path == "/api/hardware":
                 self._send_json(detect_hardware(app.workdir))
                 return
@@ -1741,7 +1754,31 @@ def make_handler(app: StudioApp):
                 self._proxy_test_server("POST")
                 return
 
+            if path.startswith("/api/") and not self._check_api_token():
+                return
+
             try:
+                if path == "/api/teacher/ping":
+                    body = self._read_json_body()
+                    api_base = str(body.get("api_base") or "").strip().rstrip("/")
+                    api_key = str(body.get("api_key") or "").strip()
+                    if not api_base:
+                        self._send_json({"ok": False, "error": "api_base is required"}, 400)
+                        return
+                    hdrs = {"Accept": "application/json"}
+                    if api_key:
+                        hdrs["Authorization"] = f"Bearer {api_key}"
+                    req = urllib.request.Request(f"{api_base}/models", headers=hdrs, method="GET")
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            raw = resp.read().decode("utf-8", errors="replace")
+                            data = json.loads(raw) if raw.strip().startswith("{") else {}
+                            models = [str(m.get("id")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+                            self._send_json({"ok": True, "status": resp.status, "models": models[:20]})
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, 200)
+                    return
+
                 if path == "/api/sample/load":
                     sample = json.loads(SAMPLE_JSON_PATH.read_text(encoding="utf-8"))
                     tools_schema = sample["tools_schema"]
@@ -1935,11 +1972,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8090, help="Bind port (default: 8090)")
     parser.add_argument("--workdir", default="./runs/studio", help="Workspace directory (default: ./runs/studio)")
     parser.add_argument("--python", default=sys.executable, help="Python executable for background jobs")
+    parser.add_argument("--api-token", default=os.environ.get("CODI_STUDIO_TOKEN", ""), help="Optional Bearer token protecting /api/*")
     args = parser.parse_args(argv)
 
     workdir = Path(args.workdir)
     app = StudioApp(workdir=workdir, python_exe=args.python)
-    handler_cls = make_handler(app)
+    handler_cls = make_handler(app, api_token=str(args.api_token or "").strip())
 
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
