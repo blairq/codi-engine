@@ -2696,11 +2696,23 @@ async function refreshWorkspace() {
 
 async function refreshAll() {
   try {
-    const [hw, ws] = await Promise.all([api("/api/hardware"), api("/api/workspace")]);
+    const [hw, ws, jobsPayload] = await Promise.all([
+      api("/api/hardware"),
+      api("/api/workspace"),
+      api("/api/jobs").catch(() => ({ jobs: [] }))
+    ]);
     state.hw = hw;
     state.ws = ws;
     renderHardware();
     renderWorkspace();
+    // Auto-reattach console to any running job (or replay the latest finished job) after page refresh
+    const jobs = (jobsPayload && jobsPayload.jobs) || [];
+    const target = jobs.find(j => j.status === "running") || jobs[0];
+    if (target && !state.sse) {
+      document.getElementById("console-log").textContent = "";
+      if (target.status === "running") openConsole(true);
+      attachJobStream(target.id, target.title || target.kind);
+    }
   } catch (e) {
     showToast(e.message, "err");
   }
