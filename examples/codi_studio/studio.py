@@ -633,6 +633,87 @@ class Job:
 
 
 # ---------------------------------------------------------------------------
+# Automatic Local vLLM Teacher Teardown (VRAM Freeing before GPU Jobs)
+# ---------------------------------------------------------------------------
+
+_VLLM_PATTERNS = (
+    "vllm.entrypoints.openai.api_server",
+    "vllm serve",
+    "VLLM::EngineCore",
+    "vllm.v1.engine.core",
+)
+
+
+def _find_local_vllm_pids() -> list[int]:
+    my_pid = os.getpid()
+    pids: set[int] = set()
+    for pat in _VLLM_PATTERNS:
+        try:
+            r = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                for tok in r.stdout.split():
+                    if tok.isdigit():
+                        pid = int(tok)
+                        if pid != my_pid:
+                            pids.add(pid)
+        except Exception:
+            pass
+    return sorted(pids)
+
+
+def _query_gpu_vram_str() -> str:
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return " | ".join(line.strip() for line in r.stdout.strip().splitlines())
+    except Exception:
+        pass
+    return ""
+
+
+def stop_local_vllm_teacher(log_fn=None) -> bool:
+    """Stop any local vLLM teacher (including V1 EngineCore) so GPU VRAM is free for PyTorch/CODI."""
+    if os.environ.get("CODI_STUDIO_KEEP_TEACHER") == "1":
+        return False
+    pids = _find_local_vllm_pids()
+    if not pids:
+        return False
+    if log_fn:
+        log_fn(f"[studio] Stopping local vLLM teacher (PIDs: {', '.join(map(str, pids))}) to free GPU VRAM...")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        alive = _find_local_vllm_pids()
+        if not alive:
+            break
+        time.sleep(0.3)
+    alive = _find_local_vllm_pids()
+    if alive:
+        for pid in alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(1.0)
+    else:
+        time.sleep(0.5)
+    vram = _query_gpu_vram_str()
+    if log_fn:
+        msg = f"[studio] Local vLLM teacher stopped. GPU VRAM: {vram}" if vram else "[studio] Local vLLM teacher stopped."
+        log_fn(msg)
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Managed codi-server Test Server
 # ---------------------------------------------------------------------------
 
@@ -686,8 +767,12 @@ class ManagedTestServer:
         if no_prose:
             cmd.append("--no-prose")
 
+        if not use_mock:
+            stop_local_vllm_teacher(log_fn=lambda m: self._logs.append(m))
+
         with self._lock:
-            self._logs.clear()
+            if use_mock:
+                self._logs.clear()
             self._logs.append(f"[studio] Launching codi-server on port {port} (mock={use_mock}, no_prose={no_prose})")
             proc = subprocess.Popen(
                 cmd,
@@ -1005,9 +1090,19 @@ class StudioApp:
         t.start()
         return job
 
+    def _free_gpu_before_job(self, job: Job) -> None:
+        st = self.test_server.status()
+        if st.get("running") and not st.get("config", {}).get("mock", False):
+            job.emit({"type": "log", "line": "[studio] Stopping running codi-server to free GPU VRAM..."})
+            self.test_server.stop()
+            time.sleep(0.5)
+        stop_local_vllm_teacher(log_fn=lambda m: job.emit({"type": "log", "line": m}))
+
     def _execute_job(self, job: Job, params: dict[str, Any]) -> None:
         try:
             kind = job.kind
+            if kind in ("cdnv", "train-tree", "eval") or (kind == "prepare-base" and not str(params.get("local_bacodi") or "").strip()):
+                self._free_gpu_before_job(job)
             if kind == "prepare-base":
                 self._job_prepare_base(job, params)
             elif kind == "gen-corpus":
