@@ -802,12 +802,6 @@
         <div class="hs-cell"><div class="lbl">entropy</div><div id="hsEntropy" class="val">0.00</div></div>
       </div>
 
-      <div class="cos-rows">
-        <div class="cos-row"><span>CODI K1</span><div class="cos-bar-bg"><div id="cosBar1" class="cos-bar-fill"></div></div><span id="cosVal1">0.00</span></div>
-        <div class="cos-row"><span>CODI K2</span><div class="cos-bar-bg"><div id="cosBar2" class="cos-bar-fill"></div></div><span id="cosVal2">0.00</span></div>
-        <div class="cos-row"><span>CODI K3</span><div class="cos-bar-bg"><div id="cosBar3" class="cos-bar-fill"></div></div><span id="cosVal3">0.00</span></div>
-      </div>
-
       <div class="spark-wrap">
         <div class="spark-legend">
           <span style="color:var(--amber)">— logit_margin</span>
@@ -817,6 +811,19 @@
           <polyline id="sparkMarginLine" fill="none" stroke="#f59e0b" stroke-width="1.6" points="" />
           <polyline id="sparkNormLine" fill="none" stroke="#10b981" stroke-width="1.4" points="" />
         </svg>
+      </div>
+
+      <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+        <div class="hs-head" style="margin-bottom:6px;">
+          <span>Comparador Hot-Plug (A/B)</span>
+          <div style="display:flex;gap:4px;">
+            <button id="replayPromptBtn" type="button" class="burst-btn" style="padding:2px 7px;font-size:11px;" title="Re-enviar el último prompt con las capas actuales">🔁 Re-probar</button>
+            <button id="clearAbBtn" type="button" class="burst-btn" style="padding:2px 6px;font-size:11px;">Limpiar</button>
+          </div>
+        </div>
+        <div id="abCompareList" style="display:flex;flex-direction:column;gap:5px;font-size:11px;max-height:175px;overflow-y:auto;">
+          <div class="tt-meta">Enviá un prompt, tildá/destildá capas y tocá 🔁 Re-probar para comparar TTFT, tok/s, confianza y tool llamada.</div>
+        </div>
       </div>
     </div>
 
@@ -1056,6 +1063,7 @@
           b.innerHTML = renderMetricsBadges(data.codi_metrics);
           assistantNode.appendChild(b);
         }
+        recordAbRun(rawText, content, data.codi_metrics);
         return;
       }
 
@@ -1101,6 +1109,7 @@
         b.innerHTML = renderMetricsBadges(finalMetrics);
         assistantNode.appendChild(b);
       }
+      recordAbRun(rawText, acc, finalMetrics);
     } catch (e) {
       assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">Error: ' + escapeHtml(e.message) + '</div>';
     } finally {
@@ -1226,13 +1235,6 @@
           const nanEl = document.getElementById('hsNanBadge');
           nanEl.textContent = `NaN/Inf: ${totAnom}`;
           nanEl.style.color = totAnom > 0 ? 'var(--red)' : 'var(--green)';
-
-          const cos = tel.latent_cosine_similarity || {};
-          for (const k of ['1', '2', '3']) {
-            const v = Math.max(0, Math.min(1, Number(cos[k] || 0)));
-            document.getElementById('cosBar' + k).style.width = (v * 100).toFixed(1) + '%';
-            document.getElementById('cosVal' + k).textContent = v.toFixed(2);
-          }
         }
 
         if (m.tooltree) {
@@ -1286,6 +1288,7 @@
         dpChk.checked = Boolean(payload.router_config.disable_prose);
       }
       const packs = payload.data || [];
+      lastActivePacks = packs.map(p => p.branch_name);
       const catalog = payload.catalog || packs.map(p => ({
         name: p.branch_name,
         path: p.path || '',
@@ -1508,6 +1511,73 @@
       }
     });
   }
+
+  let lastPromptText = '';
+  let abRuns = [];
+  let lastActivePacks = [];
+
+  function recordAbRun(promptTxt, outTxt, metrics) {
+    lastPromptText = promptTxt || lastPromptText;
+    const fnM = String(outTxt || '').match(/<function=([^>\s]+)>/);
+    const outcome = fnM ? fnM[1] : 'prosa';
+    const ttft = Number(metrics?.ttft_ms || 0);
+    const tps = Number(metrics?.decode_tps || 0);
+    const margin = Number(document.getElementById('hsMargin')?.textContent || 0);
+    const entropy = Number(document.getElementById('hsEntropy')?.textContent || 0);
+    abRuns.unshift({
+      packs: lastActivePacks.slice(),
+      noProse: Boolean(document.getElementById('disableProseChk')?.checked),
+      outcome,
+      ttft,
+      tps,
+      margin,
+      entropy
+    });
+    if (abRuns.length > 6) abRuns = abRuns.slice(0, 6);
+    renderAbCompare();
+  }
+
+  function renderAbCompare() {
+    const el = document.getElementById('abCompareList');
+    if (!el) return;
+    if (!abRuns.length) {
+      el.innerHTML = '<div class="tt-meta">Enviá un prompt, tildá/destildá capas y tocá 🔁 Re-probar para comparar TTFT, tok/s, confianza y tool llamada.</div>';
+      return;
+    }
+    el.innerHTML = abRuns.map((r, i) => {
+      const prev = abRuns[i + 1];
+      const dTtft = prev ? (r.ttft - prev.ttft) : null;
+      const dTps = prev ? (r.tps - prev.tps) : null;
+      const ttftTag = dTtft !== null
+        ? `<span style="color:${dTtft <= 0 ? 'var(--green)' : 'var(--red)'}">(${dTtft <= 0 ? '' : '+'}${dTtft.toFixed(1)})</span>`
+        : '';
+      const tpsTag = dTps !== null
+        ? `<span style="color:${dTps >= 0 ? 'var(--green)' : 'var(--red)'}">(${dTps >= 0 ? '+' : ''}${dTps.toFixed(0)})</span>`
+        : '';
+      const pkLbl = r.packs.length ? `${r.packs.length} capas (${r.packs.join(', ')})` : '0 capas (base)';
+      const outColor = r.outcome === 'prosa' ? 'var(--muted)' : 'var(--green)';
+      return `<div style="padding:5px 7px;border-radius:5px;background:rgba(15,23,42,0.65);border:1px solid ${i === 0 ? 'rgba(56,189,248,0.45)' : 'var(--border)'};">
+        <div style="display:flex;justify-content:space-between;gap:6px;">
+          <strong style="color:${outColor};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">→ ${escapeHtml(r.outcome)}</strong>
+          <span style="color:var(--muted);white-space:nowrap;">${r.ttft.toFixed(0)}ms ${ttftTag} · ${r.tps.toFixed(0)} t/s ${tpsTag}</span>
+        </div>
+        <div style="color:var(--muted);font-size:10.5px;margin-top:2px;display:flex;justify-content:space-between;gap:6px;">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(pkLbl)}${r.noProse ? ' · no-prose' : ''}</span>
+          <span style="white-space:nowrap;">m=${r.margin.toFixed(1)} H=${r.entropy.toFixed(2)}</span>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  document.getElementById('replayPromptBtn')?.addEventListener('click', () => {
+    if (!lastPromptText) return;
+    promptInput.value = lastPromptText;
+    sendChat();
+  });
+  document.getElementById('clearAbBtn')?.addEventListener('click', () => {
+    abRuns = [];
+    renderAbCompare();
+  });
 
   document.getElementById('toolpackPathInput').addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); loadToolpackFromInput(); }
