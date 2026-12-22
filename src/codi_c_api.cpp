@@ -42,6 +42,7 @@ struct CapiBridge {
     static bool get_router_config(Engine& e, codi_router_config_t* out_cfg);
     static size_t get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out_buf, size_t buf_cap);
     static bool load_router(Engine& e, const char* path, std::string* err_out);
+    static size_t copy_slot_x_res(Engine& e, uint32_t slot_id, float* out_buf, size_t max_n);
 };
 } // namespace codi
 
@@ -332,6 +333,14 @@ int codi_engine_load_router(codi_engine_t* eng,
         return -1;
     }
     return 0;
+}
+
+size_t codi_engine_copy_slot_x_res(codi_engine_t* eng,
+                                   uint32_t slot_id,
+                                   float* out_buf,
+                                   size_t max_n) {
+    if (!eng || !out_buf || max_n == 0) return 0;
+    return codi::CapiBridge::copy_slot_x_res(*eng->engine, slot_id, out_buf, max_n);
 }
 
 } // extern "C"

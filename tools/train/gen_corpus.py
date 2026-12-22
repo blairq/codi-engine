@@ -1281,6 +1281,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dedup-ngram", type=int, default=3, help="N-gram length for Jaccard dedup (default: 3).")
     ap.add_argument("--dedup-mode", choices=["char", "word"], default="char", help="N-gram mode (default: char).")
     ap.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
+    ap.add_argument(
+        "--audit-cdnv-bacodi",
+        default=None,
+        help="Optional frozen base .bacodi: after generating the corpus, immediately run directional CDNV using codi-engine on the exact target model.",
+    )
+    ap.add_argument(
+        "--audit-backend",
+        choices=["auto", "cuda", "cpu", "vulkan", "metal", "pytorch"],
+        default="auto",
+        help="Backend for --audit-cdnv-bacodi (default: auto -> codi-engine native).",
+    )
+    ap.add_argument("--audit-cdnv-json", default=None, help="Optional path to save the CDNV audit JSON report.")
+    ap.add_argument("--tokenizer", default="Qwen/Qwen3.5-4B", help="Tokenizer ID when running --audit-cdnv-bacodi.")
     ap.add_argument("--json", dest="as_json", action="store_true", help="Print generation summary as JSON.")
     return ap
 
@@ -1312,6 +1325,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dedup_mode=args.dedup_mode,
         seed=args.seed,
     )
+    if args.audit_cdnv_bacodi:
+        from .corpus_tools import format_cdnv_report, run_cdnv_diagnostic
+        cdnv_report = run_cdnv_diagnostic(
+            base_model=args.tokenizer,
+            bacodi_path=args.audit_cdnv_bacodi,
+            data_path=args.output,
+            label_field="tool",
+            engine_backend=args.audit_backend,
+            out_json=args.audit_cdnv_json,
+        )
+        summary["cdnv_audit"] = cdnv_report["summary"]
+        if not args.as_json:
+            print("\n" + format_cdnv_report(cdnv_report), flush=True)
+
     if args.as_json:
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     else:

@@ -952,6 +952,52 @@ def format_cdnv_report(report: dict[str, Any], *, top_k: int = 15) -> str:
     return "\n".join(lines)
 
 
+def extract_latents_with_engine(
+    bacodi_path: str | Path,
+    prompts: Sequence[str],
+    *,
+    tokenizer_id: str = "Qwen/Qwen3.5-4B",
+    backend: str = "auto",
+    device_index: int = 0,
+    codi_k_override: Optional[int] = None,
+    progress_prefix: str = "cdnv",
+) -> tuple[np.ndarray, int]:
+    """Extract post-CODI z_{K-1} directly from the target quantized .bacodi via codi-engine.
+
+    Zero PyTorch model loading (~2.2 GB VRAM on CUDA or runs on CPU/Metal/Vulkan). Because Q_res
+    is orthogonal, directional CDNV computed on rotated x_res is mathematically identical to
+    unrotated space AND matches the exact quantized production model (zero BF16<->W4 shift).
+    """
+    from codi_runtime import CodiRuntime
+
+    rt = CodiRuntime(
+        model_path=Path(bacodi_path).expanduser(),
+        tokenizer=tokenizer_id,
+        backend=backend,
+        device_index=device_index,
+        max_slots=1,
+        enable_trie=False,
+    )
+    try:
+        codi_k = int(codi_k_override) if codi_k_override is not None else int(rt.info.codi_k)
+        d = int(rt.info.hidden_size)
+        n = len(prompts)
+        out = np.zeros((n, d), dtype=np.float32)
+        for i, prompt in enumerate(prompts, start=1):
+            ids = rt.encode(prompt) or [0]
+            rt.reset_slot(0, False)
+            rt.set_slot_toolpacks(0, [], [])
+            rt.prefill_slot(0, ids)
+            if codi_k > 0:
+                rt.step_codi_batch([0], codi_k)
+            out[i - 1] = rt.copy_slot_x_res(0)
+            if progress_prefix and (i == 1 or i % 25 == 0 or i == n):
+                _tp(f'hecho={i} total={max(1, n)} unidad=ejemplos detalle="{progress_prefix}[{rt.backend_name}] {i}/{n}"')
+        return out, codi_k
+    finally:
+        rt.close()
+
+
 def run_cdnv_diagnostic(
     *,
     latents_npz: Optional[str | Path] = None,
@@ -962,12 +1008,13 @@ def run_cdnv_diagnostic(
     codi_k_override: Optional[int] = None,
     use_chat_template: bool = False,
     device: str = "cuda:0",
+    engine_backend: str = "auto",
     cdnv_warn: float = 0.03,
     cdnv_high: float = 0.15,
     out_json: Optional[str | Path] = None,
     save_latents: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """Run directional CDNV from pre-extracted `.npz` latents (CPU, < 1 s) or live `z_{K-1}`."""
+    """Run directional CDNV from pre-extracted `.npz` latents (CPU, < 1 s) or live `z_{K-1}` via codi-engine/PyTorch."""
     if latents_npz:
         _tp("pasos=cargar_latentes,calcular_cdnv")
         _tp(f'fase=cargar_latentes detalle="Loading pre-extracted latents from {Path(latents_npz).name}"')
@@ -988,19 +1035,11 @@ def run_cdnv_diagnostic(
             raise ValueError("Specify either --latents <file.npz> OR (--bacodi and --data)")
         model_id = base_model or "Qwen/Qwen3.5-4B"
         _tp("pasos=extraer_latentes,calcular_cdnv")
-        _tp(f'fase=extraer_latentes detalle="Extracting frozen-base z_{{K-1}} from {Path(data_path).name}"')
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-        from codi_dev.format_io import BacodiFile
-        from .train_toolpack import extract_post_codi_latents
+        _tp(f'fase=extraer_latentes detalle="Extracting z_{{K-1}} ({engine_backend}) from {Path(data_path).name}"')
 
-        with BacodiFile(Path(bacodi_path).expanduser(), verify_sha256=True) as bf:
-            codi_k = int(codi_k_override) if codi_k_override is not None else int(bf.manifest.get("codi_k", 0))
-
+        from transformers import AutoTokenizer
         raw_rows = _read_jsonl(data_path)
         tokenizer = AutoTokenizer.from_pretrained(model_id)
-        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=device)
-        model.eval()
 
         prompts: list[str] = []
         y_arr = []
@@ -1020,19 +1059,45 @@ def run_cdnv_diagnostic(
             y_arr.append(lbl)
             texts_arr.append(ex.user_text or extract_user_text(ex.prompt) or ex.prompt)
 
-        x_arr = extract_post_codi_latents(
-            model, tokenizer, prompts, codi_k=codi_k, device=device, progress_prefix="cdnv"
-        )
-        del model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if engine_backend == "pytorch":
+            import torch
+            from transformers import AutoModelForCausalLM
+            from codi_dev.format_io import BacodiFile
+            from .train_toolpack import extract_post_codi_latents
+
+            with BacodiFile(Path(bacodi_path).expanduser(), verify_sha256=True) as bf:
+                codi_k = int(codi_k_override) if codi_k_override is not None else int(bf.manifest.get("codi_k", 0))
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=device)
+            model.eval()
+            x_arr = extract_post_codi_latents(
+                model, tokenizer, prompts, codi_k=codi_k, device=device, progress_prefix="cdnv"
+            )
+            del model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        else:
+            dev_idx = 0
+            if isinstance(device, str) and ":" in device:
+                try:
+                    dev_idx = int(device.split(":")[-1])
+                except ValueError:
+                    dev_idx = 0
+            x_arr, codi_k = extract_latents_with_engine(
+                bacodi_path,
+                prompts,
+                tokenizer_id=model_id,
+                backend=engine_backend,
+                device_index=dev_idx,
+                codi_k_override=codi_k_override,
+                progress_prefix="cdnv",
+            )
 
         if save_latents:
             sp = Path(save_latents).expanduser()
             sp.parent.mkdir(parents=True, exist_ok=True)
             np.savez_compressed(sp, X=x_arr.astype(np.float32), y=np.array(y_arr), texts=np.array(texts_arr))
 
-        _tp(f'resultado="ok extraer_latentes: {len(x_arr)} vectors (codi_k={codi_k})"')
+        _tp(f'resultado="ok extraer_latentes: {len(x_arr)} vectors (codi_k={codi_k}, backend={engine_backend})"')
 
     _tp('fase=calcular_cdnv detalle="Computing pairwise directional CDNV"')
     report = compute_directional_cdnv(

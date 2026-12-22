@@ -2109,6 +2109,19 @@ struct Engine::Impl {
         return true;
     }
 
+    size_t copy_slot_x_res(uint32_t slot_id, float* out_buf, size_t max_n) {
+        if (hibernated || slot_id >= max_slots || !out_buf || max_n == 0) return 0;
+        const size_t n = std::min<size_t>(max_n, file.manifest().hidden_size);
+        cudaSetDevice(device_index);
+        if (cudaMemcpyAsync(out_buf,
+                            ws.x_res + static_cast<size_t>(slot_id) * file.manifest().hidden_size,
+                            n * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            return 0;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return 0;
+        return n;
+    }
+
     bool load_router(const char* path, std::string* err_out = nullptr) {
         if (!path || path[0] == '\0') {
             mlp_router.clear();
@@ -2407,6 +2420,7 @@ struct CapiBridge {
     static bool get_router_config(Engine& e, codi_router_config_t* out_cfg);
     static size_t get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out_buf, size_t buf_cap);
     static bool load_router(Engine& e, const char* path, std::string* err_out);
+    static size_t copy_slot_x_res(Engine& e, uint32_t slot_id, float* out_buf, size_t max_n);
 };
 
 bool CapiBridge::run_codi_graph(Engine& e, uint32_t k, uint32_t* out_tok) {
@@ -2518,5 +2532,8 @@ size_t CapiBridge::get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out
 }
 bool CapiBridge::load_router(Engine& e, const char* path, std::string* err_out) {
     return e.impl_->load_router(path, err_out);
+}
+size_t CapiBridge::copy_slot_x_res(Engine& e, uint32_t slot_id, float* out_buf, size_t max_n) {
+    return e.impl_->copy_slot_x_res(slot_id, out_buf, max_n);
 }
 } // namespace codi

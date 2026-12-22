@@ -275,6 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
     p_cd.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
     p_cd.add_argument("--device", default=None, help="CUDA device for live latent extraction (default: cuda:0).")
+    p_cd.add_argument(
+        "--engine-backend",
+        choices=["auto", "cuda", "cpu", "vulkan", "metal", "pytorch"],
+        default=None,
+        help="Backend for live z_{K-1} extraction: 'auto'|'cuda'|'cpu'|'vulkan'|'metal' uses codi-engine directly on the quantized .bacodi (zero PyTorch weights!); 'pytorch' uses HF BF16 (default: auto).",
+    )
     p_cd.add_argument("--cdnv-warn", type=float, default=None, help="Moderate overlap threshold (default: 0.03).")
     p_cd.add_argument("--cdnv-high", type=float, default=None, help="High collision / merge suggestion threshold (default: 0.15).")
     p_cd.add_argument("--out-json", dest="out_json", default=None, help="Optional path to write full JSON CDNV report.")
@@ -506,6 +512,7 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         "codi_k_override": None,
         "use_chat_template": False,
         "device": "cuda:0",
+        "engine_backend": "auto",
         "cdnv_warn": 0.03,
         "cdnv_high": 0.15,
         "out_json": None,
@@ -527,6 +534,7 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         codi_k_override=merged["codi_k_override"],
         use_chat_template=bool(merged["use_chat_template"]),
         device=str(merged["device"]),
+        engine_backend=str(merged["engine_backend"]),
         cdnv_warn=float(merged["cdnv_warn"]),
         cdnv_high=float(merged["cdnv_high"]),
         out_json=merged["out_json"],

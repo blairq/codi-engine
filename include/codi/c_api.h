@@ -228,6 +228,13 @@ int codi_engine_load_router(codi_engine_t* eng,
                             char* err_buf,
                             size_t err_cap);
 
+// Copia el estado latente residual z_{K-1} (ws.x_res[slot_id], longitud D = hidden_size) en out_buf.
+// Útil para diagnóstico CDNV direccional y calibración de routers directamente sobre el .bacodi cuantizado.
+size_t codi_engine_copy_slot_x_res(codi_engine_t* eng,
+                                   uint32_t slot_id,
+                                   float* out_buf,
+                                   size_t max_n);
+
 #ifdef __cplusplus
 }
 #endif

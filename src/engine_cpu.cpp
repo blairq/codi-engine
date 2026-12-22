@@ -5298,6 +5298,13 @@ struct CpuEngine {
         return true;
     }
 
+    size_t copy_slot_x_res(uint32_t slot_id, float* out_buf, size_t max_n) const {
+        if (slot_id >= max_slots || slot_id >= slot_x_res.size() || !out_buf || max_n == 0) return 0;
+        const size_t n = std::min<size_t>(max_n, slot_x_res[slot_id].size());
+        std::memcpy(out_buf, slot_x_res[slot_id].data(), n * sizeof(float));
+        return n;
+    }
+
     bool load_router(const char* path, std::string* err_out = nullptr) {
         if (!path || path[0] == '\0') {
             mlp_router.clear();
@@ -6234,6 +6241,14 @@ int codi_engine_load_router(codi_engine_t* eng,
         return -1;
     }
     return 0;
+}
+
+size_t codi_engine_copy_slot_x_res(codi_engine_t* eng,
+                                   uint32_t slot_id,
+                                   float* out_buf,
+                                   size_t max_n) {
+    if (!eng || !out_buf || max_n == 0) return 0;
+    return eng->eng->copy_slot_x_res(slot_id, out_buf, max_n);
 }
 
 int codi_cpu_set_threads(codi_engine_t* eng, int32_t num_threads) {

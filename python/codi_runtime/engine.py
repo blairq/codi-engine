@@ -881,6 +881,15 @@ class CodiRuntime:
             ]
             L.codi_engine_load_router.restype = ctypes.c_int
 
+        if hasattr(L, "codi_engine_copy_slot_x_res"):
+            L.codi_engine_copy_slot_x_res.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+            ]
+            L.codi_engine_copy_slot_x_res.restype = ctypes.c_size_t
+
     def _load_prefix_text(self) -> None:
         if not self.model_path:
             return
@@ -1539,6 +1548,23 @@ class CodiRuntime:
         rc = self._lib.codi_engine_load_router(self._handle, p_bytes, err, ctypes.sizeof(err))
         if rc != 0:
             raise RuntimeError(f"codi_engine_load_router falló: {err.value.decode('utf-8', errors='replace')}")
+
+    def copy_slot_x_res(self, slot_id: int = 0):
+        """Copia el vector latente residual z_{K-1} [D] del slot indicado (en espacio Q_res)."""
+        import numpy as np
+        d = int(self.info.hidden_size)
+        if self.mock:
+            return np.zeros(d, dtype=np.float32)
+        if not hasattr(self._lib, "codi_engine_copy_slot_x_res"):
+            raise RuntimeError("La librería compilada no soporta codi_engine_copy_slot_x_res")
+        buf = np.empty(d, dtype=np.float32)
+        got = int(self._lib.codi_engine_copy_slot_x_res(
+            self._handle,
+            ctypes.c_uint32(slot_id),
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_size_t(d),
+        ))
+        return buf[:got]
 
     def copy_last_logits(self):
         """Copia el vector de logits [V_act] del último decode/run_codi en slot 0."""

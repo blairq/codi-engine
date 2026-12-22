@@ -239,17 +239,25 @@ $$\mathrm{CDNV}_{\mathrm{dir}}(A, B) = \frac{\mathrm{Var}_A + \mathrm{Var}_B}{2\
 ### Comandos de `codi_train.py cdnv`
 
 ```bash
-# Opción 1 — Extraer z_{K-1} en vivo desde la base congelada .bacodi y cachear en .npz
+# Opción 1 — Extraer z_{K-1} directo con codi-engine sobre el .bacodi cuantizado (0 pesos PyTorch!)
 python3 tools/train/codi_train.py cdnv \
   --base Qwen/Qwen3.5-4B \
   --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
   --data ./out/split/router_cal.jsonl \
   --label-field branch \
+  --engine-backend auto \
   --cdnv-warn 0.03 \
   --cdnv-high 0.15 \
   --save-latents ./out/router_cal_latents.npz \
   --out-json ./out/cdnv_report.json \
   --device cuda:0
+
+# Opción 1b — Auditar CDNV automáticamente apenas termina gen_corpus.py
+python3 tools/train/gen_corpus.py \
+  --tools-schema ./examples/train_minimal/tools_schema.json \
+  --out ./out/corpus_train.jsonl --offline-template \
+  --audit-cdnv-bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --audit-backend auto --audit-cdnv-json ./out/cdnv_audit.json
 
 # Opción 2 — Re-análisis instantáneo en CPU (< 1 s) desde .npz pre-extraído (arrays 'X' e 'y')
 python3 tools/train/codi_train.py cdnv \
