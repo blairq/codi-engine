@@ -678,6 +678,8 @@ class ManagedTestServer:
             cmd.extend(["--model", model_path, "--tokenizer", tokenizer, "--backend", backend])
         if toolpacks_dir and Path(toolpacks_dir).is_dir():
             cmd.extend(["--toolpacks-dir", toolpacks_dir])
+            for tp_file in sorted(Path(toolpacks_dir).glob("*.toolpack")):
+                cmd.extend(["--toolpack", str(tp_file)])
         if router_path and Path(router_path).exists():
             cmd.extend(["--router", router_path])
         if no_prose:
