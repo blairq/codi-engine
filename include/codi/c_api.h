@@ -116,6 +116,21 @@ int codi_engine_decode_batch(codi_engine_t* eng,
                              size_t batch_size,
                              uint32_t* out_next_tokens);
 
+// -----------------------------------------------------------------------------
+// MTP Recursivo Opcional para Prosa (.bacodi.mtp)
+// -----------------------------------------------------------------------------
+// Carga un archivo auxiliar .bacodi.mtp (formato CODIMTP1, ~65 MB FP16) compartiendo
+// embed_tokens y lm_head del modelo base. Activado solo cuando el primer token no es <tool_call>.
+int codi_engine_load_mtp(codi_engine_t* eng, const char* mtp_path, char* err_buf, size_t err_cap);
+int codi_engine_has_mtp(codi_engine_t* eng);
+
+// Genera n_draft (1..8) tokens borrador recursivos a partir del último hidden state del slot 0
+// y el token recién confirmado cur_token_id, sin modificar el estado GDN/KV del modelo base.
+int codi_engine_mtp_draft(codi_engine_t* eng,
+                          uint32_t cur_token_id,
+                          uint32_t n_draft,
+                          uint32_t* out_draft_tokens);
+
 #ifdef __cplusplus
 }
 #endif

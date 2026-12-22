@@ -356,6 +356,13 @@ void launch_mlp_swiglu_had_batch(
     int batch_m,
     cudaStream_t stream);
 
+void launch_silu_mul(
+    const float* d_gate,
+    const float* d_up,
+    float* d_out,
+    int n,
+    cudaStream_t stream);
+
 // 6) Super-Kernel Puente CODI Kronecker + Posiciones en dispositivo + Argmax Determinista
 void launch_codi_bridge(
     float* d_x_res,

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -150,6 +151,45 @@ struct CodiGpuWorkspace {
     uint32_t* d_verify_preds = nullptr;// [M] predicciones argmax en verify_tokens / batch
 };
 
+struct CodiMtpHeader {
+    char     magic[8];     // "CODIMTP1"
+    uint32_t version;      // 1
+    uint32_t hidden_size;  // D (ej. 2560)
+    uint32_t inter_size;   // I (ej. 2560)
+    uint32_t flags;        // 0 (pesos lineales FP16 [out, in], normas FP32 [D])
+    float    rms_eps;      // 1e-6f
+    uint8_t  reserved[36];
+};
+static_assert(sizeof(CodiMtpHeader) == 64);
+
+struct MtpGpu {
+    bool loaded = false;
+    uint32_t hidden_size = 0;
+    uint32_t inter_size = 0;
+    float rms_eps = 1e-6f;
+    // Pesos en VRAM
+    float* norm_h = nullptr;
+    float* norm_e = nullptr;
+    void*  fc_fuse = nullptr;  // FP16 [D, 2*D]
+    float* norm_ffn = nullptr;
+    void*  w_gate = nullptr;   // FP16 [I, D]
+    void*  w_up = nullptr;     // FP16 [I, D]
+    void*  w_down = nullptr;   // FP16 [D, I]
+    float* norm_out = nullptr;
+    // Scratch exclusivo MTP (nunca modifica x_res ni GDN/KV del slot 0)
+    float* h_cur = nullptr;    // [D]
+    float* e = nullptr;        // [D]
+    float* cat = nullptr;      // [2*D]
+    float* u = nullptr;        // [D]
+    float* gate = nullptr;     // [I]
+    float* up = nullptr;       // [I]
+    float* act = nullptr;      // [I]
+    float* logits = nullptr;   // [V_act]
+    uint32_t* d_tok = nullptr;        // [1]
+    uint32_t* d_out_tokens = nullptr; // [8]
+    std::vector<void*> allocs;
+};
+
 } // namespace
 
 struct Engine::Impl {
@@ -170,6 +210,8 @@ struct Engine::Impl {
     int32_t* d_orig_to_act = nullptr;
     uint32_t embed_fallback_act_id = 0;
     CodiGpuWorkspace ws{};
+    MtpGpu mtp{};
+    std::string mtp_path_loaded;
 
     bool is_rotated = false;
     bool has_pruned_lm_head = false;
@@ -347,9 +389,17 @@ struct Engine::Impl {
         }
     }
 
+    void release_mtp_resources() {
+        for (void* p : mtp.allocs) {
+            cudaFree(p);
+        }
+        mtp = MtpGpu{};
+    }
+
     void release_gpu_resources() {
         cudaSetDevice(device_index);
         release_slot_allocs();
+        release_mtp_resources();
         if (stream) {
             cudaStreamSynchronize(stream);
             cudaStreamDestroy(stream);
@@ -1075,6 +1125,161 @@ struct Engine::Impl {
         return true;
     }
 
+    bool load_mtp(const char* path, std::string* err_out) {
+        if (hibernated || !path) {
+            if (err_out) *err_out = "Engine hibernated or null mtp_path";
+            return false;
+        }
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            if (err_out) *err_out = std::string("Cannot open MTP file: ") + path;
+            return false;
+        }
+        const size_t file_sz = static_cast<size_t>(ifs.tellg());
+        if (file_sz < sizeof(CodiMtpHeader)) {
+            if (err_out) *err_out = "MTP file too small";
+            return false;
+        }
+        std::vector<uint8_t> buf(file_sz);
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(file_sz))) {
+            if (err_out) *err_out = "Failed to read MTP file";
+            return false;
+        }
+
+        CodiMtpHeader hdr{};
+        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+        const auto& m = file.manifest();
+        if (std::memcmp(hdr.magic, "CODIMTP1", 8) != 0 || hdr.version != 1 ||
+            hdr.hidden_size != m.hidden_size || hdr.inter_size == 0 || hdr.flags != 0) {
+            if (err_out) *err_out = "Invalid CODIMTP1 header or hidden_size mismatch";
+            return false;
+        }
+
+        auto align64 = [](size_t off) -> size_t { return (off + 63u) & ~size_t(63u); };
+        const size_t D = hdr.hidden_size;
+        const size_t I = hdr.inter_size;
+        const size_t V = m.active_vocab_size;
+
+        size_t off = align64(sizeof(CodiMtpHeader));
+        const size_t sz_norm = D * sizeof(float);
+        const size_t sz_fuse = D * (2 * D) * sizeof(uint16_t);
+        const size_t sz_gu   = I * D * sizeof(uint16_t);
+        const size_t sz_dn   = D * I * sizeof(uint16_t);
+
+        size_t off_norm_h   = off; off = align64(off + sz_norm);
+        size_t off_norm_e   = off; off = align64(off + sz_norm);
+        size_t off_fc_fuse  = off; off = align64(off + sz_fuse);
+        size_t off_norm_ffn = off; off = align64(off + sz_norm);
+        size_t off_w_gate   = off; off = align64(off + sz_gu);
+        size_t off_w_up     = off; off = align64(off + sz_gu);
+        size_t off_w_down   = off; off = align64(off + sz_dn);
+        size_t off_norm_out = off; size_t end_off = off + sz_norm;
+        if (end_off > file_sz) {
+            if (err_out) *err_out = "Truncated CODIMTP1 file";
+            return false;
+        }
+
+        CUDA_CHECK(cudaSetDevice(device_index));
+        release_mtp_resources();
+
+        auto mtp_alloc = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
+            mtp.allocs.push_back(p);
+            return p;
+        };
+        auto mtp_upload = [&](size_t src_off, size_t bytes) -> void* {
+            void* p = mtp_alloc(bytes);
+            if (!p) return nullptr;
+            if (cudaMemcpy(p, buf.data() + src_off, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+            return p;
+        };
+
+        mtp.norm_h   = static_cast<float*>(mtp_upload(off_norm_h, sz_norm));
+        mtp.norm_e   = static_cast<float*>(mtp_upload(off_norm_e, sz_norm));
+        mtp.fc_fuse  = mtp_upload(off_fc_fuse, sz_fuse);
+        mtp.norm_ffn = static_cast<float*>(mtp_upload(off_norm_ffn, sz_norm));
+        mtp.w_gate   = mtp_upload(off_w_gate, sz_gu);
+        mtp.w_up     = mtp_upload(off_w_up, sz_gu);
+        mtp.w_down   = mtp_upload(off_w_down, sz_dn);
+        mtp.norm_out = static_cast<float*>(mtp_upload(off_norm_out, sz_norm));
+
+        mtp.h_cur        = static_cast<float*>(mtp_alloc(D * sizeof(float)));
+        mtp.e            = static_cast<float*>(mtp_alloc(D * sizeof(float)));
+        mtp.cat          = static_cast<float*>(mtp_alloc(2 * D * sizeof(float)));
+        mtp.u            = static_cast<float*>(mtp_alloc(D * sizeof(float)));
+        mtp.gate         = static_cast<float*>(mtp_alloc(I * sizeof(float)));
+        mtp.up           = static_cast<float*>(mtp_alloc(I * sizeof(float)));
+        mtp.act          = static_cast<float*>(mtp_alloc(I * sizeof(float)));
+        mtp.logits       = static_cast<float*>(mtp_alloc(V * sizeof(float)));
+        mtp.d_tok        = static_cast<uint32_t*>(mtp_alloc(sizeof(uint32_t)));
+        mtp.d_out_tokens = static_cast<uint32_t*>(mtp_alloc(8 * sizeof(uint32_t)));
+
+        if (!mtp.norm_h || !mtp.norm_e || !mtp.fc_fuse || !mtp.norm_ffn ||
+            !mtp.w_gate || !mtp.w_up || !mtp.w_down || !mtp.norm_out ||
+            !mtp.h_cur || !mtp.e || !mtp.cat || !mtp.u || !mtp.gate ||
+            !mtp.up || !mtp.act || !mtp.logits || !mtp.d_tok || !mtp.d_out_tokens) {
+            release_mtp_resources();
+            if (err_out) *err_out = "CUDA allocation failed for MTP";
+            return false;
+        }
+        mtp.hidden_size = hdr.hidden_size;
+        mtp.inter_size  = hdr.inter_size;
+        mtp.rms_eps     = (hdr.rms_eps > 0.0f) ? hdr.rms_eps : 1e-6f;
+        mtp.loaded      = true;
+        mtp_path_loaded = path;
+        return true;
+    }
+
+    bool mtp_draft(uint32_t cur_token_id, uint32_t n_draft, uint32_t* out_draft_tokens) {
+        if (hibernated || !mtp.loaded || !out_draft_tokens || n_draft == 0 || n_draft > 8) return false;
+        cudaSetDevice(device_index);
+        const auto& m = file.manifest();
+        const int D = static_cast<int>(mtp.hidden_size);
+        const int I = static_cast<int>(mtp.inter_size);
+        const int V = static_cast<int>(m.active_vocab_size);
+
+        if (cudaMemcpyAsync(mtp.h_cur, ws.x_res, static_cast<size_t>(D) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+        if (cudaMemcpyAsync(mtp.d_tok, &cur_token_id, sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+
+        for (uint32_t d = 0; d < n_draft; ++d) {
+            const uint32_t* tok_ptr = (d == 0) ? mtp.d_tok : (mtp.d_out_tokens + (d - 1));
+            cuda_kernels::launch_embed_lookup(
+                embed_tokens.data, embed_tokens.scales, embed_tokens.dtype,
+                tok_ptr, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
+                mtp.e, D, stream);
+            cuda_kernels::launch_rmsnorm(mtp.h_cur, mtp.norm_h, mtp.cat,     nullptr, D, mtp.rms_eps, stream);
+            cuda_kernels::launch_rmsnorm(mtp.e,     mtp.norm_e, mtp.cat + D, nullptr, D, mtp.rms_eps, stream);
+            cuda_kernels::launch_gemv(
+                mtp.cat, nullptr, mtp.fc_fuse, nullptr, nullptr,
+                mtp.h_cur, D, 2 * D, fmt::Dtype::W16_FP16, false, stream);
+            cuda_kernels::launch_rmsnorm(mtp.h_cur, mtp.norm_ffn, mtp.u, nullptr, D, mtp.rms_eps, stream);
+            cuda_kernels::launch_gemv(
+                mtp.u, nullptr, mtp.w_gate, nullptr, nullptr,
+                mtp.gate, I, D, fmt::Dtype::W16_FP16, false, stream);
+            cuda_kernels::launch_gemv(
+                mtp.u, nullptr, mtp.w_up, nullptr, nullptr,
+                mtp.up, I, D, fmt::Dtype::W16_FP16, false, stream);
+            cuda_kernels::launch_silu_mul(mtp.gate, mtp.up, mtp.act, I, stream);
+            cuda_kernels::launch_gemv(
+                mtp.act, nullptr, mtp.w_down, nullptr, nullptr,
+                mtp.h_cur, D, I, fmt::Dtype::W16_FP16, true, stream);
+            cuda_kernels::launch_rmsnorm(mtp.h_cur, mtp.norm_out, mtp.u, nullptr, D, mtp.rms_eps, stream);
+            cuda_kernels::launch_gemv(
+                mtp.u, nullptr, lm_head.data, lm_head.scales, lm_head.bias,
+                mtp.logits, V, D, lm_head.dtype, false, stream);
+            cuda_kernels::launch_argmax_deterministic(
+                mtp.logits, d_act_to_orig, ws.argmax_vals, ws.argmax_idxs, mtp.d_out_tokens + d, V, stream);
+        }
+
+        if (cudaMemcpyAsync(out_draft_tokens, mtp.d_out_tokens, static_cast<size_t>(n_draft) * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+        return cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
     bool decode_batch(const uint32_t* slot_ids, const uint32_t* in_tokens, size_t batch_size, uint32_t* out_next_tokens) {
         if (hibernated || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return false;
         for (size_t i = 0; i < batch_size; ++i) {
@@ -1454,6 +1659,9 @@ struct CapiBridge {
                                uint32_t num_steps, uint32_t* out_first_tokens);
     static bool decode_batch(Engine& e, const uint32_t* slot_ids, const uint32_t* in_tokens,
                              size_t batch_size, uint32_t* out_next_tokens);
+    static bool load_mtp(Engine& e, const char* mtp_path, std::string* err_out);
+    static bool has_mtp(Engine& e);
+    static bool mtp_draft(Engine& e, uint32_t cur_token_id, uint32_t n_draft, uint32_t* out_draft_tokens);
 };
 
 bool CapiBridge::run_codi_graph(Engine& e, uint32_t k, uint32_t* out_tok) {
@@ -1520,5 +1728,14 @@ bool CapiBridge::run_codi_batch(Engine& e, const uint32_t* slot_ids, size_t batc
 bool CapiBridge::decode_batch(Engine& e, const uint32_t* slot_ids, const uint32_t* in_tokens,
                               size_t batch_size, uint32_t* out_next_tokens) {
     return e.impl_->decode_batch(slot_ids, in_tokens, batch_size, out_next_tokens);
+}
+bool CapiBridge::load_mtp(Engine& e, const char* mtp_path, std::string* err_out) {
+    return e.impl_->load_mtp(mtp_path, err_out);
+}
+bool CapiBridge::has_mtp(Engine& e) {
+    return e.impl_->mtp.loaded;
+}
+bool CapiBridge::mtp_draft(Engine& e, uint32_t cur_token_id, uint32_t n_draft, uint32_t* out_draft_tokens) {
+    return e.impl_->mtp_draft(cur_token_id, n_draft, out_draft_tokens);
 }
 } // namespace codi

@@ -25,6 +25,9 @@ struct CapiBridge {
                                uint32_t num_steps, uint32_t* out_first_tokens);
     static bool decode_batch(Engine& e, const uint32_t* slot_ids, const uint32_t* in_tokens,
                              size_t batch_size, uint32_t* out_next_tokens);
+    static bool load_mtp(Engine& e, const char* mtp_path, std::string* err_out);
+    static bool has_mtp(Engine& e);
+    static bool mtp_draft(Engine& e, uint32_t cur_token_id, uint32_t n_draft, uint32_t* out_draft_tokens);
 };
 } // namespace codi
 
@@ -188,6 +191,32 @@ int codi_engine_decode_batch(codi_engine_t* eng,
                              uint32_t* out_next_tokens) {
     if (!eng || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return -1;
     return codi::CapiBridge::decode_batch(*eng->engine, slot_ids, in_tokens, batch_size, out_next_tokens) ? 0 : -1;
+}
+
+int codi_engine_load_mtp(codi_engine_t* eng, const char* mtp_path, char* err_buf, size_t err_cap) {
+    if (!eng || !mtp_path) {
+        copy_err("eng or mtp_path is null", err_buf, err_cap);
+        return -1;
+    }
+    std::string err;
+    if (!codi::CapiBridge::load_mtp(*eng->engine, mtp_path, &err)) {
+        copy_err(err, err_buf, err_cap);
+        return -1;
+    }
+    return 0;
+}
+
+int codi_engine_has_mtp(codi_engine_t* eng) {
+    if (!eng) return 0;
+    return codi::CapiBridge::has_mtp(*eng->engine) ? 1 : 0;
+}
+
+int codi_engine_mtp_draft(codi_engine_t* eng,
+                          uint32_t cur_token_id,
+                          uint32_t n_draft,
+                          uint32_t* out_draft_tokens) {
+    if (!eng || !out_draft_tokens || n_draft == 0 || n_draft > 8) return -1;
+    return codi::CapiBridge::mtp_draft(*eng->engine, cur_token_id, n_draft, out_draft_tokens) ? 0 : -1;
 }
 
 } // extern "C"

@@ -313,11 +313,13 @@ class CodiRuntime:
         threads: int = 16,
         max_slots: int = 8,
         enable_trie: bool = True,
+        mtp_path: str | Path | None = None,
         mock: bool = False,
         lib_path: str | Path | None = None,
     ):
         self.mock = bool(mock)
         self.model_path = Path(model_path) if model_path else None
+        self.mtp_path = Path(mtp_path) if mtp_path else None
         self.model_name = self.model_path.stem if self.model_path else "codi-mock-v10-es"
         self.device_index = int(device_index)
         self.threads = int(threads)
@@ -329,6 +331,7 @@ class CodiRuntime:
         self.backend_name: str = "mock" if self.mock else backend
         self.supports_level2: bool = False
         self.has_verify_tokens: bool = False
+        self.has_mtp: bool = False
         self.max_slots: int = 1
         self.prefix_text: str = ""
         self.trie: ToolSpecTrie | None = None
@@ -455,6 +458,32 @@ class CodiRuntime:
             self.max_slots = 1
 
         self._lib.codi_engine_get_info(self._handle, ctypes.byref(self.info))
+        self._maybe_load_mtp()
+
+    def _maybe_load_mtp(self) -> None:
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_load_mtp"):
+            self.has_mtp = False
+            return
+        cand: Path | None = self.mtp_path
+        if cand is None and self.model_path is not None:
+            auto_cand = Path(str(self.model_path) + ".mtp")
+            if auto_cand.is_file():
+                cand = auto_cand
+        if cand is None or not cand.is_file():
+            self.has_mtp = False
+            return
+        err_buf = ctypes.create_string_buffer(512)
+        rc = self._lib.codi_engine_load_mtp(
+            self._handle,
+            str(cand).encode("utf-8"),
+            err_buf,
+            ctypes.c_size_t(len(err_buf)),
+        )
+        if rc == 0 and hasattr(self._lib, "codi_engine_has_mtp"):
+            self.has_mtp = bool(self._lib.codi_engine_has_mtp(self._handle))
+            self.mtp_path = cand
+        else:
+            self.has_mtp = False
 
     @staticmethod
     def _bind_signatures(L: ctypes.CDLL) -> None:
@@ -546,6 +575,28 @@ class CodiRuntime:
             ]
             L.codi_engine_decode_batch.restype = ctypes.c_int
 
+        if hasattr(L, "codi_engine_load_mtp"):
+            L.codi_engine_load_mtp.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            L.codi_engine_load_mtp.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_has_mtp"):
+            L.codi_engine_has_mtp.argtypes = [ctypes.c_void_p]
+            L.codi_engine_has_mtp.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_mtp_draft"):
+            L.codi_engine_mtp_draft.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            L.codi_engine_mtp_draft.restype = ctypes.c_int
+
     def _load_prefix_text(self) -> None:
         if not self.model_path:
             return
@@ -572,6 +623,7 @@ class CodiRuntime:
             "max_slots": self.max_slots,
             "level2_batching": self.supports_level2,
             "trie_enabled": self.trie is not None,
+            "mtp_enabled": self.has_mtp,
             "has_prefix_snapshot": bool(self.info.has_prefix_snapshot),
             "prefix_num_tokens": int(self.info.prefix_num_tokens),
             "codi_k": int(self.info.codi_k),
@@ -1016,3 +1068,19 @@ class CodiRuntime:
         if rc != 0:
             raise RuntimeError(f"codi_engine_verify_tokens falló (rc={rc})")
         return [int(out_arr[i]) for i in range(out_n.value)]
+
+    def mtp_draft(self, cur_token: int, n_draft: int = 3) -> list[int]:
+        if self.mock or not self.has_mtp or n_draft <= 0:
+            return []
+        assert self._lib is not None and self._handle is not None
+        nd = max(1, min(8, int(n_draft)))
+        out_arr = (ctypes.c_uint32 * nd)()
+        rc = self._lib.codi_engine_mtp_draft(
+            self._handle,
+            ctypes.c_uint32(cur_token),
+            ctypes.c_uint32(nd),
+            out_arr,
+        )
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_mtp_draft falló (rc={rc})")
+        return [int(out_arr[i]) for i in range(nd)]

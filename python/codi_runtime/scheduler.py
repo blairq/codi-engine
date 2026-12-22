@@ -84,6 +84,8 @@ class _ActiveSlot:
     first_token_at: float = 0.0
     last_token_at: float = 0.0
     used_trie: bool = False
+    used_mtp: bool = False
+    is_tool_call: bool = False
     max_batch_seen: int = 1
 
 
@@ -257,6 +259,8 @@ class ContinuousBatchScheduler:
             batch_mode = "continuous_batch"
         elif slot.used_trie:
             batch_mode = "single_trie"
+        elif slot.used_mtp:
+            batch_mode = "single_mtp"
         else:
             batch_mode = "single"
 
@@ -368,6 +372,8 @@ class ContinuousBatchScheduler:
                             free_slots.sort()
                         else:
                             slot.cur_tok = first_tok
+                            first_txt = self.runtime.decode([first_tok], skip_special_tokens=False)
+                            slot.is_tool_call = ("<tool_call>" in first_txt) or first_txt.lstrip().startswith("<tool")
                             self._emit_token(slot, first_tok)
                             if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
                                 self._finish_slot(slot, "length")
@@ -401,21 +407,34 @@ class ContinuousBatchScheduler:
                 slots_max=max_slots,
             )
 
-            # 3. Single-slot Trie speculative decode fast path
-            if (
-                cur_batch == 1
-                and self.runtime.trie is not None
-                and self.runtime.has_verify_tokens
-                and 0 in active
-            ):
+            # 3. Single-slot speculative decode fast path (Trie para <tool_call>, MTP para prosa)
+            if cur_batch == 1 and self.runtime.has_verify_tokens and 0 in active:
                 slot = active[0]
-                draft = self.runtime.trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
+                draft: list[int] = []
+                draft_kind = ""
+                if slot.is_tool_call and self.runtime.trie is not None:
+                    draft = self.runtime.trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
+                    if draft:
+                        draft_kind = "trie"
+                elif (not slot.is_tool_call) and self.runtime.has_mtp:
+                    rem = max(0, slot.request.max_tokens - len(slot.gen_ids))
+                    if rem > 1:
+                        draft = self.runtime.mtp_draft(slot.cur_tok, n_draft=min(3, rem - 1))
+                        if draft:
+                            draft_kind = "mtp"
+                elif self.runtime.trie is not None:
+                    draft = self.runtime.trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
+                    if draft:
+                        draft_kind = "trie"
+
                 if draft:
                     try:
-                        t_step = time.perf_counter()
                         accepted = self.runtime.verify_tokens([slot.cur_tok] + draft)
                         now = time.perf_counter()
-                        slot.used_trie = True
+                        if draft_kind == "trie":
+                            slot.used_trie = True
+                        elif draft_kind == "mtp":
+                            slot.used_mtp = True
                         self.metrics.add_trie_step(len(accepted))
                         self.metrics.add_generation_tokens(len(accepted))
                         itl = (now - slot.last_token_at) / max(1, len(accepted))

@@ -2508,6 +2508,42 @@ struct LayerCpu {
     MlpLayerCpu  mlp;
 };
 
+struct CodiMtpHeader {
+    char     magic[8];     // "CODIMTP1"
+    uint32_t version;      // 1
+    uint32_t hidden_size;  // D (ej. 2560)
+    uint32_t inter_size;   // I (ej. 2560)
+    uint32_t flags;        // 0 (pesos lineales FP16 [out, in], normas FP32 [D])
+    float    rms_eps;      // 1e-6f
+    uint8_t  reserved[36];
+};
+static_assert(sizeof(CodiMtpHeader) == 64);
+
+struct MtpCpu {
+    bool loaded = false;
+    uint32_t hidden_size = 0;
+    uint32_t inter_size = 0;
+    float rms_eps = 1e-6f;
+    std::vector<uint8_t> raw_buf;
+    const float* norm_h   = nullptr;
+    const float* norm_e   = nullptr;
+    CpuTensor    fc_fuse;
+    const float* norm_ffn = nullptr;
+    CpuTensor    w_gate;
+    CpuTensor    w_up;
+    CpuTensor    w_down;
+    const float* norm_out = nullptr;
+    // Scratch exclusivo MTP (nunca modifica slot_x_res ni GDN/KV del slot 0)
+    std::vector<float> h_cur;
+    std::vector<float> e;
+    std::vector<float> cat;
+    std::vector<float> u;
+    std::vector<float> gate;
+    std::vector<float> up;
+    std::vector<float> act;
+    std::vector<float> logits;
+};
+
 struct CpuEngine {
     std::string model_path;
     std::string cpu_name;
@@ -2578,6 +2614,7 @@ struct CpuEngine {
     std::vector<float> logits_b;
     std::vector<uint32_t> gdn_layer_idxs;
     static constexpr uint32_t kMaxVerifyTokens = 16;
+    MtpCpu mtp;
 
     bool bind_tensor(const std::string& name, CpuTensor& out, std::string* err_out) {
         const auto* te = file.find_tensor(name);
@@ -2644,6 +2681,7 @@ struct CpuEngine {
         conv_out_b.clear(); gdn_out_b.clear(); q_work_b.clear(); gate_buf_b.clear();
         attn_out_b.clear(); mlp_act_b.clear(); x_pack_b.clear(); logits_b.clear();
         gdn_layer_idxs.clear();
+        mtp = MtpCpu{};
         mapped_weights_bytes = 0;
         state_bytes = 0;
         slot_state_bytes = 0;
@@ -4697,6 +4735,127 @@ struct CpuEngine {
         return true;
     }
 
+    bool load_mtp(const char* path, std::string* err_out) {
+        if (hibernated || !path) {
+            if (err_out) *err_out = "Engine hibernated or null mtp_path";
+            return false;
+        }
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            if (err_out) *err_out = std::string("Cannot open MTP file: ") + path;
+            return false;
+        }
+        const size_t file_sz = static_cast<size_t>(ifs.tellg());
+        if (file_sz < sizeof(CodiMtpHeader)) {
+            if (err_out) *err_out = "MTP file too small";
+            return false;
+        }
+        std::vector<uint8_t> buf(file_sz);
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(file_sz))) {
+            if (err_out) *err_out = "Failed to read MTP file";
+            return false;
+        }
+
+        CodiMtpHeader hdr{};
+        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+        const auto& m = file.manifest();
+        if (std::memcmp(hdr.magic, "CODIMTP1", 8) != 0 || hdr.version != 1 ||
+            hdr.hidden_size != m.hidden_size || hdr.inter_size == 0 || hdr.flags != 0) {
+            if (err_out) *err_out = "Invalid CODIMTP1 header or hidden_size mismatch";
+            return false;
+        }
+
+        auto align64 = [](size_t off) -> size_t { return (off + 63u) & ~size_t(63u); };
+        const size_t D = hdr.hidden_size;
+        const size_t I = hdr.inter_size;
+        const size_t V = m.active_vocab_size;
+
+        size_t off = align64(sizeof(CodiMtpHeader));
+        const size_t sz_norm = D * sizeof(float);
+        const size_t sz_fuse = D * (2 * D) * sizeof(uint16_t);
+        const size_t sz_gu   = I * D * sizeof(uint16_t);
+        const size_t sz_dn   = D * I * sizeof(uint16_t);
+
+        size_t off_norm_h   = off; off = align64(off + sz_norm);
+        size_t off_norm_e   = off; off = align64(off + sz_norm);
+        size_t off_fc_fuse  = off; off = align64(off + sz_fuse);
+        size_t off_norm_ffn = off; off = align64(off + sz_norm);
+        size_t off_w_gate   = off; off = align64(off + sz_gu);
+        size_t off_w_up     = off; off = align64(off + sz_gu);
+        size_t off_w_down   = off; off = align64(off + sz_dn);
+        size_t off_norm_out = off; size_t end_off = off + sz_norm;
+        if (end_off > file_sz) {
+            if (err_out) *err_out = "Truncated CODIMTP1 file";
+            return false;
+        }
+
+        mtp = MtpCpu{};
+        mtp.raw_buf = std::move(buf);
+        const uint8_t* base = mtp.raw_buf.data();
+
+        auto bind_fp16 = [&](size_t offset, uint32_t out_f, uint32_t in_f, size_t bytes) -> CpuTensor {
+            CpuTensor t{};
+            t.data  = base + offset;
+            t.dtype = fmt::Dtype::W16_FP16;
+            t.out_f = out_f;
+            t.in_f  = in_f;
+            t.bytes = bytes;
+            return t;
+        };
+
+        mtp.norm_h   = reinterpret_cast<const float*>(base + off_norm_h);
+        mtp.norm_e   = reinterpret_cast<const float*>(base + off_norm_e);
+        mtp.fc_fuse  = bind_fp16(off_fc_fuse, static_cast<uint32_t>(D), static_cast<uint32_t>(2 * D), sz_fuse);
+        mtp.norm_ffn = reinterpret_cast<const float*>(base + off_norm_ffn);
+        mtp.w_gate   = bind_fp16(off_w_gate,  static_cast<uint32_t>(I), static_cast<uint32_t>(D), sz_gu);
+        mtp.w_up     = bind_fp16(off_w_up,    static_cast<uint32_t>(I), static_cast<uint32_t>(D), sz_gu);
+        mtp.w_down   = bind_fp16(off_w_down,  static_cast<uint32_t>(D), static_cast<uint32_t>(I), sz_dn);
+        mtp.norm_out = reinterpret_cast<const float*>(base + off_norm_out);
+
+        mtp.hidden_size = hdr.hidden_size;
+        mtp.inter_size  = hdr.inter_size;
+        mtp.rms_eps     = (hdr.rms_eps > 0.0f) ? hdr.rms_eps : 1e-6f;
+        mtp.h_cur.resize(D);
+        mtp.e.resize(D);
+        mtp.cat.resize(2 * D);
+        mtp.u.resize(D);
+        mtp.gate.resize(I);
+        mtp.up.resize(I);
+        mtp.act.resize(I);
+        mtp.logits.resize(V);
+        mtp.loaded = true;
+        return true;
+    }
+
+    bool mtp_draft(uint32_t cur_token_id, uint32_t n_draft, uint32_t* out_draft_tokens) {
+        if (hibernated || !mtp.loaded || !out_draft_tokens || n_draft == 0 || n_draft > 8) return false;
+        const uint32_t D = mtp.hidden_size;
+        const uint32_t I = mtp.inter_size;
+
+        std::memcpy(mtp.h_cur.data(), slot_x_res[0].data(), static_cast<size_t>(D) * sizeof(float));
+        uint32_t tok = cur_token_id;
+
+        for (uint32_t d = 0; d < n_draft; ++d) {
+            embed_lookup_to(tok, mtp.e.data());
+            rmsnorm_f32(mtp.h_cur.data(), mtp.norm_h, mtp.cat.data(),     D, mtp.rms_eps);
+            rmsnorm_f32(mtp.e.data(),     mtp.norm_e, mtp.cat.data() + D, D, mtp.rms_eps);
+            dispatch_gemv(pool, mtp.cat.data(), mtp.fc_fuse, mtp.h_cur.data(), false);
+            rmsnorm_f32(mtp.h_cur.data(), mtp.norm_ffn, mtp.u.data(), D, mtp.rms_eps);
+            dispatch_gemv(pool, mtp.u.data(), mtp.w_gate, mtp.gate.data(), false);
+            dispatch_gemv(pool, mtp.u.data(), mtp.w_up,   mtp.up.data(),   false);
+            for (uint32_t i = 0; i < I; ++i) {
+                mtp.act[i] = silu_f32(mtp.gate[i]) * mtp.up[i];
+            }
+            dispatch_gemv(pool, mtp.act.data(), mtp.w_down, mtp.h_cur.data(), true);
+            rmsnorm_f32(mtp.h_cur.data(), mtp.norm_out, mtp.u.data(), D, mtp.rms_eps);
+            dispatch_gemv(pool, mtp.u.data(), lm_head, mtp.logits.data(), false);
+            tok = argmax_logits(mtp.logits.data());
+            out_draft_tokens[d] = tok;
+        }
+        return true;
+    }
+
     bool decode_batch(const uint32_t* slot_ids, const uint32_t* in_tokens, size_t batch_size, uint32_t* out_next_tokens) {
         if (hibernated || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return false;
         for (size_t i = 0; i < batch_size; ++i) {
@@ -5242,6 +5401,32 @@ int codi_engine_decode_batch(codi_engine_t* eng,
                              uint32_t* out_next_tokens) {
     if (!eng || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return -1;
     return eng->eng->decode_batch(slot_ids, in_tokens, batch_size, out_next_tokens) ? 0 : -1;
+}
+
+int codi_engine_load_mtp(codi_engine_t* eng, const char* mtp_path, char* err_buf, size_t err_cap) {
+    if (!eng || !mtp_path) {
+        codi::cpu::copy_err("eng or mtp_path is null", err_buf, err_cap);
+        return -1;
+    }
+    std::string err;
+    if (!eng->eng->load_mtp(mtp_path, &err)) {
+        codi::cpu::copy_err(err, err_buf, err_cap);
+        return -1;
+    }
+    return 0;
+}
+
+int codi_engine_has_mtp(codi_engine_t* eng) {
+    if (!eng) return 0;
+    return eng->eng->mtp.loaded ? 1 : 0;
+}
+
+int codi_engine_mtp_draft(codi_engine_t* eng,
+                          uint32_t cur_token_id,
+                          uint32_t n_draft,
+                          uint32_t* out_draft_tokens) {
+    if (!eng || !out_draft_tokens || n_draft == 0 || n_draft > 8) return -1;
+    return eng->eng->mtp_draft(cur_token_id, n_draft, out_draft_tokens) ? 0 : -1;
 }
 
 int codi_cpu_set_threads(codi_engine_t* eng, int32_t num_threads) {

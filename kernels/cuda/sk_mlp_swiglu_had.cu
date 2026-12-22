@@ -32,6 +32,16 @@ __global__ void k_mlp_swiglu_had(const float* __restrict__ gate_up,
     }
 }
 
+__global__ void k_silu_mul(const float* __restrict__ gate,
+                           const float* __restrict__ up,
+                           float* __restrict__ out,
+                           int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = silu_f32(gate[i]) * up[i];
+    }
+}
+
 } // namespace
 
 void launch_mlp_swiglu_had(const float* d_gate_up, float* d_mlp_act,
@@ -49,6 +59,12 @@ void launch_mlp_swiglu_had_batch(const float* d_gate_up, float* d_mlp_act,
     size_t smem_bytes = static_cast<size_t>(blk) * sizeof(float);
     dim3 grid(n_blk, batch_m);
     k_mlp_swiglu_had<<<grid, threads, smem_bytes, stream>>>(d_gate_up, d_mlp_act, intermediate_size, blk, do_had);
+}
+
+void launch_silu_mul(const float* d_gate, const float* d_up, float* d_out, int n, cudaStream_t stream) {
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    k_silu_mul<<<blocks, threads, 0, stream>>>(d_gate, d_up, d_out, n);
 }
 
 } // namespace codi::cuda_kernels
