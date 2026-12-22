@@ -1593,7 +1593,7 @@ def make_handler(app: StudioApp, api_token: str = ""):
             # do not carry external tunnel headers (CF-Connecting-IP / X-Forwarded-Host).
             is_external_tunnel = bool(
                 self.headers.get("CF-Connecting-IP")
-                or (self.headers.get("X-Forwarded-Host") and "trycloudflare.com" in (self.headers.get("X-Forwarded-Host") or ""))
+                or (self.headers.get("X-Forwarded-Host") and any(d in (self.headers.get("X-Forwarded-Host") or "") for d in ("trycloudflare.com", "lhr.life", "serveo.net")))
             )
             if not is_external_tunnel:
                 return True
