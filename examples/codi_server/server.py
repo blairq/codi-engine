@@ -69,7 +69,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -241,6 +241,22 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/v1/toolpacks":
+            if not self._check_auth():
+                return
+            packs = self.server.runtime.list_toolpacks()
+            rcfg = self.server.runtime.get_router_config()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "object": "list",
+                    "count": len(packs),
+                    "router_config": rcfg.to_dict(),
+                    "data": [p.to_dict() for p in packs],
+                },
+            )
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
 
     def do_POST(self) -> None:
@@ -253,7 +269,70 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._handle_chat_completions()
             return
 
+        if route == "/v1/toolpacks/load":
+            if not self._check_auth():
+                return
+            self._handle_toolpack_load()
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path.rstrip("/")
+
+        if route.startswith("/v1/toolpacks/"):
+            if not self._check_auth():
+                return
+            raw_id = route[len("/v1/toolpacks/") :].strip("/")
+            try:
+                pack_id = int(raw_id)
+                if pack_id <= 0:
+                    raise ValueError("pack_id must be positive")
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": {"message": f"Invalid toolpack pack_id: {raw_id!r}"}},
+                )
+                return
+            try:
+                self.server.runtime.unload_toolpack(pack_id)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
+                return
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
+                return
+            self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+            self._send_json(HTTPStatus.OK, {"status": "unloaded", "pack_id": pack_id})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
+
+    def _handle_toolpack_load(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        path = body.get("path")
+        if not isinstance(path, str) or not path.strip():
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "'path' must be a non-empty string pointing to a .toolpack file"}},
+            )
+            return
+        try:
+            info = self.server.runtime.load_toolpack(path.strip())
+        except FileNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
+            return
+        except ValueError as exc:
+            self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": {"message": str(exc)}})
+            return
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
+            return
+        self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+        self._send_json(HTTPStatus.OK, {"status": "loaded", "toolpack": info.to_dict()})
 
     def _handle_chat_completions(self) -> None:
         body = self._read_json_body()
@@ -412,6 +491,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-auth", action="store_true", help="Disable API key authentication")
     ap.add_argument("--no-trie", action="store_true", help="Disable lossless Trie speculative decoding")
     ap.add_argument("--codi-k", type=int, default=None, help="Override CODI latent steps K (default: model header)")
+    ap.add_argument(
+        "--toolpack",
+        action="append",
+        default=[],
+        help="Path to .toolpack file to preload at startup (repeatable)",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -431,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         max_slots=args.max_slots,
         enable_trie=not args.no_trie,
         codi_k_override=args.codi_k,
+        toolpacks=args.toolpack,
         mock=args.mock,
     )
     metrics = PrometheusMetrics()

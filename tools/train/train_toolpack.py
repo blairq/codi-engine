@@ -1,0 +1,1374 @@
+#!/usr/bin/env python3
+"""Train modular .toolpack (CODITP01) LoRA branches and joint Tool Tree routers.
+
+Design guarantees (Section 5.3):
+  - 100% domain-agnostic; zero default system prompt (`short_system=""`), zero `<tools>` in prompt.
+  - Base model weights remain 100% frozen.
+  - Prefill + K CODI steps execute under `model.disable_adapter(), torch.no_grad()` so every
+    branch adapter and router vector lives in the exact frozen base `z_{K-1}` latent space.
+  - Only `commit_steps` (default 1) + completion tokens run with gradients enabled.
+  - Exact FP64 Hadamard rotation + Frobenius FP16 balancing + automatic parity check (< 2e-3).
+  - Joint router calibration (`train_router`) updates Section 1B in-place in ~10s without
+    re-training any LoRA adapter or touching Section 3/4 bytes.
+  - Mandatory linear `@@TP` progress reporting in every phase.
+"""
+from __future__ import annotations
+
+import copy
+import datetime
+import json
+import math
+import os
+import random
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("PYTHONWARNINGS", "ignore")
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(ROOT / "python"))
+
+from .dataset import CorpusExample, load_corpus_file, load_splits
+from .toolpack_io import (
+    HF_SUFFIX_TO_TARGET_ID,
+    INPUT_RESIDUAL_TARGETS,
+    OUTPUT_RESIDUAL_TARGETS,
+    TARGET_ID_TO_HF_SUFFIX,
+    LoraTargetId,
+    RouterMode,
+    ToolpackFile,
+    ToolpackFlags,
+    ToolpackWriter,
+    compute_base_fingerprint,
+    map_mlp_gate_up_row,
+    rotate_lora_pair_fp64,
+    rotate_vector_q_res_fp64,
+    update_toolpack_router,
+)
+
+
+def _tp(msg: str) -> None:
+    print(f"@@TP {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# ToolPack layer/projection profiles (Section 2.3)
+# ---------------------------------------------------------------------------
+
+TOOLPACK_PROFILES: dict[str, dict[str, Any]] = {
+    "toolpack_lite": {
+        "layer_range": "upper_half",
+        "targets": [
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
+    "toolpack_std": {
+        "layer_range": "upper_half",
+        "targets": [
+            LoraTargetId.GDN_IN_QKV,
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_Q_PROJ,
+            LoraTargetId.ATTN_V_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
+    "toolpack_all_mid": {
+        "layer_range": "all",
+        "targets": [
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
+    "toolpack_full": {
+        "layer_range": "all",
+        "targets": [
+            LoraTargetId.GDN_IN_QKV,
+            LoraTargetId.GDN_IN_Z,
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_Q_PROJ,
+            LoraTargetId.ATTN_K_PROJ,
+            LoraTargetId.ATTN_V_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_GATE,
+            LoraTargetId.MLP_UP,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
+}
+
+
+def resolve_profile_layers_and_targets(
+    profile: str,
+    num_layers: int,
+) -> tuple[list[int], list[LoraTargetId], list[str]]:
+    """Return (layer_indices, target_ids, peft_leaf_module_names) for a ToolPack profile."""
+    if profile not in TOOLPACK_PROFILES:
+        raise ValueError(f"Unknown ToolPack profile {profile!r}. Valid: {sorted(TOOLPACK_PROFILES)}")
+    spec = TOOLPACK_PROFILES[profile]
+    if spec["layer_range"] == "upper_half":
+        layers = list(range(num_layers // 2, num_layers))
+    else:
+        layers = list(range(num_layers))
+    targets: list[LoraTargetId] = list(spec["targets"])
+    leaf_names = sorted({TARGET_ID_TO_HF_SUFFIX[t].split(".")[-1] for t in targets})
+    return layers, targets, leaf_names
+
+
+# ---------------------------------------------------------------------------
+# Config dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ToolpackTrainConfig:
+    base_model: str = "Qwen/Qwen3.5-4B"
+    bacodi_path: str = ""
+    branch_name: str = ""
+    parent_branch: str = ""
+    description: str = ""
+    data_path: str = ""
+    negatives_path: Optional[str] = None
+    output_path: str = ""
+    profile: str = "toolpack_std"
+    lora_r: int = 8
+    lora_alpha: float = 8.0
+    lora_dropout: float = 0.05
+    epochs: float = 3.0
+    lr: float = 3e-4
+    batch_size: int = 8
+    micro_batch: int = 2
+    grad_clip: float = 1.0
+    function_weight: float = 4.0
+    per_example_norm: bool = True
+    neg_mix_ratio: float = 0.12
+    commit_steps: int = 1
+    codi_k_override: Optional[int] = None
+    tree_depth: int = 1
+    priority: int = 0
+    max_steps: int = 0
+    seed: int = 7
+    device: str = "cuda:0"
+    use_chat_template: bool = False
+
+
+@dataclass
+class RouterTrainConfig:
+    base_model: str = "Qwen/Qwen3.5-4B"
+    bacodi_path: str = ""
+    toolpacks: list[str] = field(default_factory=list)
+    data_path: str = ""
+    l2_reg: float = 1e-2
+    max_iter: int = 200
+    prose_threshold: float = 0.50
+    multi_branch_tau: float = 0.45
+    multi_branch_ratio: float = 0.65
+    codi_k_override: Optional[int] = None
+    device: str = "cuda:0"
+    use_chat_template: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Branch Trie JSON builder (Section 3.3)
+# ---------------------------------------------------------------------------
+
+_FUNC_BLOCK_RE = re.compile(r"<function=([^>\s]+)>(.*?)</function>", re.DOTALL)
+_PARAM_NAME_RE = re.compile(r"<parameter=([^>\s]+)>")
+
+
+def build_branch_trie_json(
+    branch_name: str,
+    completions: Sequence[str],
+    tokenizer: Any = None,
+    max_ctx: int = 8,
+) -> dict[str, Any]:
+    """Build the Section 3.3 Trie JSON schema purely from branch <tool_call> completions."""
+    tool_params: dict[str, list[str]] = {}
+    seq_counts: dict[tuple[int, ...], int] = {}
+
+    for comp in completions:
+        if not comp:
+            continue
+        for m in _FUNC_BLOCK_RE.finditer(comp):
+            fn_name = m.group(1).strip()
+            body = m.group(2)
+            if not fn_name:
+                continue
+            params = tool_params.setdefault(fn_name, [])
+            for pm in _PARAM_NAME_RE.finditer(body):
+                pname = pm.group(1).strip()
+                if pname and pname not in params:
+                    params.append(pname)
+
+        if tokenizer is not None and "<tool_call>" in comp:
+            # Extract deterministic prefix up to opening of first function/parameter
+            idx_fn = comp.find("<function=")
+            if idx_fn >= 0:
+                end_fn = comp.find(">", idx_fn)
+                if end_fn >= 0:
+                    prefix_str = comp[: end_fn + 1]
+                    toks = tuple(int(t) for t in tokenizer.encode(prefix_str, add_special_tokens=False))
+                    if toks:
+                        seq_counts[toks] = seq_counts.get(toks, 0) + 1
+
+    tools_list = [
+        {"name": fn, "parameters": params}
+        for fn, params in sorted(tool_params.items())
+    ]
+    sequences_list = [
+        {"tokens": list(toks), "weight": int(cnt)}
+        for toks, cnt in sorted(seq_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:128]
+    ]
+    return {
+        "format": "codi_tool_trie_v1",
+        "branch_name": branch_name,
+        "max_ctx": int(max_ctx),
+        "tools": tools_list,
+        "sequences": sequences_list,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Hadamard LoRA rotation parity verification (Section 2.2 & 5.3)
+# ---------------------------------------------------------------------------
+
+
+def verify_lora_rotation_parity(
+    target_id: LoraTargetId | int,
+    w_base: np.ndarray,
+    a_weight: np.ndarray,
+    b_weight: np.ndarray,
+    *,
+    lora_alpha: float,
+    signs: np.ndarray,
+    h_outer: Optional[np.ndarray] = None,
+    rmsnorm_scale: Optional[np.ndarray] = None,
+    had_down_block: int = 512,
+    had_o_block: int = 256,
+    had_out_block: int = 128,
+    max_abs_tol: float = 2e-3,
+    min_cosine: float = 0.99999,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Verify exact Hadamard invariance for a single projection + LoRA pair.
+
+    Compares unrotated `(W_base + (alpha/r) B A)` against rotated
+    `(W_base_rot + B_rot_fp16 @ A_rot_fp16)` on random Gaussian inputs.
+    """
+    import torch
+    from codi_dev.hadamard import apply_hadamard_blocks, apply_q_res, hadamard_pow2
+
+    tid = LoraTargetId(int(target_id))
+    rng = np.random.default_rng(seed)
+    w_f64 = np.asarray(w_base, dtype=np.float64)
+    a_f64 = np.asarray(a_weight, dtype=np.float64)
+    b_f64 = np.asarray(b_weight, dtype=np.float64)
+    out_f, in_f = w_f64.shape
+    r = a_f64.shape[0]
+    scale = float(lora_alpha) / float(r)
+
+    t_s = torch.as_tensor(np.asarray(signs, dtype=np.float64), dtype=torch.float64)
+    t_ho = (
+        torch.as_tensor(np.asarray(h_outer, dtype=np.float64), dtype=torch.float64)
+        if (h_outer is not None and np.asarray(h_outer).size > 0)
+        else None
+    )
+
+    a_rot_fp16, b_rot_fp16 = rotate_lora_pair_fp64(
+        tid,
+        a_f64,
+        b_f64,
+        lora_alpha=lora_alpha,
+        rotate_hadamard=True,
+        signs=signs,
+        h_outer=h_outer,
+        rmsnorm_scale=rmsnorm_scale,
+        had_down_block=had_down_block,
+        had_o_block=had_o_block,
+        had_out_block=had_out_block,
+        balance_fp16=True,
+    )
+    a_rot = a_rot_fp16.astype(np.float64)
+    b_rot = b_rot_fp16.astype(np.float64)
+
+    x_hat = rng.standard_normal((4, in_f)).astype(np.float64)
+    # Normalize rows to unit RMS (matching runtime rms_norm_unit)
+    x_hat = x_hat / np.sqrt(np.mean(x_hat * x_hat, axis=-1, keepdims=True) + 1e-6)
+
+    if tid in INPUT_RESIDUAL_TARGETS:
+        g = np.ones((1, in_f), dtype=np.float64) if rmsnorm_scale is None else np.asarray(rmsnorm_scale, dtype=np.float64).reshape(1, in_f)
+        x_eff = x_hat * g
+        y_ref_base = x_eff @ w_f64.T
+        y_ref_lora = scale * ((x_eff @ a_f64.T) @ b_f64.T)
+        y_ref = y_ref_base + y_ref_lora
+
+        w_rot = apply_q_res(torch.from_numpy(w_f64 * g), t_s, t_ho, transpose=False).numpy()
+        x_rot = apply_q_res(torch.from_numpy(x_hat), t_s, t_ho, transpose=False).numpy()
+        y_rot_base = x_rot @ w_rot.T
+        y_rot_lora = (x_rot @ a_rot.T) @ b_rot.T
+        y_rot = y_rot_base + y_rot_lora
+
+        # For MLP_GATE / MLP_UP also verify interleaved row mapping is bijective
+        if tid in (LoraTargetId.MLP_GATE, LoraTargetId.MLP_UP):
+            dst_rows = [map_mlp_gate_up_row(i, tid, had_down_block, out_f) for i in range(out_f)]
+            assert len(set(dst_rows)) == out_f, f"Non-bijective interleave map for {tid}"
+    elif tid in OUTPUT_RESIDUAL_TARGETS:
+        blk = (
+            had_out_block
+            if tid == LoraTargetId.GDN_OUT_PROJ
+            else (had_o_block if tid == LoraTargetId.ATTN_O_PROJ else had_down_block)
+        )
+        y_ref_unrot_base = x_hat @ w_f64.T
+        y_ref_unrot_lora = scale * ((x_hat @ a_f64.T) @ b_f64.T)
+        y_ref = apply_q_res(torch.from_numpy(y_ref_unrot_base + y_ref_unrot_lora), t_s, t_ho, transpose=False).numpy()
+        y_ref_lora = apply_q_res(torch.from_numpy(y_ref_unrot_lora), t_s, t_ho, transpose=False).numpy()
+
+        # W_rot = (Q_res^T @ W) @ diag(H_blk)
+        w_q = apply_q_res(torch.from_numpy(np.ascontiguousarray(w_f64.T)), t_s, t_ho, transpose=False).numpy().T
+        if blk > 0 and (in_f % blk == 0):
+            h_blk = hadamard_pow2(blk, dtype=torch.float64)
+            w_rot = apply_hadamard_blocks(torch.from_numpy(w_q), h_blk).numpy()
+            x_rot = apply_hadamard_blocks(torch.from_numpy(x_hat), h_blk).numpy()
+        else:
+            w_rot = w_q
+            x_rot = x_hat
+
+        y_rot_base = x_rot @ w_rot.T
+        y_rot_lora = (x_rot @ a_rot.T) @ b_rot.T
+        y_rot = y_rot_base + y_rot_lora
+    else:
+        raise ValueError(f"Unsupported target {tid}")
+
+    diff_total = np.abs(y_ref - y_rot)
+    diff_lora = np.abs(y_ref_lora - y_rot_lora)
+    max_abs_total = float(diff_total.max())
+    max_abs_lora = float(diff_lora.max())
+
+    def _cos(u: np.ndarray, v: np.ndarray) -> float:
+        uf = u.reshape(-1)
+        vf = v.reshape(-1)
+        denom = float(np.linalg.norm(uf) * np.linalg.norm(vf)) + 1e-12
+        return float(np.dot(uf, vf) / denom)
+
+    cos_total = _cos(y_ref, y_rot)
+    cos_lora = _cos(y_ref_lora, y_rot_lora)
+
+    if max_abs_lora > max_abs_tol or cos_lora < min_cosine:
+        raise AssertionError(
+            f"Hadamard LoRA parity failed for {tid.name}: "
+            f"max_abs_lora={max_abs_lora:.6e} (tol={max_abs_tol}), "
+            f"cos_lora={cos_lora:.8f} (min={min_cosine})"
+        )
+    return {
+        "max_abs_total": max_abs_total,
+        "max_abs_lora": max_abs_lora,
+        "cos_total": cos_total,
+        "cos_lora": cos_lora,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Router math: binary branch calibrator + joint multi-branch calibrator
+# ---------------------------------------------------------------------------
+
+
+def _l2_normalize_rows(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim == 1:
+        n = float(np.linalg.norm(arr)) + 1e-8
+        return (arr / n).astype(np.float32)
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True) + 1e-8
+    return (arr / norms).astype(np.float32)
+
+
+def _to_x_unit(z: np.ndarray) -> np.ndarray:
+    """Compute x_unit = sqrt(D) * z / (||z||_2 + 1e-8) matching Section 2.4."""
+    arr = np.asarray(z, dtype=np.float32)
+    d = arr.shape[-1]
+    return (_l2_normalize_rows(arr) * math.sqrt(float(d))).astype(np.float32)
+
+
+def fit_binary_branch_router(
+    z_pos: np.ndarray,
+    z_neg: Optional[np.ndarray] = None,
+    *,
+    l2_reg: float = 1e-2,
+    max_iter: int = 100,
+) -> dict[str, Any]:
+    """Fit prototype + optional calibrated linear logistic probe for a single branch."""
+    import torch
+    import torch.nn.functional as F
+
+    pos_norm = _l2_normalize_rows(z_pos)
+    prototype = _l2_normalize_rows(pos_norm.mean(axis=0))
+
+    neg_prototype: Optional[np.ndarray] = None
+    if z_neg is not None and len(z_neg) > 0:
+        neg_norm = _l2_normalize_rows(z_neg)
+        neg_prototype = _l2_normalize_rows(neg_norm.mean(axis=0))
+
+    if z_neg is None or len(z_neg) == 0:
+        return {
+            "router_mode": int(RouterMode.COSINE_PROTOTYPE),
+            "prototype": prototype,
+            "neg_prototype": None,
+            "router_w": None,
+            "router_bias": 0.0,
+            "router_temperature": 0.05,
+            "threshold_tau": 0.35,
+            "val_f1": 1.0,
+            "val_fpr": 0.0,
+        }
+
+    x_pos = _to_x_unit(z_pos)
+    x_neg = _to_x_unit(z_neg)
+    x_all = np.concatenate([x_pos, x_neg], axis=0)
+    y_all = np.concatenate([np.ones(len(x_pos), dtype=np.float32), np.zeros(len(x_neg), dtype=np.float32)], axis=0)
+
+    d = x_all.shape[1]
+    xt = torch.from_numpy(x_all)
+    yt = torch.from_numpy(y_all)
+    w = torch.zeros(d, dtype=torch.float32, requires_grad=True)
+    b = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+
+    opt = torch.optim.LBFGS([w, b], lr=1.0, max_iter=max_iter, line_search_fn="strong_wolfe")
+
+    def _closure() -> torch.Tensor:
+        opt.zero_grad()
+        logits = xt @ w + b
+        loss = F.binary_cross_entropy_with_logits(logits, yt) + 0.5 * l2_reg * (w * w).sum()
+        loss.backward()
+        return loss
+
+    opt.step(_closure)
+
+    with torch.no_grad():
+        probs = torch.sigmoid(xt @ w + b).numpy()
+
+    best_tau = 0.50
+    best_score = -1.0
+    best_fpr = 1.0
+    for tau in np.linspace(0.30, 0.85, 23):
+        pred = probs >= tau
+        tp = int(np.sum(pred & (y_all == 1)))
+        fp = int(np.sum(pred & (y_all == 0)))
+        fn = int(np.sum((~pred) & (y_all == 1)))
+        tn = int(np.sum((~pred) & (y_all == 0)))
+        fpr = fp / max(1, fp + tn)
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = 2 * prec * rec / max(1e-9, prec + rec)
+        # Prefer FPR < 1% while maximizing F1
+        score = f1 - (0.5 if fpr > 0.01 else 0.0)
+        if score > best_score:
+            best_score = score
+            best_tau = float(tau)
+            best_fpr = float(fpr)
+
+    return {
+        "router_mode": int(RouterMode.LINEAR_CALIBRATED),
+        "prototype": prototype,
+        "neg_prototype": neg_prototype,
+        "router_w": w.detach().cpu().numpy().astype(np.float32),
+        "router_bias": float(b.detach().item()),
+        "router_temperature": 1.0,
+        "threshold_tau": best_tau,
+        "val_f1": float(max(0.0, best_score if best_fpr <= 0.01 else best_score + 0.5)),
+        "val_fpr": best_fpr,
+    }
+
+
+def evaluate_router_decision(
+    x_res: np.ndarray,
+    branches: Sequence[dict[str, Any]],
+    *,
+    prose_threshold: float = 0.50,
+    multi_branch_tau: float = 0.45,
+    multi_branch_ratio: float = 0.65,
+    merge_gain: float = 1.00,
+    max_active_packs: int = 2,
+) -> dict[str, Any]:
+    """Reference Python implementation of Section 2.4 `evaluate_tool_tree_router`."""
+    if not branches:
+        return {"selected": [], "prose_score": 1.0, "confidence": 1.0}
+
+    x_hat = _l2_normalize_rows(x_res)
+    x_unit = _to_x_unit(x_res)
+
+    all_linear = all(int(b.get("router_mode", 0)) == int(RouterMode.LINEAR_CALIBRATED) and b.get("router_w") is not None for b in branches)
+    scores: list[tuple[int, float]] = []
+
+    if all_linear:
+        logits = []
+        for b in branches:
+            temp = max(1e-6, float(b.get("router_temperature", 1.0)))
+            w = np.asarray(b["router_w"], dtype=np.float32)
+            bias = float(b.get("router_bias", 0.0))
+            logits.append((float(np.dot(x_unit, w)) + bias) / temp)
+        # Joint softmax with implicit prose class at logit 0
+        m = max([0.0] + logits)
+        exp_prose = math.exp(0.0 - m)
+        exps = [math.exp(l - m) for l in logits]
+        denom = exp_prose + sum(exps)
+        prose_score = exp_prose / denom
+        for idx, e_val in enumerate(exps):
+            scores.append((idx, e_val / denom))
+    else:
+        for idx, b in enumerate(branches):
+            mode = int(b.get("router_mode", 0))
+            temp = max(1e-6, float(b.get("router_temperature", 0.05 if mode == 0 else 1.0)))
+            if mode == int(RouterMode.LINEAR_CALIBRATED) and b.get("router_w") is not None:
+                w = np.asarray(b["router_w"], dtype=np.float32)
+                bias = float(b.get("router_bias", 0.0))
+                q = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, (float(np.dot(x_unit, w)) + bias) / temp))))
+            else:
+                proto = np.asarray(b["prototype"], dtype=np.float32)
+                s = float(np.dot(x_hat, proto))
+                if b.get("neg_prototype") is not None and float(b.get("neg_weight", 0.0)) > 0.0:
+                    s -= float(b["neg_weight"]) * max(0.0, float(np.dot(x_hat, np.asarray(b["neg_prototype"], dtype=np.float32))))
+                tau = float(b.get("threshold_tau", 0.35))
+                q = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, (s - tau) / temp))))
+            scores.append((idx, q))
+        prose_score = 1.0 - max(q for _, q in scores)
+
+    scores.sort(key=lambda item: (-item[1], -int(branches[item[0]].get("priority", 0)), item[0]))
+    i1, q1 = scores[0]
+    branch_tau1 = float(branches[i1].get("threshold_tau", 0.50))
+    if all_linear:
+        # In joint softmax, a 50/50 composite prompt can have q1≈0.499, q2≈0.499, prose_score≈0.002.
+        # Reject to prose if total non-prose probability < prose_threshold or top-1 < branch_tau1.
+        if (1.0 - prose_score) < prose_threshold or q1 < branch_tau1:
+            return {"selected": [], "prose_score": float(prose_score), "confidence": float(prose_score)}
+    else:
+        if q1 < max(prose_threshold, branch_tau1):
+            return {"selected": [], "prose_score": float(prose_score), "confidence": float(prose_score)}
+
+    selected = [(i1, q1)]
+    if max_active_packs >= 2 and len(scores) >= 2:
+        i2, q2 = scores[1]
+        tau2 = max(multi_branch_tau, float(branches[i2].get("threshold_tau", 0.45)))
+        if q2 >= tau2 and q2 >= multi_branch_ratio * q1:
+            selected.append((i2, q2))
+
+    if len(selected) == 1:
+        idx, q = selected[0]
+        return {
+            "selected": [{"branch_name": branches[idx]["branch_name"], "weight": 1.0, "score": float(q)}],
+            "prose_score": float(prose_score),
+            "confidence": float(q),
+        }
+
+    (idx1, q1), (idx2, q2) = selected[0], selected[1]
+    s_sum = q1 + q2 + 1e-12
+    g1 = merge_gain * (q1 / s_sum)
+    g2 = merge_gain * (q2 / s_sum)
+    return {
+        "selected": [
+            {"branch_name": branches[idx1]["branch_name"], "weight": float(g1), "score": float(q1)},
+            {"branch_name": branches[idx2]["branch_name"], "weight": float(g2), "score": float(q2)},
+        ],
+        "prose_score": float(prose_score),
+        "confidence": float(q1 + q2),
+    }
+
+
+def fit_joint_multibranch_router(
+    branch_names: Sequence[str],
+    latents_by_label: dict[str, np.ndarray],
+    *,
+    l2_reg: float = 1e-2,
+    max_iter: int = 200,
+    prose_threshold: float = 0.50,
+    multi_branch_tau: float = 0.40,
+    multi_branch_ratio: float = 0.65,
+) -> dict[str, Any]:
+    """Fit a joint multinomial linear router with implicit prose class at logit 0.
+
+    `latents_by_label` maps:
+      - `"prose"` -> ndarray [N_prose, D] (target distribution: 100% prose)
+      - `"<branch>"` -> ndarray [N_b, D] (target distribution: 100% that branch)
+      - `"<b1>+<b2>"` -> optional composite examples (target: 50% b1 + 50% b2)
+    Returns per-branch `{router_w, router_bias, router_temperature, threshold_tau, prototype}`
+    plus evaluation metrics (prose precision, top-1 accuracy, composite top-2 recall).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    bnames = list(branch_names)
+    b_to_idx = {name: i + 1 for i, name in enumerate(bnames)}  # 0 = prose
+    n_classes = len(bnames) + 1
+
+    xs: list[np.ndarray] = []
+    targets: list[np.ndarray] = []
+    eval_labels: list[str] = []
+
+    for label, arr in latents_by_label.items():
+        if arr is None or len(arr) == 0:
+            continue
+        x_u = _to_x_unit(arr)
+        t_vec = np.zeros(n_classes, dtype=np.float32)
+        if label == "prose":
+            t_vec[0] = 1.0
+        elif "+" in label:
+            parts = [p.strip() for p in label.split("+") if p.strip()]
+            valid = [b_to_idx[p] for p in parts if p in b_to_idx]
+            if not valid:
+                continue
+            for idx in valid:
+                t_vec[idx] = 1.0 / float(len(valid))
+        elif label in b_to_idx:
+            t_vec[b_to_idx[label]] = 1.0
+        else:
+            continue
+        xs.append(x_u)
+        targets.append(np.broadcast_to(t_vec, (len(x_u), n_classes)).copy())
+        eval_labels.extend([label] * len(x_u))
+
+    if not xs:
+        raise ValueError("No valid labeled latents provided to fit_joint_multibranch_router")
+
+    x_all = np.concatenate(xs, axis=0)
+    y_all = np.concatenate(targets, axis=0)
+    d = x_all.shape[1]
+
+    xt = torch.from_numpy(x_all)
+    yt = torch.from_numpy(y_all)
+    w_mat = torch.zeros((len(bnames), d), dtype=torch.float32, requires_grad=True)
+    b_vec = torch.zeros((len(bnames),), dtype=torch.float32, requires_grad=True)
+
+    opt = torch.optim.LBFGS([w_mat, b_vec], lr=1.0, max_iter=max_iter, line_search_fn="strong_wolfe")
+
+    def _closure() -> torch.Tensor:
+        opt.zero_grad()
+        branch_logits = xt @ w_mat.T + b_vec.unsqueeze(0)  # [N, M]
+        prose_logit = torch.zeros((xt.shape[0], 1), dtype=torch.float32)
+        full_logits = torch.cat([prose_logit, branch_logits], dim=1)  # [N, M+1]
+        log_probs = F.log_softmax(full_logits, dim=1)
+        loss = -(yt * log_probs).sum(dim=1).mean() + 0.5 * l2_reg * (w_mat * w_mat).sum()
+        loss.backward()
+        return loss
+
+    opt.step(_closure)
+
+    # Temperature scaling on full set (1D optimization)
+    with torch.no_grad():
+        raw_branch_logits = xt @ w_mat.T + b_vec.unsqueeze(0)
+        raw_full = torch.cat([torch.zeros((xt.shape[0], 1), dtype=torch.float32), raw_branch_logits], dim=1)
+
+    log_t = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+    t_opt = torch.optim.LBFGS([log_t], lr=0.5, max_iter=50, line_search_fn="strong_wolfe")
+
+    def _t_closure() -> torch.Tensor:
+        t_opt.zero_grad()
+        temp = torch.exp(log_t).clamp(min=1.0, max=4.0)
+        lp = F.log_softmax(raw_full / temp, dim=1)
+        loss = -(yt * lp).sum(dim=1).mean()
+        loss.backward()
+        return loss
+
+    t_opt.step(_t_closure)
+    temperature = float(torch.exp(log_t).clamp(min=1.0, max=4.0).item())
+
+    w_np = w_mat.detach().cpu().numpy().astype(np.float32)
+    b_np = b_vec.detach().cpu().numpy().astype(np.float32)
+
+    branch_params: dict[str, dict[str, Any]] = {}
+    branch_specs_for_eval: list[dict[str, Any]] = []
+    for i, name in enumerate(bnames):
+        proto = None
+        if name in latents_by_label and len(latents_by_label[name]) > 0:
+            proto = _l2_normalize_rows(_l2_normalize_rows(latents_by_label[name]).mean(axis=0))
+        entry = {
+            "branch_name": name,
+            "router_mode": int(RouterMode.LINEAR_CALIBRATED),
+            "router_w": w_np[i],
+            "router_bias": float(b_np[i]),
+            "router_temperature": temperature,
+            "threshold_tau": float(multi_branch_tau),
+            "prototype": proto,
+        }
+        branch_params[name] = entry
+        branch_specs_for_eval.append(entry)
+
+    # Evaluate routing metrics using exact Section 2.4 rule
+    prose_total = prose_correct = 0
+    single_total = single_correct = 0
+    comp_total = comp_correct = 0
+    confusion: dict[str, dict[str, int]] = {}
+
+    for row_x, lbl in zip(x_all, eval_labels):
+        dec = evaluate_router_decision(
+            row_x,
+            branch_specs_for_eval,
+            prose_threshold=prose_threshold,
+            multi_branch_tau=multi_branch_tau,
+            multi_branch_ratio=multi_branch_ratio,
+        )
+        sel_names = [s["branch_name"] for s in dec["selected"]]
+        pred_key = "prose" if not sel_names else "+".join(sel_names)
+        confusion.setdefault(lbl, {})
+        confusion[lbl][pred_key] = confusion[lbl].get(pred_key, 0) + 1
+
+        if lbl == "prose":
+            prose_total += 1
+            if not sel_names:
+                prose_correct += 1
+        elif "+" in lbl:
+            comp_total += 1
+            expected_set = {p.strip() for p in lbl.split("+") if p.strip()}
+            if set(sel_names) == expected_set:
+                comp_correct += 1
+        else:
+            single_total += 1
+            if len(sel_names) == 1 and sel_names[0] == lbl:
+                single_correct += 1
+
+    return {
+        "branches": branch_params,
+        "temperature": temperature,
+        "metrics": {
+            "prose_accuracy": prose_correct / max(1, prose_total),
+            "single_top1_accuracy": single_correct / max(1, single_total),
+            "composite_top2_recall": comp_correct / max(1, comp_total) if comp_total > 0 else None,
+            "prose_total": prose_total,
+            "single_total": single_total,
+            "composite_total": comp_total,
+        },
+        "confusion": confusion,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Frozen-base CODI latent extraction & LoRA training helpers
+# ---------------------------------------------------------------------------
+
+
+def _get_backbone(model: Any) -> Any:
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    return base.model
+
+
+def _extract_last_layer_pre_norm(backbone: Any, **kwargs: Any) -> tuple[Any, Any]:
+    """Run backbone forward and capture the pre-final-norm output of layers[-1]."""
+    captured: list[Any] = []
+
+    def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+        h = out[0] if isinstance(out, tuple) else out
+        captured.append(h[:, -1, :].detach())
+
+    handle = backbone.layers[-1].register_forward_hook(_hook)
+    try:
+        out = backbone(**kwargs)
+    finally:
+        handle.remove()
+    if not captured:
+        raise RuntimeError("Failed to capture pre-norm hidden state from backbone.layers[-1]")
+    return out, captured[-1]
+
+
+def _clone_past_key_values(pkv: Any) -> Any:
+    """Deep-clone a HF cache / tuple of tensors as detached leaves for autograd."""
+    import torch
+
+    if pkv is None:
+        return None
+    if isinstance(pkv, torch.Tensor):
+        return pkv.detach().clone()
+    if isinstance(pkv, tuple):
+        return tuple(_clone_past_key_values(x) for x in pkv)
+    if isinstance(pkv, list):
+        return [_clone_past_key_values(x) for x in pkv]
+    return copy.deepcopy(pkv)
+
+
+def extract_post_codi_latents(
+    model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    *,
+    codi_k: int,
+    device: str,
+    progress_prefix: str = "",
+) -> np.ndarray:
+    """Extract frozen-base post-CODI z_{K-1} (pre-final-norm) for each prompt."""
+    import torch
+
+    backbone = _get_backbone(model)
+    n_total = len(prompts)
+    latents: list[np.ndarray] = []
+
+    with torch.no_grad():
+        for idx, prompt in enumerate(prompts, start=1):
+            ids = tokenizer.encode(prompt, add_special_tokens=False)
+            if not ids:
+                ids = [tokenizer.bos_token_id or 0]
+            inp = torch.tensor([ids], dtype=torch.long, device=device)
+            out, z_cur = _extract_last_layer_pre_norm(backbone, input_ids=inp, use_cache=(codi_k > 0))
+            pkv = out.past_key_values
+            for _ in range(codi_k):
+                z_normed = backbone.norm(z_cur.unsqueeze(1))
+                out, z_cur = _extract_last_layer_pre_norm(
+                    backbone, inputs_embeds=z_normed, past_key_values=pkv, use_cache=True
+                )
+                pkv = out.past_key_values
+            latents.append(z_cur.squeeze(0).float().cpu().numpy())
+            if progress_prefix:
+                _tp(f'hecho={idx} total={n_total} unidad=ejemplos detalle="{progress_prefix} {idx}/{n_total}"')
+
+    if not latents:
+        hidden_size = int(backbone.embed_tokens.weight.shape[1])
+        return np.zeros((0, hidden_size), dtype=np.float32)
+    return np.stack(latents, axis=0)
+
+
+def _rmsnorm_scale_np(norm_mod: Any) -> np.ndarray:
+    import torch
+
+    w = norm_mod.weight.detach().cpu().to(torch.float64).numpy()
+    cls_name = type(norm_mod).__name__
+    if getattr(norm_mod, "unit_offset", False) or "Qwen3_5" in cls_name or "Gemma" in cls_name:
+        return 1.0 + w
+    return w
+
+
+# ---------------------------------------------------------------------------
+# Main entry point A: train_toolpack (5 phases with linear @@TP progress)
+# ---------------------------------------------------------------------------
+
+
+def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
+    """Train a single .toolpack LoRA branch against a frozen .bacodi base model."""
+    import torch
+    import torch.nn.functional as F
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from codi_dev.format_io import BacodiFile, Flags
+    from codi_dev.hadamard import unpack_sign_bitmask
+
+    if not cfg.branch_name:
+        raise ValueError("train_toolpack: --branch is required")
+    if not cfg.bacodi_path:
+        raise ValueError("train_toolpack: --bacodi is required")
+    if not cfg.data_path:
+        raise ValueError("train_toolpack: --data is required")
+    if not cfg.output_path:
+        raise ValueError("train_toolpack: --output is required")
+
+    random.seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+
+    _tp("pasos=preparar,extraer_latentes,entrenar_lora,calibrar_router,rotar_exportar")
+
+    # ------------------------------------------------------------------
+    # Phase 1: preparar
+    # ------------------------------------------------------------------
+    _tp(f'fase=preparar tope=120 detalle="Reading .bacodi metadata & branch corpus ({cfg.branch_name})"')
+    _tp('hecho=0 total=3 unidad=pasos detalle="Inspecting frozen .bacodi"')
+
+    bacodi_path = Path(cfg.bacodi_path).expanduser()
+    with BacodiFile(bacodi_path, verify_sha256=True) as bf:
+        is_rotated = bool(bf.header.flags & int(Flags.HADAMARD_ROTATED))
+        hidden_size = int(bf.manifest["hidden_size"])
+        intermediate_size = int(bf.manifest["intermediate_size"])
+        num_layers = int(bf.manifest["num_layers"])
+        codi_k = int(cfg.codi_k_override) if cfg.codi_k_override is not None else int(bf.manifest.get("codi_k", 0))
+        had = bf.hadamard
+        if is_rotated and had is None:
+            raise ValueError(".bacodi has HADAMARD_ROTATED flag but missing HadamardCodiSection")
+        sign_seed = int(had.sign_seed) if had is not None else 20260924
+        had_down_block = int(had.had_down_block) if had is not None else 512
+        had_o_block = int(had.had_o_block) if had is not None else 256
+        had_out_block = int(had.had_out_block) if had is not None else 128
+        signs_np = unpack_sign_bitmask(had.sign_bitmask, hidden_size, dtype=torch.float64).numpy() if had is not None else None
+        h_outer_np = had.h_outer_matrix.astype(np.float64) if (had is not None and had.h_outer_dim > 0) else None
+        active_vocab_set = set(int(t) for t in bf.vocab.act_to_orig.tolist()) if bf.vocab is not None else None
+
+    base_fp = compute_base_fingerprint(bacodi_path)
+    layers_to_transform, target_ids, peft_leaf_names = resolve_profile_layers_and_targets(cfg.profile, num_layers)
+    _tp('hecho=1 total=3 unidad=pasos detalle="Loading tokenizer and branch splits"')
+
+    tokenizer = AutoTokenizer.from_pretrained(cfg.base_model)
+    train_ex, val_ex, _, _ = load_splits(
+        cfg.data_path,
+        prefer_codi=(codi_k > 0),
+        tokenizer=tokenizer,
+        use_chat_template=cfg.use_chat_template,
+        bake_tools=True,
+        short_system="",
+    )
+
+    pos_train = [ex for ex in train_ex if ex.kind == "tool"] or list(train_ex)
+    neg_examples: list[CorpusExample] = [ex for ex in train_ex if ex.kind == "prose"]
+    if cfg.negatives_path:
+        neg_examples.extend(
+            load_corpus_file(
+                cfg.negatives_path,
+                tokenizer=tokenizer,
+                use_chat_template=cfg.use_chat_template,
+                bake_tools=True,
+                short_system="",
+            )
+        )
+
+    # Verify completion token coverage against pruned active_vocab
+    _tp('hecho=2 total=3 unidad=pasos detalle="Verifying active_vocab coverage"')
+    oov_count = 0
+    if active_vocab_set is not None:
+        for ex in pos_train + val_ex:
+            for tid in tokenizer.encode(ex.completion, add_special_tokens=False):
+                if int(tid) not in active_vocab_set:
+                    oov_count += 1
+        if oov_count > 0:
+            print(f"[train_toolpack] Warning: {oov_count} completion token occurrences outside base active_vocab", flush=True)
+
+    _tp(f'hecho=3 total=3 unidad=pasos detalle="pos={len(pos_train)} neg={len(neg_examples)} val={len(val_ex)}"')
+    _tp(f'resultado="ok preparar: pos={len(pos_train)}, neg={len(neg_examples)}, codi_k={codi_k}, oov={oov_count}"')
+
+    # ------------------------------------------------------------------
+    # Phase 2: extraer_latentes (frozen base, no_grad)
+    # ------------------------------------------------------------------
+    n_lat_total = len(pos_train) + len(neg_examples)
+    _tp(f'fase=extraer_latentes tope=600 detalle="Extracting frozen-base z_{{K-1}} ({n_lat_total} examples)"')
+    _tp(f'hecho=0 total={max(1, n_lat_total)} unidad=ejemplos detalle="Loading frozen base model"')
+
+    model = AutoModelForCausalLM.from_pretrained(cfg.base_model, dtype=torch.bfloat16, device_map=cfg.device)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    z_pos = extract_post_codi_latents(
+        model, tokenizer, [ex.prompt for ex in pos_train], codi_k=codi_k, device=cfg.device, progress_prefix="pos"
+    )
+    z_neg = (
+        extract_post_codi_latents(
+            model, tokenizer, [ex.prompt for ex in neg_examples], codi_k=codi_k, device=cfg.device, progress_prefix="neg"
+        )
+        if neg_examples
+        else None
+    )
+    _tp(f'resultado="ok extraer_latentes: pos={len(z_pos)}, neg={0 if z_neg is None else len(z_neg)}"')
+
+    # ------------------------------------------------------------------
+    # Phase 3: entrenar_lora (disable_adapter on prefill+K CODI, grad on commit+completion)
+    # ------------------------------------------------------------------
+    lora_cfg = LoraConfig(
+        r=int(cfg.lora_r),
+        lora_alpha=float(cfg.lora_alpha),
+        lora_dropout=float(cfg.lora_dropout),
+        target_modules=peft_leaf_names,
+        layers_to_transform=layers_to_transform,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    peft_model = get_peft_model(model, lora_cfg)
+    peft_model.train()
+
+    # Mix 10-15% negative/prose examples into training pool
+    train_pool = list(pos_train)
+    if neg_examples and cfg.neg_mix_ratio > 0.0:
+        n_neg_mix = max(1, int(len(pos_train) * cfg.neg_mix_ratio))
+        rng = random.Random(cfg.seed)
+        sampled_neg = [rng.choice(neg_examples) for _ in range(n_neg_mix)]
+        train_pool.extend(sampled_neg)
+
+    grad_accum = max(1, cfg.batch_size // max(1, cfg.micro_batch))
+    steps_per_epoch = max(1, math.ceil(len(train_pool) / max(1, cfg.batch_size)))
+    total_steps = int(cfg.max_steps) if cfg.max_steps > 0 else max(1, int(round(steps_per_epoch * cfg.epochs)))
+
+    _tp(f'fase=entrenar_lora tope=3600 detalle="Training branch LoRA ({cfg.profile}, r={cfg.lora_r}, {total_steps} steps)"')
+    _tp(f'hecho=0 total={total_steps} unidad=pasos detalle="Starting LoRA training"')
+
+    trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=0.01)
+    backbone = _get_backbone(peft_model)
+    lm_head = peft_model.get_base_model().lm_head
+
+    step = 0
+    pool_idx = 0
+    rng_shuf = random.Random(cfg.seed)
+    rng_shuf.shuffle(train_pool)
+
+    while step < total_steps:
+        # Cosine LR schedule with 5% warmup
+        warmup = max(1, int(0.05 * total_steps))
+        if step < warmup:
+            lr_cur = cfg.lr * float(step + 1) / float(warmup)
+        else:
+            prog = float(step - warmup) / float(max(1, total_steps - warmup))
+            lr_cur = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr_cur
+
+        optimizer.zero_grad(set_to_none=True)
+        step_loss = 0.0
+
+        for _ in range(grad_accum):
+            if pool_idx >= len(train_pool):
+                rng_shuf.shuffle(train_pool)
+                pool_idx = 0
+            ex = train_pool[pool_idx]
+            pool_idx += 1
+
+            p_ids = tokenizer.encode(ex.prompt, add_special_tokens=False)
+            c_ids = tokenizer.encode(ex.completion, add_special_tokens=False)
+            if not p_ids or not c_ids:
+                continue
+
+            # 1) Prefill + K CODI steps on FROZEN base (adapter disabled, no_grad)
+            with peft_model.disable_adapter(), torch.no_grad():
+                inp = torch.tensor([p_ids], dtype=torch.long, device=cfg.device)
+                out, z_cur = _extract_last_layer_pre_norm(backbone, input_ids=inp, use_cache=True)
+                pkv = out.past_key_values
+                for _ in range(codi_k):
+                    z_normed = backbone.norm(z_cur.unsqueeze(1))
+                    out, z_cur = _extract_last_layer_pre_norm(
+                        backbone, inputs_embeds=z_normed, past_key_values=pkv, use_cache=True
+                    )
+                    pkv = out.past_key_values
+
+            # 2) Detach KV/GDN state and run commit_steps + completion WITH LoRA enabled
+            pkv_grad = _clone_past_key_values(pkv)
+            z_in = z_cur.detach()
+            for _ in range(max(1, cfg.commit_steps)):
+                z_normed = backbone.norm(z_in.unsqueeze(1))
+                out_c = backbone(inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True)
+                pkv_grad = out_c.past_key_values
+                z_in = out_c.last_hidden_state[:, -1, :]
+
+            # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
+            logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
+            if len(c_ids) > 1:
+                comp_in = torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device)
+                out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=False)
+                logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
+                logits_all = torch.cat([logits_first, logits_rest], dim=1)
+            else:
+                logits_all = logits_first
+
+            targets_t = torch.tensor([c_ids], dtype=torch.long, device=cfg.device)
+            loss_tok = F.cross_entropy(logits_all.reshape(-1, logits_all.shape[-1]), targets_t.reshape(-1), reduction="none")
+            w_mult = float(cfg.function_weight) if ex.kind == "tool" else 1.0
+            if cfg.per_example_norm:
+                loss_ex = loss_tok.mean() * w_mult
+            else:
+                loss_ex = loss_tok.sum() * w_mult / float(max(1, len(c_ids)))
+            (loss_ex / float(grad_accum)).backward()
+            step_loss += float(loss_ex.detach().item()) / float(grad_accum)
+
+        if cfg.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
+        optimizer.step()
+        step += 1
+        _tp(f'hecho={step} total={total_steps} unidad=pasos detalle="loss={step_loss:.4f} lr={lr_cur:.2e}"')
+
+    _tp(f'resultado="ok entrenar_lora: {total_steps} steps, final_loss={step_loss:.4f}"')
+
+    # ------------------------------------------------------------------
+    # Phase 4: calibrar_router
+    # ------------------------------------------------------------------
+    _tp('fase=calibrar_router tope=120 detalle="Calibrating branch router in z_{K-1} space"')
+    _tp('hecho=0 total=2 unidad=pasos detalle="Fitting prototype & linear probe"')
+
+    r_res = fit_binary_branch_router(z_pos, z_neg)
+    proto = r_res["prototype"]
+    neg_proto = r_res["neg_prototype"]
+    router_w = r_res["router_w"]
+
+    _tp('hecho=1 total=2 unidad=pasos detalle="Rotating router vectors by Q_res"')
+    if is_rotated and signs_np is not None:
+        proto = rotate_vector_q_res_fp64(proto, signs_np, h_outer_np, transpose=False).astype(np.float32)
+        if neg_proto is not None:
+            neg_proto = rotate_vector_q_res_fp64(neg_proto, signs_np, h_outer_np, transpose=False).astype(np.float32)
+        if router_w is not None:
+            router_w = rotate_vector_q_res_fp64(router_w, signs_np, h_outer_np, transpose=False).astype(np.float32)
+
+    _tp('hecho=2 total=2 unidad=pasos detalle="Router calibrated"')
+    _tp(f'resultado="ok calibrar_router: tau={r_res["threshold_tau"]:.2f}, f1={r_res["val_f1"]:.3f}"')
+
+    # ------------------------------------------------------------------
+    # Phase 5: rotar_exportar
+    # ------------------------------------------------------------------
+    base_model_obj = peft_model.get_base_model()
+    text_layers = base_model_obj.model.layers
+
+    # Collect all trained LoRA modules
+    lora_pairs: list[tuple[int, LoraTargetId, Any, np.ndarray, np.ndarray]] = []
+    for layer_idx in layers_to_transform:
+        layer_mod = text_layers[layer_idx]
+        for tid in target_ids:
+            suffix = TARGET_ID_TO_HF_SUFFIX[tid]
+            parent_attr, leaf_attr = suffix.split(".")
+            sub_mod = getattr(layer_mod, parent_attr, None)
+            if sub_mod is None:
+                continue
+            lin = getattr(sub_mod, leaf_attr, None)
+            if lin is None or not hasattr(lin, "lora_A"):
+                continue
+            a_w = lin.lora_A["default"].weight.detach().cpu().to(torch.float64).numpy()
+            b_w = lin.lora_B["default"].weight.detach().cpu().to(torch.float64).numpy()
+            lora_pairs.append((layer_idx, tid, lin, a_w, b_w))
+
+    _tp(f'fase=rotar_exportar tope=300 detalle="Rotating {len(lora_pairs)} LoRA pairs in FP64 & writing .toolpack"')
+    _tp(f'hecho=0 total={max(1, len(lora_pairs))} unidad=tensores detalle="Starting FP64 Hadamard rotation"')
+
+    trie_json = build_branch_trie_json(
+        cfg.branch_name,
+        [ex.completion for ex in (pos_train + val_ex)],
+        tokenizer=tokenizer,
+    )
+    meta_dict = {
+        "format": "codi_toolpack_v1",
+        "branch_name": cfg.branch_name,
+        "parent_branch": cfg.parent_branch,
+        "description": cfg.description,
+        "profile": cfg.profile,
+        "base_model": cfg.base_model,
+        "codi_k": codi_k,
+        "commit_steps": int(cfg.commit_steps),
+        "lora_r": int(cfg.lora_r),
+        "lora_alpha": float(cfg.lora_alpha),
+        "tools": [t["name"] for t in trie_json.get("tools", [])],
+        "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+    writer = ToolpackWriter(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_layers=num_layers,
+        lora_alpha=cfg.lora_alpha,
+        hadamard_rotated=is_rotated,
+        sign_seed=sign_seed,
+        had_down_block=had_down_block,
+        had_o_block=had_o_block,
+        had_out_block=had_out_block,
+        base_fingerprint_sha256=base_fp,
+        metadata=meta_dict,
+    )
+    writer.set_router(
+        branch_name=cfg.branch_name,
+        prototype=proto,
+        parent_branch=cfg.parent_branch,
+        router_mode=r_res["router_mode"],
+        threshold_tau=r_res["threshold_tau"],
+        router_w=router_w,
+        router_bias=r_res["router_bias"],
+        router_temperature=r_res["router_temperature"],
+        neg_prototype=neg_proto,
+        neg_weight=0.0,
+        tree_depth=cfg.tree_depth,
+        priority=cfg.priority,
+    )
+    writer.set_trie(trie_json)
+
+    verified_kinds: set[str] = set()
+    for idx, (layer_idx, tid, lin, a_w, b_w) in enumerate(lora_pairs, start=1):
+        layer_mod = text_layers[layer_idx]
+        g_scale: Optional[np.ndarray] = None
+        if tid in (LoraTargetId.MLP_GATE, LoraTargetId.MLP_UP):
+            g_scale = _rmsnorm_scale_np(layer_mod.post_attention_layernorm)
+        elif tid in INPUT_RESIDUAL_TARGETS:
+            g_scale = _rmsnorm_scale_np(layer_mod.input_layernorm)
+
+        a_rot_fp16, b_rot_fp16 = rotate_lora_pair_fp64(
+            tid,
+            a_w,
+            b_w,
+            lora_alpha=cfg.lora_alpha,
+            rotate_hadamard=is_rotated,
+            signs=signs_np,
+            h_outer=h_outer_np,
+            rmsnorm_scale=g_scale,
+            had_down_block=had_down_block,
+            had_o_block=had_o_block,
+            had_out_block=had_out_block,
+            balance_fp16=True,
+        )
+        writer.add_lora_pair(layer_idx, tid, a_rot_fp16, b_rot_fp16)
+
+        # Automatic parity check on 1 GDN + 1 Full-Attn + 1 MLP projection
+        if is_rotated and signs_np is not None:
+            kind_key = TARGET_ID_TO_HF_SUFFIX[tid].split(".")[0]
+            if kind_key not in verified_kinds:
+                base_w = lin.base_layer.weight.detach().cpu().to(torch.float64).numpy()
+                verify_lora_rotation_parity(
+                    tid,
+                    base_w,
+                    a_w,
+                    b_w,
+                    lora_alpha=cfg.lora_alpha,
+                    signs=signs_np,
+                    h_outer=h_outer_np,
+                    rmsnorm_scale=g_scale,
+                    had_down_block=had_down_block,
+                    had_o_block=had_o_block,
+                    had_out_block=had_out_block,
+                )
+                verified_kinds.add(kind_key)
+
+        _tp(f'hecho={idx} total={max(1, len(lora_pairs))} unidad=tensores detalle="L{layer_idx} {tid.name}"')
+
+    out_path = Path(cfg.output_path).expanduser()
+    hdr = writer.write(out_path)
+    mb = hdr.total_file_bytes / (1024 * 1024)
+    _tp(f'resultado="ok rotar_exportar: {out_path.name} ({mb:.2f} MiB, {hdr.num_lora_entries} LoRA pairs)"')
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Main entry point B: train_router (joint ~10s router calibration)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_toolpack_paths(toolpacks: Sequence[str]) -> list[Path]:
+    paths: list[Path] = []
+    for item in toolpacks:
+        p = Path(item).expanduser()
+        if p.is_dir():
+            paths.extend(sorted(p.glob("*.toolpack")))
+        elif p.is_file():
+            paths.append(p)
+        else:
+            raise FileNotFoundError(f"Toolpack path not found: {p}")
+    if not paths:
+        raise ValueError("No .toolpack files found to calibrate")
+    return paths
+
+
+def train_router(cfg: RouterTrainConfig) -> dict[str, Any]:
+    """Calibrate the joint Tool Tree router across installed .toolpack files (~10s).
+
+    Extracts frozen-base z_{K-1} once (`no_grad`), fits a multinomial linear classifier
+    per tree level (prose anchored at logit 0), rotates router_w by Q_res, and updates
+    Section 1B in-place via `update_toolpack_router` without touching LoRA weights.
+    """
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from codi_dev.format_io import BacodiFile, Flags
+    from codi_dev.hadamard import unpack_sign_bitmask
+
+    pack_paths = _resolve_toolpack_paths(cfg.toolpacks)
+    _tp("pasos=cargar_packs,extraer_latentes,calibrar_actualizar")
+
+    # Phase 1: Inspect packs & frozen base
+    _tp(f'fase=cargar_packs tope=60 detalle="Inspecting {len(pack_paths)} .toolpack file(s)"')
+    with BacodiFile(Path(cfg.bacodi_path).expanduser(), verify_sha256=True) as bf:
+        is_rotated = bool(bf.header.flags & int(Flags.HADAMARD_ROTATED))
+        hidden_size = int(bf.manifest["hidden_size"])
+        codi_k = int(cfg.codi_k_override) if cfg.codi_k_override is not None else int(bf.manifest.get("codi_k", 0))
+        had = bf.hadamard
+        signs_np = unpack_sign_bitmask(had.sign_bitmask, hidden_size, dtype=torch.float64).numpy() if had is not None else None
+        h_outer_np = had.h_outer_matrix.astype(np.float64) if (had is not None and had.h_outer_dim > 0) else None
+
+    # Group packs by parent_branch
+    levels: dict[str, list[tuple[str, Path]]] = {}
+    for idx, p in enumerate(pack_paths, start=1):
+        with ToolpackFile(p, verify_sha256=True) as tf:
+            bname = tf.router.meta.branch_name
+            parent = tf.router.meta.parent_branch
+            levels.setdefault(parent, []).append((bname, p))
+        _tp(f'hecho={idx} total={len(pack_paths)} unidad=packs detalle="{p.name}"')
+    _tp(f'resultado="ok cargar_packs: {len(pack_paths)} packs across {len(levels)} level(s)"')
+
+    # Phase 2: Load labeled validation/calibration JSONL & extract z_{K-1}
+    raw_rows: list[dict[str, Any]] = []
+    with Path(cfg.data_path).expanduser().open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                raw_rows.append(json.loads(line))
+
+    _tp(f'fase=extraer_latentes tope=300 detalle="Extracting z_{{K-1}} for {len(raw_rows)} labeled examples"')
+    tokenizer = AutoTokenizer.from_pretrained(cfg.base_model)
+    model = AutoModelForCausalLM.from_pretrained(cfg.base_model, dtype=torch.bfloat16, device_map=cfg.device)
+    model.eval()
+
+    prompts: list[str] = []
+    labels: list[str] = []
+    from .dataset import parse_row
+
+    for obj in raw_rows:
+        ex = parse_row(obj, tokenizer=tokenizer, use_chat_template=cfg.use_chat_template, bake_tools=True, short_system="")
+        lbl = str(obj.get("branch") or ("prose" if ex.kind == "prose" else "")).strip()
+        if not lbl:
+            continue
+        prompts.append(ex.prompt)
+        labels.append(lbl)
+
+    z_all = extract_post_codi_latents(
+        model, tokenizer, prompts, codi_k=codi_k, device=cfg.device, progress_prefix="router"
+    )
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    _tp(f'resultado="ok extraer_latentes: {len(z_all)} vectors"')
+
+    latents_by_label: dict[str, list[np.ndarray]] = {}
+    for z_vec, lbl in zip(z_all, labels):
+        latents_by_label.setdefault(lbl, []).append(z_vec)
+    latents_np = {k: np.stack(v, axis=0) for k, v in latents_by_label.items()}
+
+    # Phase 3: Fit joint classifier per level & update Section 1B in-place
+    _tp(f'fase=calibrar_actualizar tope=120 detalle="Fitting joint router & updating {len(pack_paths)} pack(s)"')
+    report: dict[str, Any] = {}
+    updated = 0
+
+    for parent, members in levels.items():
+        bnames = [m[0] for m in members]
+        res = fit_joint_multibranch_router(
+            bnames,
+            latents_np,
+            l2_reg=cfg.l2_reg,
+            max_iter=cfg.max_iter,
+            prose_threshold=cfg.prose_threshold,
+            multi_branch_tau=cfg.multi_branch_tau,
+            multi_branch_ratio=cfg.multi_branch_ratio,
+        )
+        for bname, p_path in members:
+            bp = res["branches"][bname]
+            rw = bp["router_w"]
+            proto = bp["prototype"]
+            if is_rotated and signs_np is not None:
+                rw = rotate_vector_q_res_fp64(rw, signs_np, h_outer_np, transpose=False).astype(np.float32)
+                if proto is not None:
+                    proto = rotate_vector_q_res_fp64(proto, signs_np, h_outer_np, transpose=False).astype(np.float32)
+            update_toolpack_router(
+                p_path,
+                router_w=rw,
+                router_bias=bp["router_bias"],
+                router_temperature=bp["router_temperature"],
+                threshold_tau=bp["threshold_tau"],
+                router_mode=int(RouterMode.LINEAR_CALIBRATED),
+                prototype=proto,
+            )
+            updated += 1
+            _tp(f'hecho={updated} total={len(pack_paths)} unidad=packs detalle="Updated {p_path.name}"')
+
+        level_key = parent or "root"
+        report[level_key] = {
+            "branches": bnames,
+            "temperature": res["temperature"],
+            "metrics": res["metrics"],
+            "confusion": res["confusion"],
+        }
+        print(
+            f"[router:{level_key}] prose_acc={res['metrics']['prose_accuracy']:.3f} "
+            f"top1_acc={res['metrics']['single_top1_accuracy']:.3f} "
+            f"top2_recall={res['metrics']['composite_top2_recall']} "
+            f"T={res['temperature']:.3f}",
+            flush=True,
+        )
+
+    _tp(f'resultado="ok calibrar_actualizar: updated {updated} pack(s)"')
+    return report

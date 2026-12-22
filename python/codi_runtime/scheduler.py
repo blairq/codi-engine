@@ -30,6 +30,8 @@ class GenerationResult:
     slot_id: int
     max_batch_seen: int = 1
     telemetry: list[dict[str, Any]] = field(default_factory=list)
+    routed_packs: list[dict[str, Any]] = field(default_factory=list)
+    router_confidence: float = 0.0
 
     def metrics_dict(self) -> dict[str, object]:
         return {
@@ -39,6 +41,11 @@ class GenerationResult:
             "batch_mode": self.batch_mode,
             "slot_id": self.slot_id,
             "max_batch_seen": self.max_batch_seen,
+            "routed_packs": [
+                {"name": str(p["name"]), "weight": round(float(p["weight"]), 4)}
+                for p in self.routed_packs
+            ],
+            "router_confidence": round(float(self.router_confidence), 4),
         }
 
 
@@ -87,6 +94,9 @@ class _ActiveSlot:
     used_mtp: bool = False
     is_tool_call: bool = False
     max_batch_seen: int = 1
+    routed_packs: list[dict[str, Any]] = field(default_factory=list)
+    router_confidence: float = 0.0
+    active_trie: Any = None
 
 
 class ContinuousBatchScheduler:
@@ -108,6 +118,8 @@ class ContinuousBatchScheduler:
             state_bytes=int(runtime.info.vram_state_bytes),
             slots_max=runtime.max_slots,
         )
+        if runtime.has_toolpacks:
+            self.metrics.set_tooltree_loaded_packs(len(runtime.list_toolpacks()))
 
         self._cond = threading.Condition()
         self._waiting: list[tuple[int, int, GenerationRequest]] = []
@@ -278,6 +290,8 @@ class ContinuousBatchScheduler:
             slot_id=slot.slot_id,
             max_batch_seen=slot.max_batch_seen,
             telemetry=[ev.to_dict() for ev in slot.request.telemetry_events] if slot.request.include_telemetry else [],
+            routed_packs=list(slot.routed_packs),
+            router_confidence=slot.router_confidence,
         )
         slot.request.result = res
         self.metrics.observe_e2e(total_s)
@@ -346,7 +360,41 @@ class ContinuousBatchScheduler:
             if admitted_slots:
                 try:
                     slot_ids = [s.slot_id for s in admitted_slots]
-                    first_tokens = self.runtime.run_codi_batch(slot_ids)
+                    if self.runtime.has_loaded_toolpacks():
+                        self.runtime.step_codi_batch(slot_ids)
+                        rcfg = self.runtime.get_router_config()
+                        prose_slots: list[_ActiveSlot] = []
+                        tool_slots: list[_ActiveSlot] = []
+                        for slot in admitted_slots:
+                            dec = self.runtime.route_slot(slot.slot_id, max_k=rcfg.max_active_packs)
+                            pids = [p.pack_id for p in dec.packs]
+                            wts = [p.weight for p in dec.packs]
+                            self.runtime.set_slot_toolpacks(slot.slot_id, pids, wts)
+                            slot.routed_packs = [
+                                {"pack_id": p.pack_id, "name": p.name, "weight": p.weight}
+                                for p in dec.packs
+                            ]
+                            slot.router_confidence = dec.confidence
+                            slot.active_trie = self.runtime.get_trie_for_packs(pids, wts)
+                            self.metrics.observe_tooltree_route(dec)
+                            if dec.packs:
+                                tool_slots.append(slot)
+                            else:
+                                prose_slots.append(slot)
+                        tok_by_slot: dict[int, int] = {}
+                        if prose_slots:
+                            p_ids = [s.slot_id for s in prose_slots]
+                            p_toks = self.runtime.run_codi_batch(p_ids, num_steps=0)
+                            for sid_p, tok_p in zip(p_ids, p_toks):
+                                tok_by_slot[sid_p] = tok_p
+                        if tool_slots:
+                            t_ids = [s.slot_id for s in tool_slots]
+                            t_toks = self.runtime.run_codi_batch(t_ids, num_steps=rcfg.commit_steps)
+                            for sid_t, tok_t in zip(t_ids, t_toks):
+                                tok_by_slot[sid_t] = tok_t
+                        first_tokens = [tok_by_slot[s.slot_id] for s in admitted_slots]
+                    else:
+                        first_tokens = self.runtime.run_codi_batch(slot_ids)
                     now = time.perf_counter()
                     self.metrics.add_generation_tokens(len(first_tokens))
                     for slot, first_tok in zip(admitted_slots, first_tokens):
@@ -412,8 +460,13 @@ class ContinuousBatchScheduler:
                 slot = active[0]
                 draft: list[int] = []
                 draft_kind = ""
-                if slot.is_tool_call and self.runtime.trie is not None:
-                    draft = self.runtime.trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
+                effective_trie = (
+                    slot.active_trie
+                    if slot.routed_packs
+                    else (None if self.runtime.has_loaded_toolpacks() else self.runtime.trie)
+                )
+                if slot.is_tool_call and effective_trie is not None:
+                    draft = effective_trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
                     if draft:
                         draft_kind = "trie"
                 elif (not slot.is_tool_call) and self.runtime.has_mtp:
@@ -422,8 +475,8 @@ class ContinuousBatchScheduler:
                         draft = self.runtime.mtp_draft(slot.cur_tok, n_draft=min(3, rem - 1))
                         if draft:
                             draft_kind = "mtp"
-                elif self.runtime.trie is not None:
-                    draft = self.runtime.trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
+                elif effective_trie is not None:
+                    draft = effective_trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
                     if draft:
                         draft_kind = "trie"
 

@@ -47,7 +47,41 @@
     "batch_size": 512,
     "lr": 0.0015,
     "max_train": 0,
-    "system_prompt": "You are a helpful assistant. Answer clearly and directly.",
+    "system_prompt": "",
+    "device": "cuda:0"
+  },
+  "prepare_base": {
+    "model_prefix": "base",
+    "profiles": ["w4_lm8_g32", "e8_mlp_w3_gdn"],
+    "vocab_max": 49152,
+    "codi_steps": 4,
+    "no_prefix_snapshot": true,
+    "rotate_hadamard": true,
+    "n_calib": 12,
+    "device": "cuda:0"
+  },
+  "toolpack": {
+    "bacodi_path": "./runs/base-model/base-w4_lm8_g32.bacodi",
+    "branch_name": "calendar",
+    "parent_branch": "",
+    "profile": "toolpack_std",
+    "lora_r": 8,
+    "lora_alpha": 8.0,
+    "epochs": 3.0,
+    "lr": 0.0003,
+    "batch_size": 8,
+    "micro_batch": 2,
+    "commit_steps": 1,
+    "output_path": "./runs/toolpacks/calendar.toolpack",
+    "device": "cuda:0"
+  },
+  "router": {
+    "bacodi_path": "./runs/base-model/base-w4_lm8_g32.bacodi",
+    "toolpacks": ["./runs/toolpacks"],
+    "l2_reg": 0.01,
+    "prose_threshold": 0.50,
+    "multi_branch_tau": 0.45,
+    "multi_branch_ratio": 0.65,
     "device": "cuda:0"
   }
 }

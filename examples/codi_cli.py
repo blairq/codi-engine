@@ -90,6 +90,27 @@ def _remote_get_stats(url: str, api_key: str | None) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _remote_list_toolpacks(url: str, api_key: str | None) -> dict[str, Any]:
+    endpoint = url.rstrip("/") + "/v1/toolpacks"
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(endpoint, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _remote_load_toolpack(url: str, api_key: str | None, path: str) -> dict[str, Any]:
+    endpoint = url.rstrip("/") + "/v1/toolpacks/load"
+    payload = json.dumps({"path": path}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def _print_metrics_line(metrics: dict[str, Any] | None) -> None:
     if not metrics:
         return
@@ -99,6 +120,25 @@ def _print_metrics_line(metrics: dict[str, Any] | None) -> None:
         f"{metrics.get('decode_tps', 0)} tok/s | "
         f"mode={metrics.get('batch_mode', 'unknown')}\n"
     )
+    sys.stderr.flush()
+
+
+def _print_route_line(metrics: dict[str, Any] | None) -> None:
+    if not metrics:
+        return
+    routed = metrics.get("routed_packs") or []
+    conf = float(metrics.get("router_confidence", 0.0))
+    if not routed:
+        sys.stderr.write(f"[route] PROSA (0 LoRA) | conf={conf:.2f}\n")
+    elif len(routed) == 1:
+        p = routed[0]
+        sys.stderr.write(f"[route] {p.get('name', '?')} (w={float(p.get('weight', 1.0)):.2f}) | conf={conf:.2f}\n")
+    else:
+        p0, p1 = routed[0], routed[1]
+        sys.stderr.write(
+            f"[route] {p0.get('name', '?')} (w={float(p0.get('weight', 0.5)):.2f}) + "
+            f"{p1.get('name', '?')} (w={float(p1.get('weight', 0.5)):.2f}) [top-2] | conf={conf:.2f}\n"
+        )
     sys.stderr.flush()
 
 
@@ -114,6 +154,7 @@ class _LocalRunner:
             threads=args.threads,
             max_slots=1,
             enable_trie=not args.no_trie,
+            toolpacks=args.toolpack,
             mock=args.mock,
         )
         self.metrics = PrometheusMetrics()
@@ -142,6 +183,15 @@ class _LocalRunner:
             "metrics": self.metrics.snapshot_dict(),
         }
 
+    def list_toolpacks(self) -> dict[str, Any]:
+        packs = self.runtime.list_toolpacks()
+        return {
+            "object": "list",
+            "count": len(packs),
+            "router_config": self.runtime.get_router_config().to_dict(),
+            "data": [p.to_dict() for p in packs],
+        }
+
     def close(self) -> None:
         self.scheduler.stop()
         self.runtime.close()
@@ -162,6 +212,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", type=int, default=0, help="GPU device index en modo local")
     ap.add_argument("--threads", type=int, default=16, help="Threads CPU en modo local")
     ap.add_argument("--no-trie", action="store_true", help="Desactivar Trie en modo local")
+    ap.add_argument(
+        "--toolpack",
+        action="append",
+        default=[],
+        help="Ruta a .toolpack para cargar (repetible, en modo local o remoto)",
+    )
+    ap.add_argument("--show-route", action="store_true", help="Mostrar la ruta/pesos del Tool Tree elegida por el router")
     ap.add_argument("--mock", action="store_true", help="Usar runtime mock local")
     ap.add_argument("--max-tokens", type=int, default=128, help="Máximo de tokens a generar")
     ap.add_argument("--priority", type=int, default=1, help="Prioridad (0=crítica, 1=normal)")
@@ -180,6 +237,12 @@ def main(argv: list[str] | None = None) -> int:
         if not args.url:
             args.url = os.environ.get("CODI_URL", "http://127.0.0.1:8080")
         mode_label = f"remoto ({args.url})"
+        for tp_path in args.toolpack:
+            try:
+                _remote_load_toolpack(args.url, args.api_key, tp_path)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 422:
+                    raise
 
     def run_turn(messages: list[dict[str, str]]) -> tuple[str, dict[str, Any] | None]:
         if local_runner is not None:
@@ -190,12 +253,14 @@ def main(argv: list[str] | None = None) -> int:
         # One-shot mode
         if args.prompt:
             _, m = run_turn([{"role": "user", "content": args.prompt}])
+            if args.show_route:
+                _print_route_line(m)
             if args.stats:
                 _print_metrics_line(m)
             return 0
 
         # Interactive REPL mode
-        print(f"CODI CLI [{mode_label}] — Comandos: /stats, /reset, /exit", flush=True)
+        print(f"CODI CLI [{mode_label}] — Comandos: /stats, /toolpacks, /reset, /exit", flush=True)
         history: list[dict[str, str]] = []
         while True:
             try:
@@ -218,11 +283,20 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as exc:
                     print(f"[error /stats] {exc}", file=sys.stderr, flush=True)
                 continue
+            if user_in == "/toolpacks":
+                try:
+                    tp_info = local_runner.list_toolpacks() if local_runner else _remote_list_toolpacks(args.url, args.api_key)
+                    print(json.dumps(tp_info, ensure_ascii=False, indent=2), flush=True)
+                except Exception as exc:
+                    print(f"[error /toolpacks] {exc}", file=sys.stderr, flush=True)
+                continue
 
             history.append({"role": "user", "content": user_in})
             try:
                 reply, m = run_turn(history)
                 history.append({"role": "assistant", "content": reply.strip()})
+                if args.show_route:
+                    _print_route_line(m)
                 if args.stats:
                     _print_metrics_line(m)
             except urllib.error.HTTPError as exc:

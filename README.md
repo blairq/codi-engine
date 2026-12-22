@@ -56,6 +56,20 @@ python3 tools/train/codi_train.py all \
 ```
 
 - **`--bake-tools` (activo por defecto):** elimina definiciones gigantes de `<tools>` del prompt para hornear las herramientas en los pesos del LoRA (baja el prefijo de `11.747` tokens a `0` / lo que pase el usuario, sin inyectar ningún system prompt propio).
+- **Tool Tree jerárquico + `.toolpack` (`CODITP01`) enchufables en caliente** (ver diseño completo en [`docs/diseno-tool-tree-codi.md`](docs/diseno-tool-tree-codi.md)):
+  ```bash
+  # 1. Preparar modelo base congelado (sin <tools> ni system prompt)
+  python3 tools/train/codi_train.py prepare-base --base Qwen/Qwen3.5-4B --output ./runs/base --profiles w4_lm8_g32
+
+  # 2. Entrenar un .toolpack incremental (~5–10 min, ~7–11 MiB FP16 en base Hadamard Q_res)
+  python3 tools/train/codi_train.py toolpack --base Qwen/Qwen3.5-4B --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+    --branch mi_rama --data ./corpus_rama.jsonl --output ./runs/toolpacks/mi_rama.toolpack --profile toolpack_std
+
+  # 3. Calibrar router conjunto sobre z_{K-1} post-CODI (~10 s, sin re-entrenar LoRAs)
+  python3 tools/train/codi_train.py router --base Qwen/Qwen3.5-4B --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+    --toolpacks ./runs/toolpacks --data ./val_multibranch.jsonl
+  ```
+  En inferencia (`codi-server` y `codi_cli.py --toolpack ... --show-route`), los `.toolpack`s se cargan/descargan en caliente vía `GET/POST/DELETE /v1/toolpacks`, el router decide sobre $z_{K-1}$ (**Prosa** `0` LoRA / `top-1` / `top-2` compuesto), y exporta métricas Prometheus (`codi_tooltree_routes_total`, `codi_tooltree_router_confidence`, `codi_tooltree_loaded_packs`, `codi_tooltree_multi_branch_total`).
 - **Barrido real de `K` (pasos CODI) en `v10-codi-es-w4lm8g32.bacodi` (`30` tool calls + `10` charlas en RTX 3090):**
 
 | `K` | `FnName` | `FnExact` | `Prosa OK` | `TTFT` *(935 tok)* | `Total` |

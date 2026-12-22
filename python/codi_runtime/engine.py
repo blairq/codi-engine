@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import os
 import platform
@@ -9,11 +10,16 @@ import re
 import threading
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from .metrics import StepTelemetryEvent
+
+CODI_MAX_LOADED_TOOLPACKS = 64
+CODI_MAX_ACTIVE_PACKS_PER_SLOT = 4
+TP_FLAG_HAS_TRIE_CSR = 1 << 3
+TP_FLAG_HAS_TRIE_JSON = 1 << 4
 
 
 class CodiModelInfo(ctypes.Structure):
@@ -30,6 +36,87 @@ class CodiModelInfo(ctypes.Structure):
         ("vram_weights_bytes", ctypes.c_uint64),
         ("vram_state_bytes", ctypes.c_uint64),
     ]
+
+
+class CodiToolpackInfoC(ctypes.Structure):
+    _fields_ = [
+        ("pack_id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("lora_rank_max", ctypes.c_uint32),
+        ("num_lora_entries", ctypes.c_uint32),
+        ("router_mode", ctypes.c_uint32),
+        ("tree_depth", ctypes.c_uint32),
+        ("threshold_tau", ctypes.c_float),
+        ("reserved_pad", ctypes.c_uint32),
+        ("file_bytes", ctypes.c_uint64),
+        ("vram_bytes", ctypes.c_uint64),
+        ("branch_name", ctypes.c_char * 64),
+        ("parent_branch", ctypes.c_char * 64),
+        ("path", ctypes.c_char * 256),
+    ]
+
+
+class CodiRouterConfigC(ctypes.Structure):
+    _fields_ = [
+        ("prose_threshold", ctypes.c_float),
+        ("multi_branch_tau", ctypes.c_float),
+        ("multi_branch_ratio", ctypes.c_float),
+        ("merge_gain", ctypes.c_float),
+        ("max_active_packs", ctypes.c_uint32),
+        ("commit_steps", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 2),
+    ]
+
+
+@dataclass
+class ToolpackInfo:
+    pack_id: int
+    branch_name: str
+    parent_branch: str
+    path: str
+    flags: int
+    lora_rank_max: int
+    num_lora_entries: int
+    router_mode: int
+    tree_depth: int
+    threshold_tau: float
+    file_bytes: int
+    vram_bytes: int
+    has_trie: bool = False
+    status: str = "loaded"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RoutedPack:
+    pack_id: int
+    name: str
+    weight: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"pack_id": self.pack_id, "name": self.name, "weight": round(float(self.weight), 4)}
+
+
+@dataclass
+class RouteDecision:
+    packs: list[RoutedPack]
+    confidence: float
+    prose_score: float
+
+
+@dataclass
+class RouterConfig:
+    prose_threshold: float = 0.50
+    multi_branch_tau: float = 0.45
+    multi_branch_ratio: float = 0.65
+    merge_gain: float = 1.00
+    max_active_packs: int = 2
+    commit_steps: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 class ToolSpecTrie:
@@ -89,6 +176,79 @@ class ToolSpecTrie:
             trie.add_sequence(seqp2, weight=10)
 
         return trie
+
+    @classmethod
+    def from_json_spec(
+        cls,
+        tok: Any,
+        spec: dict[str, Any] | str,
+        eos_id: int | None = None,
+    ) -> "ToolSpecTrie":
+        data = json.loads(spec) if isinstance(spec, str) else dict(spec)
+        trie = cls(max_ctx=int(data.get("max_ctx", 8)))
+        im_end = tok.convert_tokens_to_ids("<|im_end|>")
+        end_tok = [im_end] if (im_end is not None and im_end >= 0) else ([eos_id] if eos_id is not None else [])
+
+        base_patterns = [
+            "<tool_call>\n<function=",
+            ">\n</function>\n</tool_call>",
+            "\n</function>\n</tool_call>",
+            "</parameter>\n</function>\n</tool_call>",
+            "</parameter>\n<parameter=",
+            ">\n<parameter=",
+        ]
+        for pat in base_patterns:
+            ids = tok.encode(pat, add_special_tokens=False)
+            if pat.endswith("</tool_call>"):
+                ids = ids + end_tok
+            trie.add_sequence(ids, weight=50)
+
+        for seq in data.get("sequences") or []:
+            toks = seq.get("tokens")
+            if isinstance(toks, list) and len(toks) >= 2:
+                trie.add_sequence([int(t) for t in toks], weight=max(1, int(seq.get("weight", 1))))
+
+        for tool in data.get("tools") or []:
+            if not isinstance(tool, dict):
+                continue
+            fn = str(tool.get("name") or "").strip()
+            if fn:
+                seq0 = tok.encode(
+                    f"<tool_call>\n<function={fn}>\n</function>\n</tool_call>",
+                    add_special_tokens=False,
+                ) + end_tok
+                trie.add_sequence(seq0, weight=5)
+                seq1 = tok.encode(f"<tool_call>\n<function={fn}>\n<parameter=", add_special_tokens=False)
+                trie.add_sequence(seq1, weight=5)
+            for prm in tool.get("parameters") or []:
+                p_name = str(prm).strip()
+                if not p_name:
+                    continue
+                seqp = tok.encode(f"<parameter={p_name}>\n", add_special_tokens=False)
+                trie.add_sequence(seqp, weight=5)
+                seqp2 = tok.encode("\n</parameter>\n</function>\n</tool_call>", add_special_tokens=False) + end_tok
+                trie.add_sequence(seqp2, weight=10)
+
+        return trie
+
+    @classmethod
+    def merge_tries(
+        cls,
+        tries: list["ToolSpecTrie"],
+        weights: list[float] | None = None,
+    ) -> "ToolSpecTrie":
+        if not tries:
+            return cls(max_ctx=8)
+        max_ctx = max(t.max_ctx for t in tries)
+        merged = cls(max_ctx=max_ctx)
+        wts = weights if (weights and len(weights) == len(tries)) else [1.0] * len(tries)
+        for tr, w in zip(tries, wts):
+            scale = max(1, int(round(max(0.05, float(w)) * 100)))
+            for ctx, cnt in tr.next_counts.items():
+                dst = merged.next_counts[ctx]
+                for tid, val in cnt.items():
+                    dst[tid] += val * scale
+        return merged
 
     def propose(self, history: list[int], max_draft: int = 6, min_conf: float = 0.65) -> list[int]:
         if not history or max_draft <= 0:
@@ -315,6 +475,7 @@ class CodiRuntime:
         enable_trie: bool = True,
         mtp_path: str | Path | None = None,
         codi_k_override: int | None = None,
+        toolpacks: list[str | Path] | None = None,
         mock: bool = False,
         lib_path: str | Path | None = None,
     ):
@@ -334,10 +495,17 @@ class CodiRuntime:
         self.supports_level2: bool = False
         self.has_verify_tokens: bool = False
         self.has_mtp: bool = False
+        self.has_toolpacks: bool = False
         self.max_slots: int = 1
         self.prefix_text: str = ""
         self.trie: ToolSpecTrie | None = None
         self.info = CodiModelInfo()
+
+        # Tool Tree hot-plug state
+        self._tp_lock = threading.RLock()
+        self._pack_tries: dict[int, ToolSpecTrie] = {}
+        self._merged_trie_cache: dict[tuple[tuple[int, int], ...], ToolSpecTrie] = {}
+        self._pack_names: dict[int, str] = {}
 
         # Telemetry callbacks (zero-overhead when empty)
         self._cb_lock = threading.Lock()
@@ -349,9 +517,16 @@ class CodiRuntime:
         self._mock_tok = _MockTokenizer()
         self._mock_slots: dict[int, _MockSlotState] = {}
         self._mock_last_prompt: dict[int, str] = {}
+        self._mock_packs: dict[int, ToolpackInfo] = {}
+        self._mock_next_pack_id: int = 1
+        self._mock_slot_packs: dict[int, list[RoutedPack]] = {}
+        self._mock_slot_route_meta: dict[int, tuple[float, float]] = {}
+        self._mock_router_config = RouterConfig()
 
         if self.mock:
             self._init_mock()
+            for tp_path in toolpacks or []:
+                self.load_toolpack(tp_path)
             return
 
         if not self.model_path or not self.model_path.is_file():
@@ -369,10 +544,14 @@ class CodiRuntime:
                 eos_id=next(iter(self.eos_ids), None),
             )
 
+        for tp_path in toolpacks or []:
+            self.load_toolpack(tp_path)
+
     def _init_mock(self) -> None:
         self.backend_name = "mock-cuda-l2"
         self.supports_level2 = True
         self.has_verify_tokens = False
+        self.has_toolpacks = True
         self.max_slots = self._requested_max_slots
         self.tokenizer = _TokenizerAdapter(self._mock_tok, "mock")
         self.eos_ids = {self._mock_tok.EOS_ID}
@@ -435,6 +614,14 @@ class CodiRuntime:
 
         self.has_verify_tokens = hasattr(self._lib, "codi_engine_verify_tokens")
         self._has_copy_last_logits = hasattr(self._lib, "codi_engine_copy_last_logits")
+        self.has_toolpacks = (
+            hasattr(self._lib, "codi_engine_load_toolpack")
+            and hasattr(self._lib, "codi_engine_unload_toolpack")
+            and hasattr(self._lib, "codi_engine_list_toolpacks")
+            and hasattr(self._lib, "codi_engine_step_codi_batch")
+            and hasattr(self._lib, "codi_engine_route_slot")
+            and hasattr(self._lib, "codi_engine_set_slot_toolpacks")
+        )
         self._maybe_attach_native_telemetry_hook()
 
         # Detect Continuous Batching Level 2
@@ -596,6 +783,95 @@ class CodiRuntime:
             ]
             L.codi_engine_mtp_draft.restype = ctypes.c_int
 
+        # Tool Tree Jerárquico — Hot-Plug .toolpack (CODITP01) + Router post-CODI
+        if hasattr(L, "codi_engine_load_toolpack"):
+            L.codi_engine_load_toolpack.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            L.codi_engine_load_toolpack.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_unload_toolpack"):
+            L.codi_engine_unload_toolpack.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            L.codi_engine_unload_toolpack.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_list_toolpacks"):
+            L.codi_engine_list_toolpacks.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(CodiToolpackInfoC),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            L.codi_engine_list_toolpacks.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_step_codi_batch"):
+            L.codi_engine_step_codi_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.c_uint32,
+            ]
+            L.codi_engine_step_codi_batch.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_route_slot"):
+            L.codi_engine_route_slot.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            L.codi_engine_route_slot.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_get_slot_route_confidence"):
+            L.codi_engine_get_slot_route_confidence.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            L.codi_engine_get_slot_route_confidence.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_set_slot_toolpacks"):
+            L.codi_engine_set_slot_toolpacks.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+            ]
+            L.codi_engine_set_slot_toolpacks.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_set_router_config"):
+            L.codi_engine_set_router_config.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(CodiRouterConfigC),
+            ]
+            L.codi_engine_set_router_config.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_get_router_config"):
+            L.codi_engine_get_router_config.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(CodiRouterConfigC),
+            ]
+            L.codi_engine_get_router_config.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_get_toolpack_trie_json"):
+            L.codi_engine_get_toolpack_trie_json.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            L.codi_engine_get_toolpack_trie_json.restype = ctypes.c_size_t
+
     def _load_prefix_text(self) -> None:
         if not self.model_path:
             return
@@ -630,6 +906,8 @@ class CodiRuntime:
             "hidden_size": int(self.info.hidden_size),
             "vram_weights_bytes": int(self.info.vram_weights_bytes),
             "vram_state_bytes": int(self.info.vram_state_bytes),
+            "toolpacks_supported": self.has_toolpacks,
+            "loaded_toolpacks": len(self.list_toolpacks()) if self.has_toolpacks else 0,
             "mock": self.mock,
         }
 
@@ -960,6 +1238,8 @@ class CodiRuntime:
     def reset_slot(self, slot_id: int, restore_prefix: bool = True) -> None:
         if self.mock:
             self._mock_slots.pop(slot_id, None)
+            self._mock_slot_packs.pop(slot_id, None)
+            self._mock_slot_route_meta.pop(slot_id, None)
             return
         assert self._lib is not None and self._handle is not None
         if self.supports_level2:
@@ -1085,3 +1365,425 @@ class CodiRuntime:
         if rc != 0:
             raise RuntimeError(f"codi_engine_mtp_draft falló (rc={rc})")
         return [int(out_arr[i]) for i in range(nd)]
+
+    # ------------------------------------------------------------------
+    # Tool Tree Jerárquico — Hot-Plug .toolpack + Router post-CODI
+    # ------------------------------------------------------------------
+    def has_loaded_toolpacks(self) -> bool:
+        if not self.has_toolpacks:
+            return False
+        if self.mock:
+            with self._tp_lock:
+                return bool(self._mock_packs)
+        with self._tp_lock:
+            if self._pack_names:
+                return True
+        return bool(self.list_toolpacks())
+
+    @staticmethod
+    def _c_toolpack_to_info(c_info: CodiToolpackInfoC) -> ToolpackInfo:
+        flags = int(c_info.flags)
+        return ToolpackInfo(
+            pack_id=int(c_info.pack_id),
+            branch_name=c_info.branch_name.decode("utf-8", errors="replace"),
+            parent_branch=c_info.parent_branch.decode("utf-8", errors="replace"),
+            path=c_info.path.decode("utf-8", errors="replace"),
+            flags=flags,
+            lora_rank_max=int(c_info.lora_rank_max),
+            num_lora_entries=int(c_info.num_lora_entries),
+            router_mode=int(c_info.router_mode),
+            tree_depth=int(c_info.tree_depth),
+            threshold_tau=round(float(c_info.threshold_tau), 4),
+            file_bytes=int(c_info.file_bytes),
+            vram_bytes=int(c_info.vram_bytes),
+            has_trie=bool(flags & (TP_FLAG_HAS_TRIE_CSR | TP_FLAG_HAS_TRIE_JSON)),
+            status="loaded",
+        )
+
+    def _mock_parse_branch(self, path_str: str) -> tuple[str, str, int]:
+        if path_str.startswith("mock://"):
+            raw = path_str[len("mock://") :].strip().strip("/")
+            if not raw:
+                raise ValueError("Ruta mock:// debe incluir nombre de rama (ej. mock://audio)")
+            parts = [p for p in raw.split("/") if p]
+            branch_name = "/".join(parts)
+            parent_branch = "/".join(parts[:-1]) if len(parts) > 1 else ""
+            return branch_name, parent_branch, 7_700_480
+        p = Path(path_str)
+        if not p.is_file():
+            raise FileNotFoundError(f"Toolpack no encontrado: {path_str}")
+        size = int(p.stat().st_size)
+        branch_name = p.stem
+        parent_branch = ""
+        try:
+            head = p.read_bytes()[:4096]
+            if head.startswith(b"{"):
+                meta = json.loads(head.decode("utf-8"))
+                if isinstance(meta, dict) and meta.get("branch_name"):
+                    branch_name = str(meta["branch_name"])
+                    parent_branch = str(meta.get("parent_branch") or "")
+        except Exception:
+            pass
+        return branch_name, parent_branch, max(size, 7_700_480)
+
+    def load_toolpack(self, path: str | Path) -> ToolpackInfo:
+        path_str = str(path).strip()
+        if not path_str:
+            raise ValueError("La ruta del .toolpack no puede estar vacía")
+        if not self.has_toolpacks:
+            raise RuntimeError("El backend nativo cargado no soporta .toolpack (Tool Tree)")
+
+        with self._tp_lock:
+            if self.mock:
+                branch_name, parent_branch, fbytes = self._mock_parse_branch(path_str)
+                for existing in self._mock_packs.values():
+                    if existing.branch_name == branch_name:
+                        raise ValueError(f"La rama '{branch_name}' ya está cargada (pack_id={existing.pack_id})")
+                if len(self._mock_packs) >= CODI_MAX_LOADED_TOOLPACKS:
+                    raise ValueError(f"Se alcanzó el máximo de {CODI_MAX_LOADED_TOOLPACKS} toolpacks cargados")
+                pack_id = self._mock_next_pack_id
+                self._mock_next_pack_id += 1
+                depth = branch_name.count("/") + 1
+                info = ToolpackInfo(
+                    pack_id=pack_id,
+                    branch_name=branch_name,
+                    parent_branch=parent_branch,
+                    path=path_str,
+                    flags=TP_FLAG_HAS_TRIE_JSON,
+                    lora_rank_max=8,
+                    num_lora_entries=36,
+                    router_mode=1,
+                    tree_depth=depth,
+                    threshold_tau=0.5,
+                    file_bytes=fbytes,
+                    vram_bytes=fbytes,
+                    has_trie=True,
+                    status="loaded",
+                )
+                self._mock_packs[pack_id] = info
+                self._pack_names[pack_id] = branch_name
+                self._merged_trie_cache.clear()
+                return info
+
+            p = Path(path_str)
+            if not p.is_file():
+                raise FileNotFoundError(f"Toolpack no encontrado: {path_str}")
+            assert self._lib is not None and self._handle is not None
+            out_id = ctypes.c_uint32(0)
+            err_buf = ctypes.create_string_buffer(512)
+            rc = self._lib.codi_engine_load_toolpack(
+                self._handle,
+                str(p).encode("utf-8"),
+                ctypes.byref(out_id),
+                err_buf,
+                ctypes.c_size_t(len(err_buf)),
+            )
+            if rc != 0:
+                msg = err_buf.value.decode("utf-8", errors="replace") or f"codi_engine_load_toolpack falló (rc={rc})"
+                raise ValueError(msg)
+
+            pack_id = int(out_id.value)
+            infos = self.list_toolpacks()
+            found = next((i for i in infos if i.pack_id == pack_id), None)
+            if found is None:
+                raise RuntimeError(f"Toolpack cargado (pack_id={pack_id}) pero no aparece en list_toolpacks()")
+
+            self._pack_names[pack_id] = found.branch_name
+            self._merged_trie_cache.clear()
+
+            if hasattr(self._lib, "codi_engine_get_toolpack_trie_json"):
+                req_sz = int(self._lib.codi_engine_get_toolpack_trie_json(self._handle, ctypes.c_uint32(pack_id), None, 0))
+                if req_sz > 0:
+                    jbuf = ctypes.create_string_buffer(req_sz + 1)
+                    got = int(
+                        self._lib.codi_engine_get_toolpack_trie_json(
+                            self._handle,
+                            ctypes.c_uint32(pack_id),
+                            jbuf,
+                            ctypes.c_size_t(req_sz + 1),
+                        )
+                    )
+                    if got > 0:
+                        try:
+                            raw_json = jbuf.raw[:got].decode("utf-8", errors="replace").rstrip("\x00")
+                            self._pack_tries[pack_id] = ToolSpecTrie.from_json_spec(
+                                self.tokenizer,
+                                raw_json,
+                                eos_id=next(iter(self.eos_ids), None),
+                            )
+                            found.has_trie = True
+                        except Exception:
+                            pass
+            return found
+
+    def unload_toolpack(self, pack_id: int) -> None:
+        pid = int(pack_id)
+        if not self.has_toolpacks:
+            raise RuntimeError("El backend nativo cargado no soporta .toolpack (Tool Tree)")
+        with self._tp_lock:
+            if self.mock:
+                if pid not in self._mock_packs:
+                    raise KeyError(f"Toolpack pack_id={pid} no encontrado")
+                self._mock_packs.pop(pid, None)
+                self._pack_names.pop(pid, None)
+                self._pack_tries.pop(pid, None)
+                self._merged_trie_cache.clear()
+                for sid in list(self._mock_slot_packs.keys()):
+                    self._mock_slot_packs[sid] = [p for p in self._mock_slot_packs[sid] if p.pack_id != pid]
+                return
+
+            assert self._lib is not None and self._handle is not None
+            rc = self._lib.codi_engine_unload_toolpack(self._handle, ctypes.c_uint32(pid))
+            if rc != 0:
+                raise KeyError(f"Toolpack pack_id={pid} no encontrado (rc={rc})")
+            self._pack_names.pop(pid, None)
+            self._pack_tries.pop(pid, None)
+            self._merged_trie_cache.clear()
+
+    def list_toolpacks(self) -> list[ToolpackInfo]:
+        if not self.has_toolpacks:
+            return []
+        with self._tp_lock:
+            if self.mock:
+                return [self._mock_packs[k] for k in sorted(self._mock_packs.keys())]
+            assert self._lib is not None and self._handle is not None
+            count = ctypes.c_size_t(0)
+            rc = self._lib.codi_engine_list_toolpacks(self._handle, None, 0, ctypes.byref(count))
+            if rc != 0 or count.value == 0:
+                self._pack_names.clear()
+                return []
+            n = min(int(count.value), CODI_MAX_LOADED_TOOLPACKS)
+            arr = (CodiToolpackInfoC * n)()
+            out_n = ctypes.c_size_t(0)
+            rc = self._lib.codi_engine_list_toolpacks(self._handle, arr, n, ctypes.byref(out_n))
+            if rc != 0:
+                raise RuntimeError(f"codi_engine_list_toolpacks falló (rc={rc})")
+            infos = [self._c_toolpack_to_info(arr[i]) for i in range(min(n, int(out_n.value)))]
+            self._pack_names = {i.pack_id: i.branch_name for i in infos}
+            return infos
+
+    def step_codi_batch(self, slot_ids: list[int], num_steps: int | None = None) -> None:
+        if not slot_ids:
+            return
+        default_k = self.codi_k_override if self.codi_k_override is not None else self.info.codi_k
+        k = int(num_steps if num_steps is not None else default_k)
+        if self.mock:
+            time.sleep(0.004)
+            return
+        assert self._lib is not None and self._handle is not None
+        if not hasattr(self._lib, "codi_engine_step_codi_batch"):
+            raise RuntimeError("El backend nativo no exporta codi_engine_step_codi_batch")
+        n = len(slot_ids)
+        s_arr = (ctypes.c_uint32 * n)(*slot_ids)
+        rc = self._lib.codi_engine_step_codi_batch(self._handle, s_arr, n, ctypes.c_uint32(k))
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_step_codi_batch falló (rc={rc})")
+
+    @staticmethod
+    def _mock_branch_keywords(branch_name: str) -> tuple[str, ...]:
+        leaf = branch_name.split("/")[-1].lower().strip()
+        table: dict[str, tuple[str, ...]] = {
+            "audio": ("audio", "mic", "micrófono", "microfono", "sonido", "música", "musica", "mute", "silenci", "volumen"),
+            "video": ("video", "cámara", "camara", "escena", "switcher", "noticiero", "tribuna", "mosaico"),
+            "iluminacion": ("luz", "luces", "iluminacion", "iluminación", "estudio", "lighting", "apag", "encend"),
+            "lighting": ("luz", "luces", "lighting", "light", "lamp", "estudio"),
+            "alerta": ("alerta", "emergencia", "aire", "grafica", "gráfica", "broadcast"),
+            "broadcast": ("alerta", "emergencia", "aire", "broadcast", "gráfica", "grafica"),
+            "calendar": ("calendar", "calendario", "evento", "reunión", "reunion", "agenda", "recordatorio", "cita"),
+            "email": ("email", "correo", "mail", "enviar", "bandeja"),
+            "devops": ("devops", "git", "deploy", "commit", "pipeline", "docker"),
+        }
+        kws = set(table.get(leaf, ()))
+        kws.add(leaf)
+        for seg in branch_name.lower().split("/"):
+            if len(seg) >= 3:
+                kws.add(seg)
+        return tuple(sorted(kws))
+
+    def route_slot(self, slot_id: int, max_k: int | None = None) -> RouteDecision:
+        if not self.has_toolpacks:
+            return RouteDecision(packs=[], confidence=1.0, prose_score=1.0)
+        rcfg = self.get_router_config()
+        k_lim = max(1, min(CODI_MAX_ACTIVE_PACKS_PER_SLOT, int(max_k if max_k is not None else rcfg.max_active_packs)))
+
+        if self.mock:
+            with self._tp_lock:
+                packs = [self._mock_packs[k] for k in sorted(self._mock_packs.keys())]
+            if not packs:
+                return RouteDecision(packs=[], confidence=1.0, prose_score=1.0)
+            prompt_low = self._mock_last_prompt.get(slot_id, "").lower()
+            scored: list[tuple[float, ToolpackInfo]] = []
+            for p in packs:
+                kws = self._mock_branch_keywords(p.branch_name)
+                hits = sum(1 for kw in kws if kw and kw in prompt_low)
+                if hits > 0:
+                    score = min(0.98, 0.84 + 0.05 * min(hits, 3))
+                    scored.append((score, p))
+            scored.sort(key=lambda x: (-x[0], x[1].pack_id))
+            if not scored or scored[0][0] < rcfg.prose_threshold:
+                self._mock_slot_route_meta[slot_id] = (0.92, 0.92)
+                return RouteDecision(packs=[], confidence=0.92, prose_score=0.92)
+            top1_score, top1_pack = scored[0]
+            if k_lim >= 2 and len(scored) >= 2:
+                top2_score, top2_pack = scored[1]
+                if top2_score >= rcfg.multi_branch_tau and top2_score >= rcfg.multi_branch_ratio * top1_score:
+                    w1 = round(0.58 * rcfg.merge_gain, 4)
+                    w2 = round(0.42 * rcfg.merge_gain, 4)
+                    conf = round((top1_score + top2_score) * 0.5, 4)
+                    self._mock_slot_route_meta[slot_id] = (conf, round(1.0 - conf, 4))
+                    return RouteDecision(
+                        packs=[
+                            RoutedPack(pack_id=top1_pack.pack_id, name=top1_pack.branch_name, weight=w1),
+                            RoutedPack(pack_id=top2_pack.pack_id, name=top2_pack.branch_name, weight=w2),
+                        ],
+                        confidence=conf,
+                        prose_score=round(1.0 - conf, 4),
+                    )
+            self._mock_slot_route_meta[slot_id] = (round(top1_score, 4), round(1.0 - top1_score, 4))
+            return RouteDecision(
+                packs=[RoutedPack(pack_id=top1_pack.pack_id, name=top1_pack.branch_name, weight=1.0)],
+                confidence=round(top1_score, 4),
+                prose_score=round(1.0 - top1_score, 4),
+            )
+
+        assert self._lib is not None and self._handle is not None
+        out_ids = (ctypes.c_uint32 * k_lim)()
+        out_wts = (ctypes.c_float * k_lim)()
+        out_n = ctypes.c_size_t(0)
+        rc = self._lib.codi_engine_route_slot(
+            self._handle,
+            ctypes.c_uint32(slot_id),
+            out_ids,
+            out_wts,
+            ctypes.c_size_t(k_lim),
+            ctypes.byref(out_n),
+        )
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_route_slot({slot_id}) falló (rc={rc})")
+
+        top_conf = ctypes.c_float(0.0)
+        prose_sc = ctypes.c_float(1.0)
+        if hasattr(self._lib, "codi_engine_get_slot_route_confidence"):
+            self._lib.codi_engine_get_slot_route_confidence(
+                self._handle,
+                ctypes.c_uint32(slot_id),
+                ctypes.byref(top_conf),
+                ctypes.byref(prose_sc),
+            )
+
+        n_sel = min(k_lim, int(out_n.value))
+        with self._tp_lock:
+            routed = [
+                RoutedPack(
+                    pack_id=int(out_ids[i]),
+                    name=self._pack_names.get(int(out_ids[i]), f"pack-{int(out_ids[i])}"),
+                    weight=float(out_wts[i]),
+                )
+                for i in range(n_sel)
+            ]
+        return RouteDecision(
+            packs=routed,
+            confidence=float(top_conf.value) if n_sel > 0 else float(prose_sc.value),
+            prose_score=float(prose_sc.value),
+        )
+
+    def set_slot_toolpacks(self, slot_id: int, pack_ids: list[int], weights: list[float]) -> None:
+        if not self.has_toolpacks:
+            return
+        if len(pack_ids) != len(weights):
+            raise ValueError("pack_ids y weights deben tener la misma longitud")
+        n = min(len(pack_ids), CODI_MAX_ACTIVE_PACKS_PER_SLOT)
+        if self.mock:
+            with self._tp_lock:
+                self._mock_slot_packs[slot_id] = [
+                    RoutedPack(
+                        pack_id=int(pack_ids[i]),
+                        name=self._pack_names.get(int(pack_ids[i]), f"pack-{int(pack_ids[i])}"),
+                        weight=float(weights[i]),
+                    )
+                    for i in range(n)
+                ]
+            return
+        assert self._lib is not None and self._handle is not None
+        if n == 0:
+            rc = self._lib.codi_engine_set_slot_toolpacks(self._handle, ctypes.c_uint32(slot_id), None, None, 0)
+        else:
+            p_arr = (ctypes.c_uint32 * n)(*[int(x) for x in pack_ids[:n]])
+            w_arr = (ctypes.c_float * n)(*[float(x) for x in weights[:n]])
+            rc = self._lib.codi_engine_set_slot_toolpacks(self._handle, ctypes.c_uint32(slot_id), p_arr, w_arr, n)
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_set_slot_toolpacks({slot_id}) falló (rc={rc})")
+
+    def set_router_config(self, cfg: RouterConfig) -> None:
+        if self.mock:
+            with self._tp_lock:
+                self._mock_router_config = RouterConfig(
+                    prose_threshold=float(cfg.prose_threshold),
+                    multi_branch_tau=float(cfg.multi_branch_tau),
+                    multi_branch_ratio=float(cfg.multi_branch_ratio),
+                    merge_gain=float(cfg.merge_gain),
+                    max_active_packs=max(1, min(CODI_MAX_ACTIVE_PACKS_PER_SLOT, int(cfg.max_active_packs))),
+                    commit_steps=max(0, int(cfg.commit_steps)),
+                )
+            return
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_set_router_config"):
+            return
+        c_cfg = CodiRouterConfigC(
+            prose_threshold=float(cfg.prose_threshold),
+            multi_branch_tau=float(cfg.multi_branch_tau),
+            multi_branch_ratio=float(cfg.multi_branch_ratio),
+            merge_gain=float(cfg.merge_gain),
+            max_active_packs=int(cfg.max_active_packs),
+            commit_steps=int(cfg.commit_steps),
+        )
+        rc = self._lib.codi_engine_set_router_config(self._handle, ctypes.byref(c_cfg))
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_set_router_config falló (rc={rc})")
+
+    def get_router_config(self) -> RouterConfig:
+        if self.mock:
+            with self._tp_lock:
+                c = self._mock_router_config
+                return RouterConfig(
+                    prose_threshold=c.prose_threshold,
+                    multi_branch_tau=c.multi_branch_tau,
+                    multi_branch_ratio=c.multi_branch_ratio,
+                    merge_gain=c.merge_gain,
+                    max_active_packs=c.max_active_packs,
+                    commit_steps=c.commit_steps,
+                )
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_get_router_config"):
+            return RouterConfig()
+        c_cfg = CodiRouterConfigC()
+        rc = self._lib.codi_engine_get_router_config(self._handle, ctypes.byref(c_cfg))
+        if rc != 0:
+            return RouterConfig()
+        return RouterConfig(
+            prose_threshold=round(float(c_cfg.prose_threshold), 4),
+            multi_branch_tau=round(float(c_cfg.multi_branch_tau), 4),
+            multi_branch_ratio=round(float(c_cfg.multi_branch_ratio), 4),
+            merge_gain=round(float(c_cfg.merge_gain), 4),
+            max_active_packs=int(c_cfg.max_active_packs),
+            commit_steps=int(c_cfg.commit_steps),
+        )
+
+    def get_trie_for_packs(self, pack_ids: list[int], weights: list[float] | None = None) -> ToolSpecTrie | None:
+        if not pack_ids:
+            return None
+        with self._tp_lock:
+            present: list[tuple[int, ToolSpecTrie, float]] = []
+            wts = weights if (weights and len(weights) == len(pack_ids)) else [1.0] * len(pack_ids)
+            for pid, w in zip(pack_ids, wts):
+                tr = self._pack_tries.get(int(pid))
+                if tr is not None:
+                    present.append((int(pid), tr, float(w)))
+            if not present:
+                return None
+            if len(present) == 1:
+                return present[0][1]
+            key = tuple((pid, int(round(w * 100))) for pid, _, w in present)
+            cached = self._merged_trie_cache.get(key)
+            if cached is None:
+                cached = ToolSpecTrie.merge_tries([t for _, t, _ in present], [w for _, _, w in present])
+                self._merged_trie_cache[key] = cached
+            return cached

@@ -38,6 +38,7 @@ if(CODI_ENABLE_CUDA)
         kernels/cuda/sk_mlp_swiglu_had.cu
         kernels/cuda/sk_codi_bridge.cu
         kernels/cuda/sk_lm_head_sample.cu
+        kernels/cuda/sk_lora_toolpack.cu
     )
     target_include_directories(codi
         PUBLIC

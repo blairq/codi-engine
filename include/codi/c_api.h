@@ -131,6 +131,96 @@ int codi_engine_mtp_draft(codi_engine_t* eng,
                           uint32_t n_draft,
                           uint32_t* out_draft_tokens);
 
+// -----------------------------------------------------------------------------
+// Tool Tree Jerárquico — Hot-Plug .toolpack (CODITP01) + Router post-CODI
+// -----------------------------------------------------------------------------
+#define CODI_MAX_LOADED_TOOLPACKS      64
+#define CODI_MAX_ACTIVE_PACKS_PER_SLOT 4
+
+typedef struct codi_toolpack_info {
+    uint32_t pack_id;              // ID estable asignado al cargar (1..UINT32_MAX; 0 = inválido)
+    uint32_t flags;                // Bitmask codi::tp::ToolpackFlags
+    uint32_t lora_rank_max;
+    uint32_t num_lora_entries;
+    uint32_t router_mode;          // 0 = COSINE_PROTOTYPE, 1 = LINEAR_CALIBRATED
+    uint32_t tree_depth;           // 1 = Nivel 1 (hijo de raíz), 2..4 = sub-rama
+    float    threshold_tau;
+    uint32_t reserved_pad;
+    uint64_t file_bytes;
+    uint64_t vram_bytes;           // VRAM en GPU o RSS/mmap en CPU
+    char     branch_name[64];
+    char     parent_branch[64];
+    char     path[256];
+} codi_toolpack_info_t;
+
+typedef struct codi_router_config {
+    float    prose_threshold;      // Defecto: 0.50 (lineal) / 0.35 (coseno puro)
+    float    multi_branch_tau;     // Defecto: 0.45 (score mínimo para activar 2da rama)
+    float    multi_branch_ratio;   // Defecto: 0.65 (exige q2 >= ratio * q1)
+    float    merge_gain;           // Defecto: 1.00 (g1+g2=1.0; hasta 1.414 para norma L2)
+    uint32_t max_active_packs;     // Defecto: 2 (1 = solo top-1, 2 = top-2 compuesto)
+    uint32_t commit_steps;         // Defecto: 1 (pasos CODI con LoRA tras routing)
+    uint32_t reserved[2];
+} codi_router_config_t;
+
+// Carga en caliente un archivo .toolpack (CODITP01). Retorna 0 en éxito, -1 en error.
+int codi_engine_load_toolpack(codi_engine_t* eng,
+                              const char* path,
+                              uint32_t* out_pack_id,
+                              char* err_buf,
+                              size_t err_cap);
+
+// Descarga un .toolpack por pack_id (y lo desvincula de cualquier slot). Retorna 0 en éxito, -1 si no existe.
+int codi_engine_unload_toolpack(codi_engine_t* eng, uint32_t pack_id);
+
+// Lista todos los .toolpack cargados actualmente. Si out_infos == NULL, solo escribe *out_count.
+int codi_engine_list_toolpacks(codi_engine_t* eng,
+                               codi_toolpack_info_t* out_infos,
+                               size_t max_infos,
+                               size_t* out_count);
+
+// Ejecuta K pasos latentes CODI sobre batch_size slots SIN correr lm_head ni argmax,
+// dejando z_{K-1} en ws.x_res[slot_id] listo para codi_engine_route_slot().
+int codi_engine_step_codi_batch(codi_engine_t* eng,
+                                const uint32_t* slot_ids,
+                                size_t batch_size,
+                                uint32_t num_steps);
+
+// Evalúa el router jerárquico sobre ws.x_res[slot_id] (read-only, post-CODI z_{K-1}).
+// Escribe 0..max_k packs seleccionados en out_pack_ids y pesos en out_weights, y la cantidad en *out_n_selected.
+// *out_n_selected == 0 significa PROSA (0 LoRA). Retorna 0 en éxito, -1 en error.
+int codi_engine_route_slot(codi_engine_t* eng,
+                           uint32_t slot_id,
+                           uint32_t* out_pack_ids,
+                           float* out_weights,
+                           size_t max_k,
+                           size_t* out_n_selected);
+
+// Devuelve la confianza del último route_slot() ejecutado en slot_id (para telemetría/Prometheus).
+int codi_engine_get_slot_route_confidence(codi_engine_t* eng,
+                                          uint32_t slot_id,
+                                          float* out_top_confidence,
+                                          float* out_prose_score);
+
+// Asigna 0..CODI_MAX_ACTIVE_PACKS_PER_SLOT packs activos y sus pesos a un slot específico.
+// Compatible con Concurrencia Nivel 2: cada slot puede tener distintos packs o 0 packs simultáneamente.
+// Nota: codi_engine_reset_slot() siempre limpia el slot a n_packs = 0.
+int codi_engine_set_slot_toolpacks(codi_engine_t* eng,
+                                   uint32_t slot_id,
+                                   const uint32_t* pack_ids,
+                                   const float* weights,
+                                   size_t n_packs);
+
+// Configura o consulta los umbrales del router en tiempo de ejecución.
+int codi_engine_set_router_config(codi_engine_t* eng, const codi_router_config_t* cfg);
+int codi_engine_get_router_config(codi_engine_t* eng, codi_router_config_t* out_cfg);
+
+// Copia el Trie JSON embebido del pack_id en out_buf (si out_buf == NULL o buf_cap == 0, retorna el tamaño requerido).
+size_t codi_engine_get_toolpack_trie_json(codi_engine_t* eng,
+                                          uint32_t pack_id,
+                                          char* out_buf,
+                                          size_t buf_cap);
+
 #ifdef __cplusplus
 }
 #endif

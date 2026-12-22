@@ -85,8 +85,8 @@ def wait_for_health(base_url: str, timeout: float = 15.0) -> dict:
 
 
 def step_server_http(base_url: str) -> None:
-    tp('fase=server_http tope=60 detalle="Verificando callbacks, HTTP, auth, SSE, telemetría, ráfaga x8 y Prometheus"')
-    total_checks = 11
+    tp('fase=server_http tope=60 detalle="Verificando callbacks, HTTP, auth, Tool Tree, SSE, telemetría, ráfaga x8 y Prometheus"')
+    total_checks = 15
     done = 0
 
     def mark(label: str) -> None:
@@ -127,7 +127,10 @@ def step_server_http(base_url: str) -> None:
     assert code == 200, f"GET / returned {code}"
     html = raw.decode("utf-8")
     assert "<!DOCTYPE html>" in html and "CODI ENGINE" in html, "Invalid index.html"
-    mark("GET / HTML OK")
+    assert "Tool Tree (Hot-Plug)" in html and "toolpackPathInput" in html and "/v1/toolpacks" in html, (
+        "Missing Tool Tree panel in index.html"
+    )
+    mark("GET / HTML + Tool Tree UI OK")
 
     # 3. GET /v1/models without API key -> 401
     code, _, _ = http_req(f"{base_url}/v1/models")
@@ -145,8 +148,62 @@ def step_server_http(base_url: str) -> None:
     code, _, raw = http_req(f"{base_url}/api/stats", headers={"X-API-Key": API_KEY})
     assert code == 200, f"Expected 200 on /api/stats, got {code}"
     stats = json.loads(raw.decode("utf-8"))
-    assert "hardware" in stats and "metrics" in stats
+    assert "hardware" in stats and "metrics" in stats and "tooltree" in stats["metrics"]
     mark("GET /api/stats con X-API-Key OK")
+
+    # 5b. Tool Tree endpoints: auth 401, GET /v1/toolpacks, POST /v1/toolpacks/load, DELETE /v1/toolpacks/{id}
+    code, _, _ = http_req(f"{base_url}/v1/toolpacks")
+    assert code == 401, f"Expected 401 on GET /v1/toolpacks without auth, got {code}"
+    code, _, _ = http_req(f"{base_url}/v1/toolpacks/load", method="POST", body={"path": "mock://audio"})
+    assert code == 401, f"Expected 401 on POST /v1/toolpacks/load without auth, got {code}"
+    code, _, _ = http_req(f"{base_url}/v1/toolpacks/1", method="DELETE")
+    assert code == 401, f"Expected 401 on DELETE /v1/toolpacks/1 without auth, got {code}"
+    code, _, raw = http_req(f"{base_url}/v1/toolpacks", headers={"Authorization": f"Bearer {API_KEY}"})
+    assert code == 200
+    tp_list = json.loads(raw.decode("utf-8"))
+    assert tp_list["object"] == "list" and tp_list["count"] == 0
+    mark("Tool Tree auth 401 + GET /v1/toolpacks vacío OK")
+
+    # 5c. POST /v1/toolpacks/load (404 missing file, 200 valid mock packs, 422 duplicate)
+    code, _, _ = http_req(
+        f"{base_url}/v1/toolpacks/load",
+        method="POST",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        body={"path": "/no/existe/rama.toolpack"},
+    )
+    assert code == 404, f"Expected 404 for nonexistent toolpack, got {code}"
+
+    code, _, raw = http_req(
+        f"{base_url}/v1/toolpacks/load",
+        method="POST",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        body={"path": "mock://audio"},
+    )
+    assert code == 200, f"POST /v1/toolpacks/load audio failed: {code} {raw!r}"
+    audio_pack = json.loads(raw.decode("utf-8"))["toolpack"]
+    assert audio_pack["branch_name"] == "audio" and audio_pack["pack_id"] >= 1
+
+    code, _, raw = http_req(
+        f"{base_url}/v1/toolpacks/load",
+        method="POST",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        body={"path": "mock://iluminacion"},
+    )
+    assert code == 200, f"POST /v1/toolpacks/load iluminacion failed: {code} {raw!r}"
+    illum_pack = json.loads(raw.decode("utf-8"))["toolpack"]
+    assert illum_pack["branch_name"] == "iluminacion"
+
+    code, _, _ = http_req(
+        f"{base_url}/v1/toolpacks/load",
+        method="POST",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        body={"path": "mock://audio"},
+    )
+    assert code == 422, f"Expected 422 on duplicate branch load, got {code}"
+
+    code, _, raw = http_req(f"{base_url}/v1/toolpacks", headers={"Authorization": f"Bearer {API_KEY}"})
+    assert code == 200 and json.loads(raw.decode("utf-8"))["count"] == 2
+    mark("POST /v1/toolpacks/load (audio + iluminacion + 404/422) OK")
 
     # 6. POST /v1/chat/completions non-streaming (with include_telemetry=True)
     code, _, raw = http_req(
@@ -166,7 +223,41 @@ def step_server_http(base_url: str) -> None:
     assert "<tool_call>" in content and "control_iluminacion" in content, f"Unexpected content: {content!r}"
     assert "codi_metrics" in comp and comp["codi_metrics"]["total_ms"] > 0
     assert "codi_telemetry" in comp and len(comp["codi_telemetry"]) >= 5, f"Missing codi_telemetry: {comp.keys()}"
-    mark("POST /v1/chat/completions non-stream + codi_telemetry OK")
+    rp = comp["codi_metrics"].get("routed_packs")
+    assert isinstance(rp, list) and len(rp) == 1 and rp[0]["name"] == "iluminacion", f"Expected iluminacion route: {rp}"
+    mark("POST /v1/chat/completions non-stream + routed_packs (top-1) OK")
+
+    # 6b. POST /v1/chat/completions prose route (routed_packs == []) and multi-branch top-2
+    code, _, raw = http_req(
+        f"{base_url}/v1/chat/completions",
+        method="POST",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        body={
+            "messages": [{"role": "user", "content": "Explicame qué es CODI en una oración"}],
+            "max_tokens": 64,
+            "stream": False,
+        },
+    )
+    assert code == 200
+    prose_comp = json.loads(raw.decode("utf-8"))
+    assert prose_comp["codi_metrics"]["routed_packs"] == [], f"Expected PROSA ([]), got {prose_comp['codi_metrics']}"
+
+    code, _, raw = http_req(
+        f"{base_url}/v1/chat/completions",
+        method="POST",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        body={
+            "messages": [{"role": "user", "content": "Apagá las luces del estudio y silenciá el micrófono"}],
+            "max_tokens": 64,
+            "stream": False,
+        },
+    )
+    assert code == 200
+    multi_comp = json.loads(raw.decode("utf-8"))
+    multi_rp = multi_comp["codi_metrics"]["routed_packs"]
+    assert len(multi_rp) == 2, f"Expected top-2 multi-branch route, got {multi_rp}"
+    assert {p["name"] for p in multi_rp} == {"audio", "iluminacion"}
+    mark("Tool Tree routing PROSA + top-2 multi-branch OK")
 
     # 7. POST /v1/chat/completions streaming SSE (with include_telemetry=True)
     req = urllib.request.Request(
@@ -207,8 +298,11 @@ def step_server_http(base_url: str) -> None:
     assert saw_done, "SSE stream did not emit [DONE]"
     assert "switcher_video_audio" in full_sse, f"Unexpected SSE content: {full_sse!r}"
     assert sse_metrics is not None and sse_metrics["ttft_ms"] >= 0
+    assert sse_metrics.get("routed_packs") and sse_metrics["routed_packs"][0]["name"] == "audio", (
+        f"Expected audio route in SSE chunk: {sse_metrics}"
+    )
     assert sse_telemetry is not None and len(sse_telemetry) >= 5
-    mark("POST /v1/chat/completions SSE + codi_telemetry OK")
+    mark("POST /v1/chat/completions SSE + routed_packs + codi_telemetry OK")
 
     # 7b. GET /api/telemetry?limit=60
     code, _, _ = http_req(f"{base_url}/api/telemetry?limit=60")
@@ -278,6 +372,12 @@ def step_server_http(base_url: str) -> None:
         'codi_numerical_anomalies_total{kind="nan"}',
         'codi_numerical_anomalies_total{kind="inf"}',
         'codi_numerical_anomalies_total{kind="overflow"}',
+        "codi_tooltree_loaded_packs",
+        'codi_tooltree_routes_total{branch="prose"}',
+        'codi_tooltree_routes_total{branch="audio"}',
+        'codi_tooltree_routes_total{branch="iluminacion"}',
+        "codi_tooltree_router_confidence_bucket",
+        "codi_tooltree_multi_branch_total",
     ]
     for metric_name in required_metrics:
         assert metric_name in prom, f"Missing Prometheus metric: {metric_name}"
@@ -285,19 +385,46 @@ def step_server_http(base_url: str) -> None:
     m_ok = re.search(r'codi_requests_total\{status="ok"\}\s+(\d+)', prom)
     m_auth = re.search(r'codi_requests_total\{status="auth_failed"\}\s+(\d+)', prom)
     m_gen = re.search(r'codi_generation_tokens_total\s+(\d+)', prom)
+    m_tp_loaded = re.search(r"codi_tooltree_loaded_packs\s+(\d+)", prom)
+    m_tp_multi = re.search(r"codi_tooltree_multi_branch_total\s+(\d+)", prom)
     assert m_ok and int(m_ok.group(1)) >= 10, f"Expected ok >= 10, got {m_ok}"
     assert m_auth and int(m_auth.group(1)) >= 1, f"Expected auth_failed >= 1, got {m_auth}"
     assert m_gen and int(m_gen.group(1)) > 20, f"Expected generation_tokens > 20, got {m_gen}"
-    mark("GET /metrics Prometheus 0.0.4 OK")
+    assert m_tp_loaded and int(m_tp_loaded.group(1)) == 2, f"Expected 2 loaded toolpacks, got {m_tp_loaded}"
+    assert m_tp_multi and int(m_tp_multi.group(1)) >= 1, f"Expected multi_branch_total >= 1, got {m_tp_multi}"
+    mark("GET /metrics Prometheus 0.0.4 (+ Tool Tree) OK")
 
-    tp(f'resultado="ok server_http (11/11 checks, max_batch={max_batch}, ok_reqs={m_ok.group(1)})"')
+    # 10. DELETE /v1/toolpacks/{id}
+    code, _, _ = http_req(
+        f"{base_url}/v1/toolpacks/abc",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+    )
+    assert code == 400, f"Expected 400 on invalid pack_id, got {code}"
+    code, _, _ = http_req(
+        f"{base_url}/v1/toolpacks/9999",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+    )
+    assert code == 404, f"Expected 404 on unknown pack_id, got {code}"
+    code, _, raw = http_req(
+        f"{base_url}/v1/toolpacks/{illum_pack['pack_id']}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+    )
+    assert code == 200, f"DELETE /v1/toolpacks/{illum_pack['pack_id']} failed: {code} {raw!r}"
+    code, _, raw = http_req(f"{base_url}/v1/toolpacks", headers={"Authorization": f"Bearer {API_KEY}"})
+    assert code == 200 and json.loads(raw.decode("utf-8"))["count"] == 1
+    mark("DELETE /v1/toolpacks/{id} OK")
+
+    tp(f'resultado="ok server_http ({done}/{total_checks} checks, max_batch={max_batch}, ok_reqs={m_ok.group(1)})"')
 
 
 def step_cli_e2e(base_url: str) -> None:
-    tp('fase=cli_e2e tope=30 detalle="Probando examples/codi_cli.py remoto, REPL y local --mock"')
-    total_cases = 3
+    tp('fase=cli_e2e tope=30 detalle="Probando examples/codi_cli.py remoto, REPL y local --mock (+ --toolpack / --show-route)"')
+    total_cases = 4
 
-    # Case 1: Remote one-shot with --stats
+    # Case 1: Remote one-shot with --stats and --show-route
     p1 = subprocess.run(
         [
             sys.executable,
@@ -305,40 +432,48 @@ def step_cli_e2e(base_url: str) -> None:
             "--url", base_url,
             "--api-key", API_KEY,
             "--stats",
-            "Apagá las luces del estudio 2",
+            "--show-route",
+            "Pasá a cámara 3 y subí el micrófono del conductor",
         ],
         capture_output=True,
         text=True,
         timeout=20,
     )
     assert p1.returncode == 0, f"CLI remote failed: {p1.stderr}"
-    assert "control_iluminacion" in p1.stdout, f"Unexpected CLI stdout: {p1.stdout!r}"
+    assert "switcher_video_audio" in p1.stdout, f"Unexpected CLI stdout: {p1.stdout!r}"
     assert "[stats]" in p1.stderr and "TTFT=" in p1.stderr, f"Missing --stats output: {p1.stderr!r}"
-    tp(f'hecho=1 total={total_cases} unidad=casos detalle="CLI remoto one-shot OK"')
+    assert "[route] audio" in p1.stderr, f"Missing --show-route audio output: {p1.stderr!r}"
+    tp(f'hecho=1 total={total_cases} unidad=casos detalle="CLI remoto one-shot + --show-route OK"')
 
-    # Case 2: Remote REPL (/stats + prompt + /exit)
+    # Case 2: Remote REPL (/stats + /toolpacks + prompt + /exit)
     p2 = subprocess.run(
         [
             sys.executable,
             str(CLI_SCRIPT),
             "--url", base_url,
             "--api-key", API_KEY,
+            "--show-route",
         ],
-        input="/stats\nExplicame en 2 líneas qué hace CODI\n/reset\n/exit\n",
+        input="/stats\n/toolpacks\nExplicame en 2 líneas qué hace CODI\n/reset\n/exit\n",
         capture_output=True,
         text=True,
         timeout=20,
     )
     assert p2.returncode == 0, f"CLI REPL failed: {p2.stderr}"
-    assert '"hardware"' in p2.stdout and "CODI" in p2.stdout, f"Unexpected REPL output: {p2.stdout!r}"
-    tp(f'hecho=2 total={total_cases} unidad=casos detalle="CLI REPL remoto OK"')
+    assert '"hardware"' in p2.stdout and '"audio"' in p2.stdout and "CODI" in p2.stdout, (
+        f"Unexpected REPL output: {p2.stdout!r}"
+    )
+    assert "[route] PROSA" in p2.stderr, f"Missing PROSA route in REPL stderr: {p2.stderr!r}"
+    tp(f'hecho=2 total={total_cases} unidad=casos detalle="CLI REPL remoto (/toolpacks + PROSA) OK"')
 
-    # Case 3: Local direct --mock mode
+    # Case 3: Local direct --mock mode with --toolpack and --show-route
     p3 = subprocess.run(
         [
             sys.executable,
             str(CLI_SCRIPT),
             "--mock",
+            "--toolpack", "mock://audio",
+            "--show-route",
             "--stats",
             "Pasá a cámara 3 y subí el micrófono del conductor",
         ],
@@ -349,9 +484,29 @@ def step_cli_e2e(base_url: str) -> None:
     assert p3.returncode == 0, f"CLI local --mock failed: {p3.stderr}"
     assert "switcher_video_audio" in p3.stdout, f"Unexpected local CLI stdout: {p3.stdout!r}"
     assert "[stats]" in p3.stderr, f"Missing local --stats output: {p3.stderr!r}"
-    tp(f'hecho=3 total={total_cases} unidad=casos detalle="CLI local --mock OK"')
+    assert "[route] audio" in p3.stderr, f"Missing local --show-route output: {p3.stderr!r}"
+    tp(f'hecho=3 total={total_cases} unidad=casos detalle="CLI local --mock --toolpack --show-route OK"')
 
-    tp('resultado="ok cli_e2e (3/3 casos)"')
+    # Case 4: Local direct --mock mode with 2 toolpacks (top-2 multi-branch)
+    p4 = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_SCRIPT),
+            "--mock",
+            "--toolpack", "mock://audio",
+            "--toolpack", "mock://iluminacion",
+            "--show-route",
+            "Apagá las luces del estudio y silenciá el micrófono",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p4.returncode == 0, f"CLI local multi-branch failed: {p4.stderr}"
+    assert "[route]" in p4.stderr and "[top-2]" in p4.stderr, f"Missing top-2 route output: {p4.stderr!r}"
+    tp(f'hecho=4 total={total_cases} unidad=casos detalle="CLI local --mock top-2 multi-branch OK"')
+
+    tp('resultado="ok cli_e2e (4/4 casos)"')
 
 
 def main() -> int:
