@@ -420,6 +420,7 @@ public:
     id<MTLComputePipelineState> p_w2_e8_batch    = nil;
     id<MTLComputePipelineState> p_w3_lloyd       = nil;
     id<MTLComputePipelineState> p_w8_matvec      = nil;
+    id<MTLComputePipelineState> p_w8_gemm_sg     = nil;
     id<MTLComputePipelineState> p_w8_gemm_batch  = nil;
     id<MTLComputePipelineState> p_w16_matvec     = nil;
     id<MTLComputePipelineState> p_fp32_matvec    = nil;
@@ -655,6 +656,7 @@ public:
             p_w2_e8_batch   = make_pipeline("w2_e8_gemm_batch", err_out);         if (!p_w2_e8_batch) return false;
             p_w3_lloyd      = make_pipeline("w3_lloyd_matvec", err_out);          if (!p_w3_lloyd) return false;
             p_w8_matvec     = make_pipeline("w8_matvec", err_out);                if (!p_w8_matvec) return false;
+            p_w8_gemm_sg    = make_pipeline("w8_gemm_simdgroup", err_out);        if (!p_w8_gemm_sg) return false;
             p_w8_gemm_batch = make_pipeline("w8_gemm_batch", err_out);            if (!p_w8_gemm_batch) return false;
             p_w16_matvec    = make_pipeline("w16_matvec", err_out);               if (!p_w16_matvec) return false;
             p_fp32_matvec   = make_pipeline("fp32_matvec", err_out);              if (!p_fp32_matvec) return false;
@@ -920,7 +922,7 @@ public:
             p_embed = p_rmsnorm = p_fused_rms_w4 = nil;
             p_w4_matvec = p_w4_gemm_batch = p_w4_gemm_sg = nil;
             p_w2_e8_matvec = p_w2_e8_batch = p_w3_lloyd = nil;
-            p_w8_matvec = p_w8_gemm_batch = p_w16_matvec = p_fp32_matvec = nil;
+            p_w8_matvec = p_w8_gemm_sg = p_w8_gemm_batch = p_w16_matvec = p_fp32_matvec = nil;
             p_gdn_conv = p_gdn_delta = p_gdn_norm = nil;
             p_qsa_prep = p_qsa_decode = p_qsa_reduce = nil;
             p_mlp = p_codi_bridge = p_argmax1 = p_argmax2 = p_inc_pos = nil;
@@ -1007,9 +1009,10 @@ public:
     void encode_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x_in,
                      const MtlTensor& w, id<MTLBuffer> y_out,
                      uint32_t batch_size, bool add_residual) {
-        uint32_t has_bias = w.bias.valid() ? 1u : 0u;
-        uint32_t add_res  = add_residual ? 1u : 0u;
-        uint32_t b_tiles  = (batch_size + 7u) / 8u;
+        uint32_t has_bias  = w.bias.valid() ? 1u : 0u;
+        uint32_t add_res   = add_residual ? 1u : 0u;
+        uint32_t b_tiles_8 = (batch_size + 7u) / 8u;
+        uint32_t b_tiles_4 = (batch_size + 3u) / 4u;
 
         switch (w.dtype) {
             case fmt::Dtype::W4_SYM_G32:
@@ -1028,8 +1031,8 @@ public:
                     [enc setBuffer:y_out offset:0 atIndex:4];
                     [enc setBytes:&pc length:sizeof(pc) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 7u) / 8u, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-                } else if (batch_size >= 8u && (w.out_f % 8u) == 0u && (w.in_f % 64u) == 0u) {
+                        threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                } else if ((w.out_f % 8u) == 0u && (w.in_f % 64u) == 0u) {
                     [enc setComputePipelineState:p_w4_gemm_sg];
                     [enc setBuffer:x_in offset:0 atIndex:0];
                     bind_slice(enc, w.data, 1);
@@ -1037,8 +1040,8 @@ public:
                     bind_slice(enc, w.bias, 3);
                     [enc setBuffer:y_out offset:0 atIndex:4];
                     [enc setBytes:&pc length:sizeof(pc) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 31u) / 32u, b_tiles, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 31u) / 32u, b_tiles_8, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                 } else {
                     [enc setComputePipelineState:p_w4_gemm_batch];
                     [enc setBuffer:x_in offset:0 atIndex:0];
@@ -1047,8 +1050,8 @@ public:
                     bind_slice(enc, w.bias, 3);
                     [enc setBuffer:y_out offset:0 atIndex:4];
                     [enc setBytes:&pc length:sizeof(pc) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 3u) / 4u, b_tiles, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 7u) / 8u, (batch_size + 5u) / 6u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
                 }
                 break;
             }
@@ -1074,7 +1077,7 @@ public:
                     [enc setBuffer:y_out offset:0 atIndex:4];
                     [enc setBuffer:d_e8_cb offset:0 atIndex:5];
                     [enc setBytes:&pc length:sizeof(pc) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 3u) / 4u, b_tiles, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 3u) / 4u, b_tiles_8, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 }
                 break;
@@ -1094,7 +1097,7 @@ public:
                 bind_slice(enc, w.bias, 3);
                 [enc setBuffer:y_out offset:0 atIndex:4];
                 [enc setBytes:&pc length:sizeof(pc) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((w.out_f + rows_tg - 1u) / rows_tg, b_tiles, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((w.out_f + rows_tg - 1u) / rows_tg, b_tiles_8, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, rows_tg, 1)];
                 break;
             }
@@ -1109,7 +1112,17 @@ public:
                     [enc setBuffer:y_out offset:0 atIndex:4];
                     [enc setBytes:&pc length:sizeof(pc) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 7u) / 8u, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                        threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+                } else if ((w.out_f % 8u) == 0u && (w.in_f % 32u) == 0u) {
+                    [enc setComputePipelineState:p_w8_gemm_sg];
+                    [enc setBuffer:x_in offset:0 atIndex:0];
+                    bind_slice(enc, w.data, 1);
+                    bind_slice(enc, w.scales, 2);
+                    bind_slice(enc, w.bias, 3);
+                    [enc setBuffer:y_out offset:0 atIndex:4];
+                    [enc setBytes:&pc length:sizeof(pc) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 31u) / 32u, b_tiles_8, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 } else {
                     [enc setComputePipelineState:p_w8_gemm_batch];
                     [enc setBuffer:x_in offset:0 atIndex:0];
@@ -1118,7 +1131,7 @@ public:
                     bind_slice(enc, w.bias, 3);
                     [enc setBuffer:y_out offset:0 atIndex:4];
                     [enc setBytes:&pc length:sizeof(pc) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 3u) / 4u, b_tiles, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 3u) / 4u, b_tiles_8, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 }
                 break;
@@ -1126,29 +1139,27 @@ public:
             case fmt::Dtype::FP16:
             case fmt::Dtype::W16_FP16: {
                 GemvFpParams pc{w.out_f, w.in_f, has_bias, add_res, batch_size};
-                uint32_t rows_tg = (batch_size == 1u) ? 8u : 4u;
                 [enc setComputePipelineState:p_w16_matvec];
                 [enc setBuffer:x_in offset:0 atIndex:0];
                 bind_slice(enc, w.data, 1);
                 bind_slice(enc, w.bias, 2);
                 [enc setBuffer:y_out offset:0 atIndex:3];
                 [enc setBytes:&pc length:sizeof(pc) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((w.out_f + rows_tg - 1u) / rows_tg, b_tiles, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, rows_tg, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 3u) / 4u, b_tiles_4, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 break;
             }
             case fmt::Dtype::FP32:
             default: {
                 GemvFpParams pc{w.out_f, w.in_f, has_bias, add_res, batch_size};
-                uint32_t rows_tg = (batch_size == 1u) ? 8u : 4u;
                 [enc setComputePipelineState:p_fp32_matvec];
                 [enc setBuffer:x_in offset:0 atIndex:0];
                 bind_slice(enc, w.data, 1);
                 bind_slice(enc, w.bias, 2);
                 [enc setBuffer:y_out offset:0 atIndex:3];
                 [enc setBytes:&pc length:sizeof(pc) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((w.out_f + rows_tg - 1u) / rows_tg, b_tiles, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, rows_tg, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((w.out_f + 3u) / 4u, b_tiles_4, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 break;
             }
         }
@@ -1177,10 +1188,6 @@ public:
         const uint32_t conv_dim = 2 * m.linear_num_key_heads * m.linear_key_head_dim +
                                   m.linear_num_value_heads * m.linear_value_head_dim;
         const uint32_t ab_dim   = 2 * m.linear_num_value_heads;
-
-        auto is_w4 = [](fmt::Dtype dt) {
-            return dt == fmt::Dtype::W4_SYM_G32 || dt == fmt::Dtype::W4_SYM_G64;
-        };
 
         for (uint32_t l = 0; l < m.num_layers; ++l) {
             auto& lg = layers[l];
@@ -1220,7 +1227,7 @@ public:
                                     batch_size, conv_dim, ab_dim};
                 [enc setBytes:&pc_d length:sizeof(pc_d) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(m.linear_num_value_heads, m.linear_value_head_dim / 32u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
                 // GDN RMSNormGated + H_out
                 [enc setComputePipelineState:p_gdn_norm];
@@ -1235,13 +1242,8 @@ public:
 
                 encode_gemm(enc, ws.gdn_out, lg.gdn.w_out, ws.x_res, batch_size, true);
             } else {
-                // Fused RMSNorm + W4 for single-token decode when w_qkvg is W4!
-                if (batch_size == 1u && is_w4(lg.attn.w_qkvg.dtype)) {
-                    encode_fused_rmsnorm_w4(enc, ws.x_res, lg.in_norm_w, lg.attn.w_qkvg, ws.proj_buf, false);
-                } else {
-                    encode_rmsnorm(enc, ws.x_res, lg.in_norm_w, ws.x_norm, batch_size);
-                    encode_gemm(enc, ws.x_norm, lg.attn.w_qkvg, ws.proj_buf, batch_size, false);
-                }
+                encode_rmsnorm(enc, ws.x_res, lg.in_norm_w, ws.x_norm, batch_size);
+                encode_gemm(enc, ws.x_norm, lg.attn.w_qkvg, ws.proj_buf, batch_size, false);
 
                 // QSA Prep + Write KV
                 [enc setComputePipelineState:p_qsa_prep];
@@ -1279,8 +1281,13 @@ public:
                     kQsaNumSplits, m.kv_int8_hadamard ? 1u : 0u, batch_size
                 };
                 [enc setBytes:&pc_dec length:sizeof(pc_dec) atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(m.num_attention_heads, kQsaNumSplits, batch_size)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                {
+                    uint32_t rep = m.num_attention_heads / m.num_key_value_heads;
+                    uint32_t bt_tile = std::min<uint32_t>(batch_size, 4u);
+                    uint32_t tg_y = rep * bt_tile;
+                    [enc dispatchThreadgroups:MTLSizeMake(m.num_key_value_heads, kQsaNumSplits, (batch_size + 3u) / 4u)
+                        threadsPerThreadgroup:MTLSizeMake(32, tg_y, 1)];
+                }
 
                 // QSA Reduce + Gate + H_o
                 [enc setComputePipelineState:p_qsa_reduce];
@@ -1300,13 +1307,9 @@ public:
                 encode_gemm(enc, ws.attn_out, lg.attn.w_o, ws.x_res, batch_size, true);
             }
 
-            // MLP: fused RMSNorm + W4 when B=1 & w_gate_up is W4!
-            if (batch_size == 1u && is_w4(lg.mlp.w_gate_up.dtype)) {
-                encode_fused_rmsnorm_w4(enc, ws.x_res, lg.post_norm_w, lg.mlp.w_gate_up, ws.proj_buf, false);
-            } else {
-                encode_rmsnorm(enc, ws.x_res, lg.post_norm_w, ws.x_norm, batch_size);
-                encode_gemm(enc, ws.x_norm, lg.mlp.w_gate_up, ws.proj_buf, batch_size, false);
-            }
+            // MLP: separate rmsnorm (1 TG) + zero-TGEM w4_matvec / simdgroup GEMM
+            encode_rmsnorm(enc, ws.x_res, lg.post_norm_w, ws.x_norm, batch_size);
+            encode_gemm(enc, ws.x_norm, lg.mlp.w_gate_up, ws.proj_buf, batch_size, false);
 
             bool do_had = is_rotated && (had_down_block > 0u) && ((m.intermediate_size % had_down_block) == 0u);
             uint32_t blk = do_had ? had_down_block : m.intermediate_size;
@@ -1649,7 +1652,7 @@ public:
                                             n_acc, conv_dim, ab_dim};
                         [rb_enc setBytes:&pc_d length:sizeof(pc_d) atIndex:6];
                         [rb_enc dispatchThreadgroups:MTLSizeMake(m.linear_num_value_heads, m.linear_value_head_dim / 32u, 1)
-                               threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                               threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                     }
                 }
                 [rb_enc endEncoding];
@@ -1681,12 +1684,176 @@ public:
     bool profile_one_step(codi_profile_breakdown_t* out) {
         if (hibernated || !out) return false;
         std::memset(out, 0, sizeof(*out));
-        auto t0 = std::chrono::steady_clock::now();
-        uint32_t dummy_tok = 0;
-        if (!decode_step_graph(0, &dummy_tok)) return false;
-        auto t1 = std::chrono::steady_clock::now();
-        out->total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        return true;
+        @autoreleasepool {
+            const auto& m = file.manifest();
+            const uint32_t conv_dim = 2 * m.linear_num_key_heads * m.linear_key_head_dim +
+                                      m.linear_num_value_heads * m.linear_value_head_dim;
+            const uint32_t ab_dim   = 2 * m.linear_num_value_heads;
+            auto timed = [&](double& bucket, void (^fn)(id<MTLComputeCommandEncoder>)) {
+                auto t0 = std::chrono::steady_clock::now();
+                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                fn(enc);
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                auto t1 = std::chrono::steady_clock::now();
+                bucket += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            };
+            auto bucket_for = [&](fmt::Dtype dt) -> double& {
+                if (dt == fmt::Dtype::W8_SYM_PC) return out->gemv_w8_lm_ms;
+                if (dt == fmt::Dtype::FP16 || dt == fmt::Dtype::W16_FP16) return out->gemv_fp16_ms;
+                return out->gemv_w4_ms;
+            };
+
+            uint32_t tok = 0;
+            std::memcpy(ws.d_in_tokens.contents, &tok, sizeof(uint32_t));
+            auto t_all0 = std::chrono::steady_clock::now();
+            timed(out->codi_bridge_ms, ^(id<MTLComputeCommandEncoder> enc) { encode_embed_lookup(enc, 1u); });
+            for (uint32_t l = 0; l < m.num_layers; ++l) {
+                auto& lg = layers[l];
+                timed(out->rmsnorm_ms, ^(id<MTLComputeCommandEncoder> enc) {
+                    encode_rmsnorm(enc, ws.x_res, lg.in_norm_w, ws.x_norm, 1u);
+                });
+                if (!lg.is_full_attn) {
+                    timed(bucket_for(lg.gdn.w_qkvz.dtype), ^(id<MTLComputeCommandEncoder> enc) {
+                        encode_gemm(enc, ws.x_norm, lg.gdn.w_qkvz, ws.proj_buf, 1u, false);
+                    });
+                    timed(bucket_for(lg.gdn.w_ab.dtype), ^(id<MTLComputeCommandEncoder> enc) {
+                        encode_gemm(enc, ws.x_norm, lg.gdn.w_ab, ws.ab_buf, 1u, false);
+                    });
+                    timed(out->gdn_ms, ^(id<MTLComputeCommandEncoder> enc) {
+                        [enc setComputePipelineState:p_gdn_conv];
+                        [enc setBuffer:ws.proj_buf offset:0 atIndex:0];
+                        bind_slice(enc, lg.gdn.conv_w, 1);
+                        bind_slice(enc, lg.gdn.conv_b, 2);
+                        [enc setBuffer:lg.gdn.conv_state offset:0 atIndex:3];
+                        [enc setBuffer:ws.conv_scratch offset:0 atIndex:4];
+                        GdnConvParams pc_c{conv_dim, m.linear_conv_kernel_dim, lg.gdn.conv_b.valid() ? 1u : 0u,
+                                           1u, lg.gdn.w_qkvz.out_f};
+                        [enc setBytes:&pc_c length:sizeof(pc_c) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((conv_dim + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        [enc setComputePipelineState:p_gdn_delta];
+                        [enc setBuffer:ws.conv_scratch offset:0 atIndex:0];
+                        [enc setBuffer:ws.ab_buf offset:0 atIndex:1];
+                        bind_slice(enc, lg.gdn.A_log, 2);
+                        bind_slice(enc, lg.gdn.dt_bias, 3);
+                        [enc setBuffer:lg.gdn.recurrent_state offset:0 atIndex:4];
+                        [enc setBuffer:ws.gdn_out offset:0 atIndex:5];
+                        GdnDeltaParams pc_d{m.linear_num_key_heads, m.linear_num_value_heads,
+                                            m.linear_key_head_dim, m.linear_value_head_dim,
+                                            1u, conv_dim, ab_dim};
+                        [enc setBytes:&pc_d length:sizeof(pc_d) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(m.linear_num_value_heads, m.linear_value_head_dim / 32u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+
+                        [enc setComputePipelineState:p_gdn_norm];
+                        [enc setBuffer:ws.gdn_out offset:0 atIndex:0];
+                        [enc setBuffer:ws.proj_buf offset:0 atIndex:1];
+                        bind_slice(enc, lg.gdn.norm_w, 2);
+                        GdnNormParams pc_n{m.linear_value_head_dim, m.linear_num_value_heads, conv_dim,
+                                           lg.gdn.w_qkvz.out_f, is_rotated ? had_out_block : 0u, m.rms_norm_eps, 1u};
+                        [enc setBytes:&pc_n length:sizeof(pc_n) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(m.linear_num_value_heads, 1u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                    timed(bucket_for(lg.gdn.w_out.dtype), ^(id<MTLComputeCommandEncoder> enc) {
+                        encode_gemm(enc, ws.gdn_out, lg.gdn.w_out, ws.x_res, 1u, true);
+                    });
+                } else {
+                    timed(bucket_for(lg.attn.w_qkvg.dtype), ^(id<MTLComputeCommandEncoder> enc) {
+                        encode_gemm(enc, ws.x_norm, lg.attn.w_qkvg, ws.proj_buf, 1u, false);
+                    });
+                    timed(out->qsa_ms, ^(id<MTLComputeCommandEncoder> enc) {
+                        [enc setComputePipelineState:p_qsa_prep];
+                        [enc setBuffer:ws.proj_buf offset:0 atIndex:0];
+                        bind_slice(enc, lg.attn.q_norm_w, 1);
+                        bind_slice(enc, lg.attn.k_norm_w, 2);
+                        [enc setBuffer:ws.d_cur_pos offset:0 atIndex:3];
+                        [enc setBuffer:ws.q_work offset:0 atIndex:4];
+                        [enc setBuffer:(m.attn_output_gate ? ws.gate_buf : ws.dummy) offset:0 atIndex:5];
+                        [enc setBuffer:lg.attn.k_cache offset:0 atIndex:6];
+                        [enc setBuffer:(lg.attn.k_scales ? lg.attn.k_scales : ws.dummy) offset:0 atIndex:7];
+                        [enc setBuffer:lg.attn.v_cache offset:0 atIndex:8];
+                        [enc setBuffer:(lg.attn.v_scales ? lg.attn.v_scales : ws.dummy) offset:0 atIndex:9];
+                        QsaPrepParams pc_p{
+                            m.num_attention_heads, m.num_key_value_heads, m.head_dim,
+                            m.attn_output_gate ? 1u : 0u, rotary_dim, m.rope_theta, m.rms_norm_eps,
+                            m.kv_int8_hadamard ? 1u : 0u, 1u, lg.attn.w_qkvg.out_f
+                        };
+                        [enc setBytes:&pc_p length:sizeof(pc_p) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(m.num_attention_heads + 2u * m.num_key_value_heads, 1u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                        [enc setComputePipelineState:p_qsa_decode];
+                        [enc setBuffer:ws.q_work offset:0 atIndex:0];
+                        [enc setBuffer:lg.attn.k_cache offset:0 atIndex:1];
+                        [enc setBuffer:(lg.attn.k_scales ? lg.attn.k_scales : ws.dummy) offset:0 atIndex:2];
+                        [enc setBuffer:lg.attn.v_cache offset:0 atIndex:3];
+                        [enc setBuffer:(lg.attn.v_scales ? lg.attn.v_scales : ws.dummy) offset:0 atIndex:4];
+                        [enc setBuffer:ws.d_cur_pos offset:0 atIndex:5];
+                        [enc setBuffer:ws.attn_part_o offset:0 atIndex:6];
+                        [enc setBuffer:ws.attn_part_ml offset:0 atIndex:7];
+                        QsaDecodeParams pc_dec{
+                            m.num_attention_heads, m.num_key_value_heads, m.head_dim,
+                            kQsaNumSplits, m.kv_int8_hadamard ? 1u : 0u, 1u
+                        };
+                        [enc setBytes:&pc_dec length:sizeof(pc_dec) atIndex:8];
+                        {
+                            uint32_t rep = m.num_attention_heads / m.num_key_value_heads;
+                            [enc dispatchThreadgroups:MTLSizeMake(m.num_key_value_heads, kQsaNumSplits, 1u)
+                                threadsPerThreadgroup:MTLSizeMake(32, rep, 1)];
+                        }
+
+                        [enc setComputePipelineState:p_qsa_reduce];
+                        [enc setBuffer:ws.attn_part_o offset:0 atIndex:0];
+                        [enc setBuffer:ws.attn_part_ml offset:0 atIndex:1];
+                        [enc setBuffer:(m.attn_output_gate ? ws.gate_buf : ws.dummy) offset:0 atIndex:2];
+                        [enc setBuffer:ws.attn_out offset:0 atIndex:3];
+                        QsaReduceParams pc_red{
+                            m.num_attention_heads, m.head_dim, kQsaNumSplits,
+                            m.attn_output_gate ? 1u : 0u, is_rotated ? had_o_block : 0u,
+                            m.kv_int8_hadamard ? 1u : 0u, 1u
+                        };
+                        [enc setBytes:&pc_red length:sizeof(pc_red) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(m.num_attention_heads, 1u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    });
+                    timed(bucket_for(lg.attn.w_o.dtype), ^(id<MTLComputeCommandEncoder> enc) {
+                        encode_gemm(enc, ws.attn_out, lg.attn.w_o, ws.x_res, 1u, true);
+                    });
+                }
+                timed(out->rmsnorm_ms, ^(id<MTLComputeCommandEncoder> enc) {
+                    encode_rmsnorm(enc, ws.x_res, lg.post_norm_w, ws.x_norm, 1u);
+                });
+                timed(bucket_for(lg.mlp.w_gate_up.dtype), ^(id<MTLComputeCommandEncoder> enc) {
+                    encode_gemm(enc, ws.x_norm, lg.mlp.w_gate_up, ws.proj_buf, 1u, false);
+                });
+                timed(out->mlp_act_ms, ^(id<MTLComputeCommandEncoder> enc) {
+                    bool do_had = is_rotated && (had_down_block > 0u) && ((m.intermediate_size % had_down_block) == 0u);
+                    uint32_t blk = do_had ? had_down_block : m.intermediate_size;
+                    uint32_t n_groups = do_had ? (m.intermediate_size / blk) : ((m.intermediate_size + 255u) / 256u);
+                    [enc setComputePipelineState:p_mlp];
+                    [enc setBuffer:ws.proj_buf offset:0 atIndex:0];
+                    [enc setBuffer:ws.mlp_act offset:0 atIndex:1];
+                    MlpParams pc_m{blk, m.intermediate_size, do_had ? 1u : 0u, 1u};
+                    [enc setBytes:&pc_m length:sizeof(pc_m) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_groups, 1u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                timed(bucket_for(lg.mlp.w_down.dtype), ^(id<MTLComputeCommandEncoder> enc) {
+                    encode_gemm(enc, ws.mlp_act, lg.mlp.w_down, ws.x_res, 1u, true);
+                });
+            }
+            timed(out->gemv_w8_lm_ms, ^(id<MTLComputeCommandEncoder> enc) {
+                encode_lm_head_and_argmax(enc, 1u);
+            });
+            auto t_all1 = std::chrono::steady_clock::now();
+            out->total_ms = std::chrono::duration<double, std::milli>(t_all1 - t_all0).count();
+            return true;
+        }
     }
 };
 

@@ -76,7 +76,7 @@ Medidos sobre binarios **release `-O3`** con warmup previo (`30` tool-callings r
 | **CUDA PTX** | RTX 3090 (`sm_86`) | `e8_mlp_w3_gdn` (`1,55 GB`) | `24 tok` | OFF | `453 ms` | `109,5 ms` | `264,1 ms` | `152,6 tok/s` | `22/30` |
 | **CPU AVX-512** | Ryzen 9 7950X (16T) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | ON | **`117 ms`** | **`487 ms`** | **`1.275 ms`** | **`37,1 tok/s`** (`1,89×`) | `29/30` |
 | **CPU AVX-512** | Ryzen 9 7950X (16T) | `e8_mlp_w3_gdn` (`1,55 GB`) | `24 tok` | ON | **`119 ms`** | **`416 ms`** | **`1.055 ms`** | **`45,9 tok/s`** (`1,79×`) | `22/30` |
-| **Metal 3.0** | **MacBook Pro — Apple M1 Pro (32 GB)** | **`w4_lm8_g32` (`2,26 GB`)** | **`24 tok`** | **OFF** | **`31 ms`** | **`485 ms`** | **`1.529 ms`** | **`22,6 tok/s`** (`tool 22,7 / prosa 21,9`) | `29/30` |
+| **Metal 3.0** | **MacBook Pro — Apple M1 Pro (32 GB)** | **`w4_lm8_g32` (`2,26 GB`)** | **`24 tok`** | **ON (`d=6`)** | **`31 ms`** | **`298 ms`** | **`800 ms`** | **`51,3 tok/s`** (pico `63,9`, `acc=2,66`) | `29/30` |
 | **CPU AVX2** | ThinkPad X13 — Ryzen 7 PRO 4750U (8T) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | ON (`d=3`) | `282 ms` | `1.966 ms` | **`4.473 ms`** | **`9,6 tok/s`** (pico `10,2`, `acc=2,23`) | — |
 | **Vulkan 1.3** | ThinkPad X13 — Vega 6 (6 CUs, Wave64) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | OFF | `806 ms` | `2.168 ms` | `4.644 ms` | **`9,5 tok/s`** | — |
 | **Vulkan 1.3** | ThinkPad X13 — Vega 6 (6 CUs, Wave64) | `e8_mlp_w3_gdn` (`1,55 GB`) | `24 tok` | OFF | `854 ms` | `3.222 ms` | `7.115 ms` | `6,5 tok/s` | — |
