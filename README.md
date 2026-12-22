@@ -60,6 +60,8 @@ make bench     # Run -O3 benchmark matrix across CUDA, CPU, and Vulkan
 
 ### 2. Start OpenAI-Compatible Server + Hot-Plug Web UI
 
+Quick shortcut: `make http-server MODEL=./runs/base/base-w4_lm8_g32.bacodi` (or `make http-server-mock` with zero weights; add `NO_PROSE=1` for tool-only mode).
+
 ```bash
 python3 examples/codi_server/server.py \
   --model ./runs/base/base-w4_lm8_g32.bacodi \
@@ -69,9 +71,11 @@ python3 examples/codi_server/server.py \
   --backend auto --max-slots 8 --port 8080 --api-key codi-dev-key
 ```
 
-Open `http://127.0.0.1:8080/` for live SSE chat, **Hot-Plug `.toolpack` toggles**, concurrent burst testing, hidden-state inspection, and Prometheus metrics at `/metrics`.
+Open `http://127.0.0.1:8080/` for live SSE chat, **Hot-Plug `.toolpack` toggles**, **Tool-Only (`disable_prose`) toggle**, concurrent burst testing, hidden-state inspection, and Prometheus metrics at `/metrics`.
 
 ### 3. Query with `codi_cli.py` (Remote, Local, or REPL)
+
+Quick shortcuts: `make cli PROMPT="Schedule a team sync tomorrow at 10 AM"` (remote) · `make example2` (instant `--mock` demo) · `make example1` (zero-GPU corpus + `split-tree` + CDNV demo).
 
 ```bash
 # Remote mode against codi-server
@@ -90,6 +94,8 @@ python3 examples/codi_cli.py \
 ```
 
 ### 4. Visual 7-Step Training Wizard (`codi-studio` Web UI)
+
+Quick shortcut: `make studio` (overrides: `STUDIO_PORT=8090 STUDIO_DIR=./runs/studio`).
 
 ```bash
 python3 examples/codi_studio/studio.py --host 0.0.0.0 --port 8090 --workdir ./runs/studio

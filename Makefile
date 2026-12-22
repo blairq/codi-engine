@@ -1,26 +1,53 @@
 # Makefile — codi-engine (CUDA multi-arch PTX + Vulkan 1.2/1.3 + CPU multi-ISA AVX-512/AVX2/Scalar)
-.PHONY: help all cuda vulkan cpu metal test test-phase1 test-vulkan test-cpu test-metal release bench clean
+.PHONY: help all cuda vulkan cpu metal test test-phase1 test-vulkan test-cpu test-metal release bench clean \
+        studio http-server http-server-mock cli example1 example2
 
-PYTHON      ?= /home/usuario/proyectos/broadcast-appliance/.venv-entrenar/bin/python
-BUILD_DIR   ?= build
-CUDA_ARCH   ?= 75-real;80-real;86-real;89-real;89-virtual
-CUDA_DEV    ?= 0
-CPU_THREADS ?= 16
-NPROC       ?= $(shell nproc 2>/dev/null || echo 8)
+PYTHON        ?= python3
+BUILD_DIR     ?= build
+CUDA_ARCH     ?= 75-real;80-real;86-real;89-real;89-virtual
+CUDA_DEV      ?= 0
+CPU_THREADS   ?= 16
+NPROC         ?= $(shell nproc 2>/dev/null || echo 8)
+
+# App / Server / Studio defaults (override on command line, e.g. make http-server MODEL=./base.bacodi)
+HOST          ?= 0.0.0.0
+PORT          ?= 8080
+STUDIO_PORT   ?= 8090
+STUDIO_DIR    ?= ./runs/studio
+MODEL         ?= ./runs/base/base-w4_lm8_g32.bacodi
+TOKENIZER     ?= Qwen/Qwen3.5-4B
+TOOLPACKS_DIR ?= ./runs/toolpacks
+ROUTER        ?=
+API_KEY       ?= codi-dev-key
+BACKEND       ?= auto
+MAX_SLOTS     ?= 8
+NO_PROSE      ?= 0
+URL           ?= http://127.0.0.1:$(PORT)
+PROMPT        ?=
 
 help:
-	@echo "codi-engine — Targets disponibles:"
-	@echo "  make all          Compila todos los backends (CUDA multi-arch + Vulkan + CPU multi-ISA)"
-	@echo "  make cuda         Compila libcodi.so (sm_75/80/86/89 + PTX 89), codi-cli y libcodi_vulkan.so via CMake"
-	@echo "  make vulkan       Compila shaders SPIR-V + build-vulkan/libcodi_vulkan.so (Wave32/64 + WMMA)"
-	@echo "  make cpu          Compila CPU multi-ISA: AVX-512 (native), AVX2+F16C (x86-64-v3) y escalar"
-	@echo "  make metal        Compila shaders MSL 3.0 (.metallib) + build-metal/libcodi_metal.dylib (macOS Apple Silicon)"
-	@echo "  make release      Pipeline automatico completo: compila + audita ptxas (0 spills) + paridad + bench 3090"
-	@echo "  make test         Corre todas las suites de paridad (Fase 1 + CUDA + Vulkan + CPU)"
-	@echo "  make bench        Corre matriz compilada -O3 (30 tool-calls + 5 chats) en CUDA, CPU y Vulkan"
-	@echo "  make clean        Borra directorios build/, build-vulkan/ y build-cpu/"
+	@echo "codi-engine — Available targets:"
 	@echo ""
-	@echo "Variables: PYTHON=... CUDA_ARCH='$(CUDA_ARCH)' CUDA_DEV=$(CUDA_DEV) CPU_THREADS=$(CPU_THREADS)"
+	@echo "  Build & Verify:"
+	@echo "    make all              Build all backends (CUDA multi-arch + Vulkan + CPU multi-ISA)"
+	@echo "    make cuda             Build libcodi.so (sm_75/80/86/89 + PTX 89), codi-cli and libcodi_vulkan.so"
+	@echo "    make vulkan           Build SPIR-V shaders + build-vulkan/libcodi_vulkan.so (Wave32/64 + WMMA)"
+	@echo "    make cpu              Build CPU multi-ISA: AVX-512 (native), AVX2+F16C (x86-64-v3) and scalar"
+	@echo "    make metal            Build MSL 3.0 (.metallib) + build-metal/libcodi_metal.dylib (Apple Silicon)"
+	@echo "    make release          Full release pipeline: build + ptxas 0-spills audit + parity + bench"
+	@echo "    make test             Run all parity suites (Phase 1 + CUDA + Vulkan + CPU)"
+	@echo "    make bench            Run -O3 benchmark matrix across CUDA, CPU and Vulkan"
+	@echo "    make clean            Remove build/, build-vulkan/ and build-cpu/"
+	@echo ""
+	@echo "  Apps & Quick Examples:"
+	@echo "    make studio           Launch codi-studio 7-step Web UI Wizard (http://127.0.0.1:$(STUDIO_PORT)/)"
+	@echo "    make http-server      Launch OpenAI-compatible codi-server + Hot-Plug Web UI (port $(PORT))"
+	@echo "    make http-server-mock Launch codi-server Web UI in instant --mock mode (no weights needed)"
+	@echo "    make cli              Query codi-server (PROMPT='...' or interactive REPL)"
+	@echo "    make example1         Run zero-GPU corpus + Jaccard dedup + split-tree + CDNV demo (train_minimal)"
+	@echo "    make example2         Run instant CLI demo with route inspection & stats (--mock)"
+	@echo ""
+	@echo "  Variables: PYTHON=... MODEL=... TOOLPACKS_DIR=... ROUTER=... PORT=8080 STUDIO_PORT=8090 NO_PROSE=0|1"
 
 all: cuda vulkan cpu
 
@@ -57,6 +84,39 @@ test: release test-vulkan test-cpu
 
 bench: all
 	$(PYTHON) tools/bench_matrix.py --n-tools 30 --n-chat 5 --cpu-threads $(CPU_THREADS)
+
+studio:
+	$(PYTHON) examples/codi_studio/studio.py \
+		--host $(HOST) --port $(STUDIO_PORT) --workdir $(STUDIO_DIR) --python $(PYTHON)
+
+http-server:
+	$(PYTHON) examples/codi_server/server.py \
+		--model $(MODEL) \
+		--tokenizer $(TOKENIZER) \
+		$(if $(wildcard $(TOOLPACKS_DIR)),--toolpacks-dir $(TOOLPACKS_DIR),) \
+		$(if $(ROUTER),--router $(ROUTER),) \
+		$(if $(filter 1 true yes,$(NO_PROSE)),--no-prose,) \
+		--backend $(BACKEND) --max-slots $(MAX_SLOTS) \
+		--host $(HOST) --port $(PORT) --api-key $(API_KEY)
+
+http-server-mock:
+	$(PYTHON) examples/codi_server/server.py \
+		--mock --host $(HOST) --port $(PORT) --api-key $(API_KEY) \
+		$(if $(filter 1 true yes,$(NO_PROSE)),--no-prose,)
+
+cli:
+	$(PYTHON) examples/codi_cli.py \
+		--url $(URL) --api-key $(API_KEY) --show-route --stats \
+		$(if $(filter 1 true yes,$(NO_PROSE)),--no-prose,) \
+		$(if $(PROMPT),"$(PROMPT)",)
+
+example1:
+	PYTHON=$(PYTHON) bash examples/train_minimal/run_minimal.sh
+
+example2:
+	$(PYTHON) examples/codi_cli.py \
+		--mock --show-route --stats \
+		"Schedule a team sync tomorrow at 10 AM"
 
 clean:
 	rm -rf $(BUILD_DIR) build-vulkan build-cpu build-metal
