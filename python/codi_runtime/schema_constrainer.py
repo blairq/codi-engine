@@ -38,7 +38,8 @@ class ToolSchemaConstrainer:
                 name = str(t.get("name", "")).strip()
                 if not name:
                     continue
-                params = {str(p).strip() for p in t.get("params", []) if str(p).strip()}
+                raw_params = t.get("parameters") if "parameters" in t else t.get("params", [])
+                params = {str(p).strip() for p in (raw_params or []) if str(p).strip()}
                 self.fn_params.setdefault(name, set()).update(params)
 
         # Pre-tokenizar cada candidato `name + ">"` en su secuencia canónica de tokens
