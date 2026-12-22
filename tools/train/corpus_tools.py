@@ -971,7 +971,7 @@ def run_cdnv_diagnostic(
     if latents_npz:
         _tp("pasos=cargar_latentes,calcular_cdnv")
         _tp(f'fase=cargar_latentes detalle="Loading pre-extracted latents from {Path(latents_npz).name}"')
-        npz = np.load(Path(latents_npz).expanduser(), allow_pickle=False)
+        npz = np.load(Path(latents_npz).expanduser(), allow_pickle=True)
         if "X" not in npz or "y" not in npz:
             raise ValueError(f"Latents .npz must contain arrays 'X' and 'y'; found {list(npz.keys())}")
         x_arr = np.asarray(npz["X"], dtype=np.float32)
