@@ -632,8 +632,17 @@
         <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
           <input id="useStateCheck" type="checkbox" checked /> Con Estado estudio
         </label>
+        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
+          <input id="keepContextCheck" type="checkbox" checked /> Mantener contexto
+        </label>
+        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
+          <input id="useSysPromptCheck" type="checkbox" /> System prompt demo
+        </label>
         <button id="burst4Btn" type="button" class="burst-btn">Ráfaga ×4 alertas</button>
         <button id="burst8Btn" type="button" class="burst-btn">Ráfaga ×8 alertas</button>
+      </div>
+      <div id="sysPromptWrap" style="display:none;width:100%;margin-top:6px">
+        <textarea id="sysPromptInput" rows="2" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:6px 8px;font-family:var(--mono);font-size:11.5px;resize:vertical">Sos el asistente en pruebas de codi-engine (motor local de inferencia Qwen3.5 + CODI). Estamos probando el sistema en vivo: respondé en español rioplatense claro, breve y directo.</textarea>
       </div>
     </div>
 
@@ -837,10 +846,28 @@
     grabacion_activa: false
   });
 
+  let chatHistory = [];
+
   function buildUserPayload(rawText) {
     const useState = document.getElementById('useStateCheck')?.checked;
-    if (!useState || rawText.startsWith('Estado:')) return rawText;
+    const useSys = document.getElementById('useSysPromptCheck')?.checked;
+    if (!useState || useSys || rawText.startsWith('Estado:')) return rawText;
     return `Estado: ${STUDIO_STATE}\nPedido: ${rawText}`;
+  }
+
+  function buildRequestMessages(userPayload) {
+    const keepCtx = document.getElementById('keepContextCheck')?.checked;
+    const useSys = document.getElementById('useSysPromptCheck')?.checked;
+    const msgs = [];
+    if (useSys) {
+      const sysTxt = (document.getElementById('sysPromptInput')?.value || '').trim();
+      if (sysTxt) msgs.push({ role: 'system', content: sysTxt });
+    }
+    if (keepCtx && chatHistory.length > 0) {
+      for (const m of chatHistory) msgs.push(m);
+    }
+    msgs.push({ role: 'user', content: userPayload });
+    return msgs;
   }
 
   async function sendChat(text) {
@@ -853,6 +880,8 @@
     const maxTokens = parseInt(document.getElementById('maxTokensInput').value, 10) || 96;
     const useStream = document.getElementById('streamCheck').checked;
     const includeTelemetry = document.getElementById('telemetryCheck').checked;
+    const userPayload = buildUserPayload(prompt);
+    const reqMessages = buildRequestMessages(userPayload);
 
     const assistantNode = appendMessage('assistant', '...');
     sendBtn.disabled = true;
@@ -862,7 +891,7 @@
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
-          messages: [{ role: 'user', content: buildUserPayload(prompt) }],
+          messages: reqMessages,
           max_tokens: maxTokens,
           priority,
           stream: useStream,
@@ -880,6 +909,11 @@
       if (!useStream) {
         const data = await resp.json();
         const content = data.choices?.[0]?.message?.content || '';
+        if (document.getElementById('keepContextCheck')?.checked) {
+          chatHistory.push({ role: 'user', content: userPayload });
+          chatHistory.push({ role: 'assistant', content });
+          if (chatHistory.length > 16) chatHistory = chatHistory.slice(-16);
+        }
         assistantNode.innerHTML = renderContent(content);
         if (data.codi_metrics) {
           const b = document.createElement('div');
@@ -925,6 +959,11 @@
         }
       }
 
+      if (document.getElementById('keepContextCheck')?.checked) {
+        chatHistory.push({ role: 'user', content: userPayload });
+        chatHistory.push({ role: 'assistant', content: acc });
+        if (chatHistory.length > 16) chatHistory = chatHistory.slice(-16);
+      }
       assistantNode.innerHTML = renderContent(acc);
       if (finalMetrics) {
         const b = document.createElement('div');
@@ -1104,7 +1143,10 @@
   }
 
   sendBtn.addEventListener('click', () => sendChat());
-  clearBtn.addEventListener('click', () => { chatLog.innerHTML = ''; burstBox.classList.remove('visible'); });
+  clearBtn.addEventListener('click', () => { chatHistory = []; chatLog.innerHTML = ''; burstBox.classList.remove('visible'); });
+  document.getElementById('useSysPromptCheck').addEventListener('change', e => {
+    document.getElementById('sysPromptWrap').style.display = e.target.checked ? 'block' : 'none';
+  });
   promptInput.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
   });
