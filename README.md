@@ -69,7 +69,16 @@ python3 tools/train/codi_train.py all \
   python3 tools/train/codi_train.py router --base Qwen/Qwen3.5-4B --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
     --toolpacks ./runs/toolpacks --data ./val_multibranch.jsonl
   ```
-  En inferencia (`codi-server` y `codi_cli.py --toolpack ... --show-route`), los `.toolpack`s se cargan/descargan en caliente vía `GET/POST/DELETE /v1/toolpacks`, el router decide sobre $z_{K-1}$ (**Prosa** `0` LoRA / `top-1` / `top-2` compuesto), y exporta métricas Prometheus (`codi_tooltree_routes_total`, `codi_tooltree_router_confidence`, `codi_tooltree_loaded_packs`, `codi_tooltree_multi_branch_total`).
+  En inferencia (`codi-server` y `codi_cli.py --toolpack ... --show-route`), los `.toolpack`s se cargan/descargan en caliente vía `GET/POST/DELETE /v1/toolpacks`, el router decide sobre $z_{K-1}$ vía **softmax conjunto con clase prosa implícita** (**Prosa** `0` LoRA / `top-1` / `top-2` compuesto), y exporta métricas Prometheus (`codi_tooltree_routes_total`, `codi_tooltree_router_confidence`, `codi_tooltree_loaded_packs`, `codi_tooltree_multi_branch_total`).
+- **Benchmarks reales de Tool Tree + `.toolpack` (`Qwen3.5-4B` base congelada `w4_lm8_g32`, `0` `<tools>` en prompt, RTX 3090):**
+
+| Escenario | Packs activos | `Decode B=1` | `ms/tok` | `Routing` | `FnName \| route` | `Prosa OK` |
+|---|---:|---:|---:|---:|---:|---:|
+| Base congelada (prosa) | `0` | **`242,3 tok/s`** | `4,13 ms` | `20/20` (`100%`) | — | **`100%`** |
+| Piloto 2 ramas (`toolpack_std`, `r=16`, `14,8 MiB`) | `1` | **`207,2 tok/s`** | `4,83 ms` | **`87/88` (`98,9%`)** | `87,1%` *(rama 1)* | **`100%`** |
+| Full 8 ramas (`toolpack_rich`, `r=16`, `26,7 MiB`/rama, 109 tools) | `1` | **`201,7 tok/s`** | `4,96 ms` | `482/787` (`61,2%` OOD) | **`83,0%` (`96–100%` ramas limpias)** | **`96,7%`** |
+| Composición multi-rama (`top-2`, `toolpack_rich`, `r=16`) | `2` | **`180,1 tok/s`** | `5,55 ms` | — | — | — |
+
 - **Barrido real de `K` (pasos CODI) en `v10-codi-es-w4lm8g32.bacodi` (`30` tool calls + `10` charlas en RTX 3090):**
 
 | `K` | `FnName` | `FnExact` | `Prosa OK` | `TTFT` *(935 tok)* | `Total` |

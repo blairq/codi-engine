@@ -529,8 +529,8 @@ def main() -> int:
             tp_a, meta,
             branch_name="alpha",
             router_mode=1,
-            threshold_tau=0.50,
-            router_bias=2.5,
+            threshold_tau=0.40,
+            router_bias=2.6,
             router_temperature=1.0,
             router_w=np.zeros(D, dtype=np.float32),
             lora_seed=101,
@@ -538,13 +538,13 @@ def main() -> int:
             rank=4,
             trie_json=trie_a,
         )
-        # Pack B (modo lineal calibrado con bias positivo cercano a A -> activa top-2 junto a A!)
+        # Pack B (modo lineal calibrado con bias positivo cercano a A -> activa top-2 bajo softmax conjunto!)
         build_synthetic_toolpack(
             tp_b, meta,
             branch_name="beta",
             router_mode=1,
-            threshold_tau=0.50,
-            router_bias=2.0,
+            threshold_tau=0.40,
+            router_bias=2.5,
             router_temperature=1.0,
             router_w=np.zeros(D, dtype=np.float32),
             lora_seed=202,

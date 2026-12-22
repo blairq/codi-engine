@@ -1610,6 +1610,10 @@ struct Engine::Impl {
 
     bool decode_batch(const uint32_t* slot_ids, const uint32_t* in_tokens, size_t batch_size, uint32_t* out_next_tokens) {
         if (hibernated || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return false;
+        // Fast-path B=1 slot 0: usa decode_step_graph (GEMV x_h2 half2 + CUDA Graph dedicado)
+        if (batch_size == 1 && slot_ids[0] == 0) {
+            return decode_step_graph(in_tokens[0], &out_next_tokens[0]);
+        }
         for (size_t i = 0; i < batch_size; ++i) {
             if (slot_ids[i] >= max_slots) return false;
         }

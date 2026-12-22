@@ -645,42 +645,94 @@ inline void score_siblings(const std::vector<size_t>& sibling_idxs,
                            const float* x_unit,
                            uint32_t D,
                            const RouterConfigInternal& cfg,
-                           std::vector<ScoredCand>& out) {
+                           std::vector<ScoredCand>& out,
+                           float* out_prose_score = nullptr,
+                           bool* out_all_linear = nullptr) {
     out.clear();
     out.reserve(sibling_idxs.size());
+
+    bool all_linear = !sibling_idxs.empty();
     for (size_t idx : sibling_idxs) {
         const auto& c = packs[idx];
-        float q = 0.0f;
-        float eff_tau = cfg.prose_threshold;
-        float eff_multi_tau = cfg.multi_branch_tau;
-
-        if (c.router_mode == static_cast<uint32_t>(RouterMode::LINEAR_CALIBRATED) && c.router_w != nullptr) {
-            float T = (c.router_temperature > 1e-6f) ? c.router_temperature : 1.0f;
-            float logit = (dot_f32(x_unit, c.router_w, D) + c.router_bias) / T;
-            q = sigmoid_f32(logit);
-            eff_tau = std::max(cfg.prose_threshold, c.threshold_tau);
-            eff_multi_tau = std::max(cfg.multi_branch_tau, c.threshold_tau);
-        } else if (c.prototype != nullptr) {
-            float s = dot_f32(x_hat, c.prototype, D);
-            if (c.neg_prototype != nullptr && c.neg_weight > 0.0f) {
-                float s_neg = dot_f32(x_hat, c.neg_prototype, D);
-                if (s_neg > 0.0f) s -= c.neg_weight * s_neg;
-            }
-            float T = (c.router_temperature > 1e-6f) ? c.router_temperature : 0.05f;
-            q = sigmoid_f32((s - c.threshold_tau) / T);
-            // threshold_tau ya está absorbido en la sigmoide centrada en 0.50
-            eff_tau = cfg.prose_threshold;
-            eff_multi_tau = cfg.multi_branch_tau;
+        if (!(c.router_mode == static_cast<uint32_t>(RouterMode::LINEAR_CALIBRATED) && c.router_w != nullptr)) {
+            all_linear = false;
+            break;
         }
+    }
+    if (out_all_linear) *out_all_linear = all_linear;
 
-        ScoredCand sc{};
-        sc.idx = idx;
-        sc.q = q;
-        sc.eff_tau = eff_tau;
-        sc.eff_multi_tau = eff_multi_tau;
-        sc.priority = c.priority;
-        sc.pack_id = c.pack_id;
-        out.push_back(sc);
+    if (all_linear) {
+        std::vector<float> logits;
+        logits.reserve(sibling_idxs.size());
+        float max_l = 0.0f; // implicit prose class at logit 0
+        for (size_t idx : sibling_idxs) {
+            const auto& c = packs[idx];
+            float T = (c.router_temperature > 1e-6f) ? c.router_temperature : 1.0f;
+            float l = (dot_f32(x_unit, c.router_w, D) + c.router_bias) / T;
+            logits.push_back(l);
+            if (l > max_l) max_l = l;
+        }
+        double exp_prose = std::exp(static_cast<double>(0.0f - max_l));
+        double denom = exp_prose;
+        std::vector<double> exps(sibling_idxs.size());
+        for (size_t i = 0; i < sibling_idxs.size(); ++i) {
+            exps[i] = std::exp(static_cast<double>(logits[i] - max_l));
+            denom += exps[i];
+        }
+        if (out_prose_score) {
+            *out_prose_score = static_cast<float>(exp_prose / denom);
+        }
+        for (size_t i = 0; i < sibling_idxs.size(); ++i) {
+            const size_t idx = sibling_idxs[i];
+            const auto& c = packs[idx];
+            ScoredCand sc{};
+            sc.idx = idx;
+            sc.q = static_cast<float>(exps[i] / denom);
+            sc.eff_tau = c.threshold_tau;
+            sc.eff_multi_tau = std::max(cfg.multi_branch_tau, c.threshold_tau);
+            sc.priority = c.priority;
+            sc.pack_id = c.pack_id;
+            out.push_back(sc);
+        }
+    } else {
+        float max_q = 0.0f;
+        for (size_t idx : sibling_idxs) {
+            const auto& c = packs[idx];
+            float q = 0.0f;
+            float eff_tau = cfg.prose_threshold;
+            float eff_multi_tau = cfg.multi_branch_tau;
+
+            if (c.router_mode == static_cast<uint32_t>(RouterMode::LINEAR_CALIBRATED) && c.router_w != nullptr) {
+                float T = (c.router_temperature > 1e-6f) ? c.router_temperature : 1.0f;
+                float logit = (dot_f32(x_unit, c.router_w, D) + c.router_bias) / T;
+                q = sigmoid_f32(logit);
+                eff_tau = std::max(cfg.prose_threshold, c.threshold_tau);
+                eff_multi_tau = std::max(cfg.multi_branch_tau, c.threshold_tau);
+            } else if (c.prototype != nullptr) {
+                float s = dot_f32(x_hat, c.prototype, D);
+                if (c.neg_prototype != nullptr && c.neg_weight > 0.0f) {
+                    float s_neg = dot_f32(x_hat, c.neg_prototype, D);
+                    if (s_neg > 0.0f) s -= c.neg_weight * s_neg;
+                }
+                float T = (c.router_temperature > 1e-6f) ? c.router_temperature : 0.05f;
+                q = sigmoid_f32((s - c.threshold_tau) / T);
+                eff_tau = cfg.prose_threshold;
+                eff_multi_tau = cfg.multi_branch_tau;
+            }
+            if (q > max_q) max_q = q;
+
+            ScoredCand sc{};
+            sc.idx = idx;
+            sc.q = q;
+            sc.eff_tau = eff_tau;
+            sc.eff_multi_tau = eff_multi_tau;
+            sc.priority = c.priority;
+            sc.pack_id = c.pack_id;
+            out.push_back(sc);
+        }
+        if (out_prose_score) {
+            *out_prose_score = std::clamp(1.0f - max_q, 0.0f, 1.0f);
+        }
     }
 
     std::sort(out.begin(), out.end(), [](const ScoredCand& a, const ScoredCand& b) {
@@ -735,15 +787,23 @@ inline RouterResult evaluate_tool_tree_router(const float* x_res,
     }
 
     std::vector<detail::ScoredCand> scored;
-    detail::score_siblings(root_idxs, packs, x_hat.data(), x_unit.data(), D, cfg, scored);
+    float root_prose = 1.0f;
+    bool root_all_linear = false;
+    detail::score_siblings(root_idxs, packs, x_hat.data(), x_unit.data(), D, cfg, scored, &root_prose, &root_all_linear);
 
     const auto& top1 = scored[0];
     res.top_confidence = top1.q;
-    res.prose_score = std::clamp(1.0f - top1.q, 0.0f, 1.0f);
+    res.prose_score = std::clamp(root_prose, 0.0f, 1.0f);
 
     // 3. Corte Prosa
-    if (top1.q < top1.eff_tau) {
-        return res;
+    if (root_all_linear) {
+        if ((1.0f - res.prose_score) < cfg.prose_threshold || top1.q < top1.eff_tau) {
+            return res;
+        }
+    } else {
+        if (top1.q < top1.eff_tau) {
+            return res;
+        }
     }
 
     // 4. Selección top-1 vs top-2 en Nivel 1

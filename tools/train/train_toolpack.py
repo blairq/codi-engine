@@ -83,6 +83,20 @@ TOOLPACK_PROFILES: dict[str, dict[str, Any]] = {
             LoraTargetId.MLP_DOWN,
         ],
     },
+    "toolpack_rich": {
+        "layer_range": "upper_half",
+        "targets": [
+            LoraTargetId.GDN_IN_QKV,
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_Q_PROJ,
+            LoraTargetId.ATTN_K_PROJ,
+            LoraTargetId.ATTN_V_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_GATE,
+            LoraTargetId.MLP_UP,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
     "toolpack_all_mid": {
         "layer_range": "all",
         "targets": [
@@ -142,15 +156,16 @@ class ToolpackTrainConfig:
     negatives_path: Optional[str] = None
     output_path: str = ""
     profile: str = "toolpack_std"
-    lora_r: int = 8
-    lora_alpha: float = 8.0
+    lora_r: int = 16
+    lora_alpha: float = 16.0
     lora_dropout: float = 0.05
-    epochs: float = 3.0
+    epochs: float = 4.0
     lr: float = 3e-4
     batch_size: int = 8
-    micro_batch: int = 2
+    micro_batch: int = 1
     grad_clip: float = 1.0
     function_weight: float = 4.0
+    param_weight: float = 2.5
     per_example_norm: bool = True
     neg_mix_ratio: float = 0.12
     commit_steps: int = 1
@@ -644,44 +659,82 @@ def fit_joint_multibranch_router(
 
     xt = torch.from_numpy(x_all)
     yt = torch.from_numpy(y_all)
-    w_mat = torch.zeros((len(bnames), d), dtype=torch.float32, requires_grad=True)
-    b_vec = torch.zeros((len(bnames),), dtype=torch.float32, requires_grad=True)
 
-    opt = torch.optim.LBFGS([w_mat, b_vec], lr=1.0, max_iter=max_iter, line_search_fn="strong_wolfe")
+    def _fit_lbfgs(x_tr: torch.Tensor, y_tr: torch.Tensor, reg: float) -> tuple[torch.Tensor, torch.Tensor]:
+        w_m = torch.zeros((len(bnames), d), dtype=torch.float32, requires_grad=True)
+        b_v = torch.zeros((len(bnames),), dtype=torch.float32, requires_grad=True)
+        opt = torch.optim.LBFGS([w_m, b_v], lr=1.0, max_iter=max_iter, line_search_fn="strong_wolfe")
 
-    def _closure() -> torch.Tensor:
-        opt.zero_grad()
-        branch_logits = xt @ w_mat.T + b_vec.unsqueeze(0)  # [N, M]
-        prose_logit = torch.zeros((xt.shape[0], 1), dtype=torch.float32)
-        full_logits = torch.cat([prose_logit, branch_logits], dim=1)  # [N, M+1]
-        log_probs = F.log_softmax(full_logits, dim=1)
-        loss = -(yt * log_probs).sum(dim=1).mean() + 0.5 * l2_reg * (w_mat * w_mat).sum()
-        loss.backward()
-        return loss
+        def _closure() -> torch.Tensor:
+            opt.zero_grad()
+            branch_logits = x_tr @ w_m.T + b_v.unsqueeze(0)
+            prose_logit = torch.zeros((x_tr.shape[0], 1), dtype=torch.float32)
+            full_logits = torch.cat([prose_logit, branch_logits], dim=1)
+            log_probs = F.log_softmax(full_logits, dim=1)
+            loss = -(y_tr * log_probs).sum(dim=1).mean() + 0.5 * reg * (w_m * w_m).sum()
+            loss.backward()
+            return loss
 
-    opt.step(_closure)
+        opt.step(_closure)
+        return w_m.detach(), b_v.detach()
 
-    # Temperature scaling on full set (1D optimization)
-    with torch.no_grad():
-        raw_branch_logits = xt @ w_mat.T + b_vec.unsqueeze(0)
-        raw_full = torch.cat([torch.zeros((xt.shape[0], 1), dtype=torch.float32), raw_branch_logits], dim=1)
+    # Stratified 85/15 CV for L2 regularization & temperature calibration (prevents D=2560 overfitting)
+    best_l2 = float(l2_reg)
+    temperature = 1.0
+    if len(x_all) >= 40:
+        rng_cv = random.Random(42)
+        by_lbl: dict[str, list[int]] = {}
+        for idx, lbl in enumerate(eval_labels):
+            by_lbl.setdefault(lbl, []).append(idx)
+        tr_idx: list[int] = []
+        va_idx: list[int] = []
+        for idxs in by_lbl.values():
+            idxs_c = list(idxs)
+            rng_cv.shuffle(idxs_c)
+            n_va = max(1, int(round(0.15 * len(idxs_c)))) if len(idxs_c) >= 4 else 0
+            va_idx.extend(idxs_c[:n_va])
+            tr_idx.extend(idxs_c[n_va:])
+        if len(va_idx) >= 10 and len(tr_idx) >= 20:
+            x_tr, y_tr = xt[tr_idx], yt[tr_idx]
+            x_va, y_va = xt[va_idx], yt[va_idx]
+            best_va_ce = float("inf")
+            best_va_acc = 0.0
+            best_va_logits = None
+            for cand_l2 in (0.005, 0.02, 0.08, 0.25, 0.75, 2.0, 5.0):
+                w_c, b_c = _fit_lbfgs(x_tr, y_tr, cand_l2)
+                with torch.no_grad():
+                    bl = x_va @ w_c.T + b_c.unsqueeze(0)
+                    fl = torch.cat([torch.zeros((x_va.shape[0], 1), dtype=torch.float32), bl], dim=1)
+                    va_ce = float((-(y_va * F.log_softmax(fl, dim=1)).sum(dim=1).mean()).item())
+                    va_acc = float((fl.argmax(dim=1) == y_va.argmax(dim=1)).float().mean().item())
+                if va_ce < best_va_ce:
+                    best_va_ce = va_ce
+                    best_va_acc = va_acc
+                    best_l2 = cand_l2
+                    best_va_logits = fl
+            print(
+                f"[router-cv] best_l2={best_l2} val_acc={best_va_acc:.3f} val_ce={best_va_ce:.3f} "
+                f"(tr={len(tr_idx)} va={len(va_idx)})",
+                flush=True,
+            )
+            if best_va_logits is not None:
+                log_t = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+                t_opt = torch.optim.LBFGS([log_t], lr=0.5, max_iter=50, line_search_fn="strong_wolfe")
 
-    log_t = torch.zeros(1, dtype=torch.float32, requires_grad=True)
-    t_opt = torch.optim.LBFGS([log_t], lr=0.5, max_iter=50, line_search_fn="strong_wolfe")
+                def _t_closure() -> torch.Tensor:
+                    t_opt.zero_grad()
+                    temp = torch.exp(log_t).clamp(min=0.5, max=4.0)
+                    lp = F.log_softmax(best_va_logits / temp, dim=1)
+                    loss = -(y_va * lp).sum(dim=1).mean()
+                    loss.backward()
+                    return loss
 
-    def _t_closure() -> torch.Tensor:
-        t_opt.zero_grad()
-        temp = torch.exp(log_t).clamp(min=1.0, max=4.0)
-        lp = F.log_softmax(raw_full / temp, dim=1)
-        loss = -(yt * lp).sum(dim=1).mean()
-        loss.backward()
-        return loss
+                t_opt.step(_t_closure)
+                temperature = float(torch.exp(log_t).clamp(min=0.5, max=4.0).item())
 
-    t_opt.step(_t_closure)
-    temperature = float(torch.exp(log_t).clamp(min=1.0, max=4.0).item())
-
-    w_np = w_mat.detach().cpu().numpy().astype(np.float32)
-    b_np = b_vec.detach().cpu().numpy().astype(np.float32)
+    w_mat, b_vec = _fit_lbfgs(xt, yt, best_l2)
+    w_np = w_mat.cpu().numpy().astype(np.float32)
+    b_np = b_vec.cpu().numpy().astype(np.float32)
 
     branch_params: dict[str, dict[str, Any]] = {}
     branch_specs_for_eval: list[dict[str, Any]] = []
@@ -695,7 +748,7 @@ def fit_joint_multibranch_router(
             "router_w": w_np[i],
             "router_bias": float(b_np[i]),
             "router_temperature": temperature,
-            "threshold_tau": float(multi_branch_tau),
+            "threshold_tau": 0.20,
             "prototype": proto,
         }
         branch_params[name] = entry
@@ -874,7 +927,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     # ------------------------------------------------------------------
     # Phase 1: preparar
     # ------------------------------------------------------------------
-    _tp(f'fase=preparar tope=120 detalle="Reading .bacodi metadata & branch corpus ({cfg.branch_name})"')
+    _tp(f'fase=preparar detalle="Reading .bacodi metadata & branch corpus ({cfg.branch_name})"')
     _tp('hecho=0 total=3 unidad=pasos detalle="Inspecting frozen .bacodi"')
 
     bacodi_path = Path(cfg.bacodi_path).expanduser()
@@ -909,7 +962,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         short_system="",
     )
 
-    pos_train = [ex for ex in train_ex if ex.kind == "tool"] or list(train_ex)
+    pos_train = [ex for ex in train_ex if ex.kind != "prose"] or list(train_ex)
     neg_examples: list[CorpusExample] = [ex for ex in train_ex if ex.kind == "prose"]
     if cfg.negatives_path:
         neg_examples.extend(
@@ -940,7 +993,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     # Phase 2: extraer_latentes (frozen base, no_grad)
     # ------------------------------------------------------------------
     n_lat_total = len(pos_train) + len(neg_examples)
-    _tp(f'fase=extraer_latentes tope=600 detalle="Extracting frozen-base z_{{K-1}} ({n_lat_total} examples)"')
+    _tp(f'fase=extraer_latentes detalle="Extracting frozen-base z_{{K-1}} ({n_lat_total} examples)"')
     _tp(f'hecho=0 total={max(1, n_lat_total)} unidad=ejemplos detalle="Loading frozen base model"')
 
     model = AutoModelForCausalLM.from_pretrained(cfg.base_model, dtype=torch.bfloat16, device_map=cfg.device)
@@ -972,12 +1025,78 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         bias="none",
         task_type="CAUSAL_LM",
     )
-    # Patch GDN recurrent rule for autograd backward (fla fused_recurrent has no backward)
+    # Patch GDN for autograd backward + exact multi-token continuation from cached GDN state!
+    # Without this, HF Qwen3_5GatedDeltaNet checks `seq_len == 1` and resets conv_state &
+    # recurrent_state to ZERO for all 24 GDN layers whenever `comp_in` has length > 1!
     try:
-        from transformers.models.qwen3_5.modeling_qwen3_5 import torch_recurrent_gated_delta_rule
+        import types
+        from transformers.models.qwen3_5.modeling_qwen3_5 import (
+            Qwen3_5GatedDeltaNet,
+            apply_mask_to_padding_states,
+            torch_recurrent_gated_delta_rule,
+        )
+
+        def _gdn_forward_with_cached_continuation(
+            self: Any,
+            hidden_states: torch.Tensor,
+            cache_params: Any = None,
+            attention_mask: Any = None,
+        ) -> torch.Tensor:
+            has_prev = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
+            batch_size, seq_len, _ = hidden_states.shape
+            if not (has_prev and seq_len > 1):
+                return Qwen3_5GatedDeltaNet.forward(self, hidden_states, cache_params=cache_params, attention_mask=attention_mask)
+
+            hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
+            conv_state = cache_params.layers[self.layer_idx].conv_states
+            recurrent_state = cache_params.layers[self.layer_idx].recurrent_states
+
+            mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+            z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, -1, self.head_v_dim)
+            b = self.in_proj_b(hidden_states)
+            a = self.in_proj_a(hidden_states)
+
+            # Exact causal conv1d continuation from previous (conv_kernel_size - 1) frames
+            cat_qkv = torch.cat([conv_state[:, :, 1:], mixed_qkv], dim=-1)
+            cache_params.update_conv_state(cat_qkv[:, :, -self.conv_kernel_size :], self.layer_idx)
+            mixed_qkv = F.silu(
+                F.conv1d(cat_qkv, self.conv1d.weight, self.conv1d.bias, groups=self.conv1d.groups)
+            )
+            mixed_qkv = mixed_qkv.transpose(1, 2)
+            query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+            query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
+            key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
+            value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+
+            beta = b.sigmoid()
+            g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+            if self.num_v_heads // self.num_k_heads > 1:
+                query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+                key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+
+            core_attn_out, last_recurrent_state = self.recurrent_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=recurrent_state,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+            cache_params.update_recurrent_state(last_recurrent_state, self.layer_idx)
+
+            core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
+            z = z.reshape(-1, self.head_v_dim)
+            core_attn_out = self.norm(core_attn_out, z)
+            core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
+            return self.out_proj(core_attn_out)
+
         for _mod in model.modules():
             if hasattr(_mod, "recurrent_gated_delta_rule"):
                 _mod.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
+            if isinstance(_mod, Qwen3_5GatedDeltaNet):
+                _mod.forward = types.MethodType(_gdn_forward_with_cached_continuation, _mod)
     except Exception:
         pass
 
@@ -992,12 +1111,43 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         sampled_neg = [rng.choice(neg_examples) for _ in range(n_neg_mix)]
         train_pool.extend(sampled_neg)
 
-    grad_accum = max(1, cfg.batch_size // max(1, cfg.micro_batch))
-    steps_per_epoch = max(1, math.ceil(len(train_pool) / max(1, cfg.batch_size)))
+    # Each inner iteration processes 1 example -> grad_accum == batch_size for true full epochs
+    grad_accum = max(1, cfg.batch_size)
+    steps_per_epoch = max(1, math.ceil(len(train_pool) / float(grad_accum)))
     total_steps = int(cfg.max_steps) if cfg.max_steps > 0 else max(1, int(round(steps_per_epoch * cfg.epochs)))
 
-    _tp(f'fase=entrenar_lora tope=3600 detalle="Training branch LoRA ({cfg.profile}, r={cfg.lora_r}, {total_steps} steps)"')
+    _tp(f'fase=entrenar_lora detalle="Training branch LoRA ({cfg.profile}, r={cfg.lora_r}, {total_steps} steps, commit={cfg.commit_steps})"')
     _tp(f'hecho=0 total={total_steps} unidad=pasos detalle="Starting LoRA training"')
+
+    def _compute_token_weights(c_ids_list: list[int], is_tool: bool) -> list[float]:
+        if not is_tool or not c_ids_list:
+            return [1.0] * len(c_ids_list)
+        weights = [1.0] * len(c_ids_list)
+        in_fn = False
+        in_param = False
+        buf = ""
+        for ti, tid in enumerate(c_ids_list):
+            piece = tokenizer.decode([tid], skip_special_tokens=False)
+            buf += piece
+            if "<function=" in buf:
+                in_fn = True
+                buf = buf.split("<function=", 1)[-1]
+            if "<parameter=" in buf:
+                in_param = True
+                in_fn = False
+                buf = buf.split("<parameter=", 1)[-1]
+            if in_fn:
+                weights[ti] = float(cfg.function_weight)
+                if ">" in piece:
+                    in_fn = False
+            elif in_param:
+                weights[ti] = float(cfg.param_weight)
+                if "</parameter>" in buf:
+                    in_param = False
+                    buf = ""
+            elif "<tool_call>" in piece or "</tool_call>" in piece or "</function>" in buf:
+                weights[ti] = 1.5
+        return weights
 
     trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=0.01)
@@ -1048,19 +1198,22 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                     pkv = out.past_key_values
 
             # 2) Detach KV/GDN state and run commit_steps + completion WITH LoRA enabled
+            #    Use _extract_last_layer_pre_norm so backbone.norm is never applied twice!
             pkv_grad = _clone_past_key_values(pkv)
             z_in = z_cur.detach()
+            out_c = None
             for _ in range(max(1, cfg.commit_steps)):
                 z_normed = backbone.norm(z_in.unsqueeze(1))
-                out_c = backbone(inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True)
+                out_c, z_in = _extract_last_layer_pre_norm(
+                    backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
+                )
                 pkv_grad = out_c.past_key_values
-                z_in = out_c.last_hidden_state[:, -1, :]
 
             # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
             logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
             if len(c_ids) > 1:
                 comp_in = torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device)
-                out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=False)
+                out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=True)
                 logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
                 logits_all = torch.cat([logits_first, logits_rest], dim=1)
             else:
@@ -1068,11 +1221,15 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
 
             targets_t = torch.tensor([c_ids], dtype=torch.long, device=cfg.device)
             loss_tok = F.cross_entropy(logits_all.reshape(-1, logits_all.shape[-1]), targets_t.reshape(-1), reduction="none")
-            w_mult = float(cfg.function_weight) if ex.kind == "tool" else 1.0
+            tok_w = torch.tensor(
+                _compute_token_weights(c_ids, ex.kind != "prose"),
+                dtype=loss_tok.dtype,
+                device=loss_tok.device,
+            )
             if cfg.per_example_norm:
-                loss_ex = loss_tok.mean() * w_mult
+                loss_ex = (loss_tok * tok_w).sum() / tok_w.sum().clamp_min(1e-6)
             else:
-                loss_ex = loss_tok.sum() * w_mult / float(max(1, len(c_ids)))
+                loss_ex = (loss_tok * tok_w).sum() / float(max(1, len(c_ids)))
             (loss_ex / float(grad_accum)).backward()
             step_loss += float(loss_ex.detach().item()) / float(grad_accum)
 
@@ -1271,7 +1428,7 @@ def train_router(cfg: RouterTrainConfig) -> dict[str, Any]:
     _tp("pasos=cargar_packs,extraer_latentes,calibrar_actualizar")
 
     # Phase 1: Inspect packs & frozen base
-    _tp(f'fase=cargar_packs tope=60 detalle="Inspecting {len(pack_paths)} .toolpack file(s)"')
+    _tp(f'fase=cargar_packs detalle="Inspecting {len(pack_paths)} .toolpack file(s)"')
     with BacodiFile(Path(cfg.bacodi_path).expanduser(), verify_sha256=True) as bf:
         is_rotated = bool(bf.header.flags & int(Flags.HADAMARD_ROTATED))
         hidden_size = int(bf.manifest["hidden_size"])
@@ -1298,7 +1455,7 @@ def train_router(cfg: RouterTrainConfig) -> dict[str, Any]:
             if line:
                 raw_rows.append(json.loads(line))
 
-    _tp(f'fase=extraer_latentes tope=300 detalle="Extracting z_{{K-1}} for {len(raw_rows)} labeled examples"')
+    _tp(f'fase=extraer_latentes detalle="Extracting z_{{K-1}} for {len(raw_rows)} labeled examples"')
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model)
     model = AutoModelForCausalLM.from_pretrained(cfg.base_model, dtype=torch.bfloat16, device_map=cfg.device)
     model.eval()
