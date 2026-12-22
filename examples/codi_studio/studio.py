@@ -1999,6 +1999,12 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 v = self.headers.get(k)
                 if v:
                     fwd_headers[k] = v
+            # Google Colab's reverse proxy strips/overwrites Authorization; inject managed key if missing
+            managed_key = str(st.get("api_key") or "").strip()
+            if managed_key and "X-API-Key" not in fwd_headers:
+                fwd_headers["X-API-Key"] = managed_key
+                if "Authorization" not in fwd_headers:
+                    fwd_headers["Authorization"] = f"Bearer {managed_key}"
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
             try:
                 conn.request(method, subpath, body=body, headers=fwd_headers)

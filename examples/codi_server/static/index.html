@@ -850,7 +850,7 @@
 (() => {
   const apiKeyInput = document.getElementById('apiKeyInput');
   const savedKey = localStorage.getItem('codi_api_key');
-  if (savedKey !== null) apiKeyInput.value = savedKey;
+  if (savedKey && savedKey.trim()) apiKeyInput.value = savedKey;
   apiKeyInput.addEventListener('input', () => localStorage.setItem('codi_api_key', apiKeyInput.value));
 
   const chatLog = document.getElementById('chatLog');
@@ -866,7 +866,10 @@
   function authHeaders() {
     const k = apiKeyInput.value.trim();
     const h = { 'Content-Type': 'application/json' };
-    if (k) h['Authorization'] = 'Bearer ' + k;
+    if (k) {
+      h['Authorization'] = 'Bearer ' + k;
+      h['X-API-Key'] = k;
+    }
     return h;
   }
 
