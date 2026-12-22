@@ -97,6 +97,17 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "studio_job_logs",
+        "description": "Read the latest live console log lines and progress of a running or finished codi-studio job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID (omit to inspect the most recent job)"},
+                "tail": {"type": "integer", "default": 80},
+            },
+        },
+    },
+    {
         "name": "studio_test_server",
         "description": "Start, stop, or check status of codi-studio's managed codi-server (accessible at /test-server/).",
         "inputSchema": {
@@ -141,6 +152,15 @@ def _call_tool(name: str, args: dict[str, Any]) -> Any:
                 }
             time.sleep(2.0)
         return {"id": jid, "status": "timeout", "message": "Still running on codi-studio"}
+    if name == "studio_job_logs":
+        jid = str(args.get("job_id") or "").strip()
+        tail = int(args.get("tail") or 80)
+        if not jid:
+            jobs = _http("GET", "/api/jobs").get("jobs") or []
+            if not jobs:
+                return {"error": "No jobs found"}
+            jid = str(jobs[0].get("id"))
+        return _http("GET", f"/api/jobs/{jid}/logs?tail={tail}")
     if name == "studio_test_server":
         act = str(args.get("action") or "status")
         if act == "status":

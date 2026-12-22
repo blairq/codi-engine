@@ -1748,6 +1748,20 @@ def make_handler(app: StudioApp, api_token: str = ""):
                     self._handle_sse(job_id)
                     return
 
+            if path.startswith("/api/jobs/") and path.endswith("/logs"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    job = app.jobs.get(parts[2])
+                    if not job:
+                        self._send_json({"error": "Job not found"}, 404)
+                        return
+                    qs = parse_qs(parsed.query)
+                    tail = max(1, min(500, int((qs.get("tail") or ["80"])[0])))
+                    hist, _, _ = job.subscribe()
+                    logs = [e.get("line", "") for e in hist if e.get("type") == "log"][-tail:]
+                    self._send_json({"id": job.id, "status": job.status, "rc": job.rc, "progress": job.progress, "logs": logs})
+                    return
+
             if path == "/api/test-server/status":
                 self._send_json(app.test_server.status())
                 return
