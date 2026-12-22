@@ -1050,11 +1050,11 @@
                 <label>Teacher Preset (Local GPU / API)</label>
                 <select id="c-teacher-preset" class="mono" onchange="applyTeacherPreset(this.value)">
                   <option value="">Custom OpenAI-compatible endpoint</option>
-                  <option value="qwen3_30b_a3b">Qwen/Qwen3-30B-A3B (vLLM · >= 32-60 GB VRAM)</option>
+                  <option value="gemma3_27b">unsloth/gemma-3-27b-it (vLLM · ungated · >= 54 GB VRAM)</option>
+                  <option value="qwen25_72b_awq">Qwen/Qwen2.5-72B-Instruct-AWQ (vLLM · >= 48 GB VRAM)</option>
                   <option value="qwen3_32b">Qwen/Qwen3-32B (vLLM · >= 34-64 GB VRAM)</option>
-                  <option value="gemma3_27b">google/gemma-3-27b-it (vLLM · >= 54 GB VRAM)</option>
-                  <option value="idiotsavant_35b">BlairQ/qwen4-35b-a3b-idiotsavant_sm_86 (vllm-idiotsavant · 48-96 GB GPU)</option>
-                  <option value="idiotsavant_27b">BlairQ/qwen3.8_27b_idiotSavant_sm_86 (vllm-idiotsavant · 48-96 GB GPU)</option>
+                  <option value="idiotsavant_27b">BlairQ/qwen3.8_27b_idiotSavant_sm_86 (vllm-idiotsavant · TP=1 · A100/Blackwell)</option>
+                  <option value="idiotsavant_35b">BlairQ/qwen4-35b-a3b-idiotsavant_sm_86 (vllm-idiotsavant · TP=2 only)</option>
                   <option value="gemini_flash">gemini-2.5-flash (External API)</option>
                   <option value="gpt4o_mini">gpt-4o-mini (External API)</option>
                 </select>
@@ -1065,7 +1065,7 @@
               </div>
               <div class="field">
                 <label>Teacher Model ID</label>
-                <input type="text" id="c-model" class="mono" value="Qwen/Qwen3-30B-A3B" />
+                <input type="text" id="c-model" class="mono" value="unsloth/gemma-3-27b-it" />
               </div>
               <div class="field">
                 <label>API Key (oculta en logs)</label>
@@ -1373,6 +1373,16 @@
         </div>
       </section>
 
+      <!-- GUIDED WIZARD FOOTER BAR (always visible at bottom of active step) -->
+      <div id="wizard-footer" style="margin-top:18px;padding:12px 16px;border-radius:8px;background:var(--surface-2,#131b26);border:1px solid var(--border,#26354a);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div id="wizard-hint" style="font-size:12.5px;color:var(--text-2);flex:1;min-width:220px;"></div>
+        <div class="toolbar" style="gap:8px;">
+          <button type="button" class="btn btn-sm" id="wiz-quick-btn" style="display:none;"></button>
+          <button type="button" class="btn btn-sm" id="wiz-prev-btn" onclick="goStep(Math.max(1, state.step - 1))">← Anterior</button>
+          <button type="button" class="btn btn-primary btn-sm" id="wiz-next-btn" onclick="tryGoNextStep()" style="background:#10b981;color:#052e22;border-color:#10b981;font-weight:700;">Siguiente →</button>
+        </div>
+      </div>
+
     </div>
   </main>
 </div>
@@ -1584,10 +1594,117 @@ function setLang(lang) {
 
 function goStep(n) {
   state.step = n;
+  state._warnedSkipStep = null;
   document.querySelectorAll(".step-panel").forEach((el, i) => {
     el.classList.toggle("active", i + 1 === n);
   });
   renderStepper();
+  renderWizardFooter();
+}
+
+function _stepCheck(step) {
+  const ws = state.ws || {};
+  const st = ws.step_status || {};
+  const es = state.lang === "es";
+  const hasBacodi = !!(st["1"] || (ws.base && ws.base.active));
+  const hasTools = !!(st["2"] || (ws.specs && ws.specs.tool_count > 0));
+  const hasCorpus = !!(st["3"] || (ws.corpus && ws.corpus.split_summary));
+  const hasCdnv = !!(st["4"] || (ws.cdnv && ws.cdnv.summary));
+  const hasPacks = !!(st["5"] || (ws.toolpacks && ws.toolpacks.length > 0));
+  const hasEval = !!(st["6"] || (ws.eval_report && ws.eval_report.summary) || (ws.test_server && ws.test_server.running));
+  const hasMf = !!(st["7"] || (ws.manifest && ws.manifest.json));
+
+  const map = {
+    1: {
+      done: hasBacodi, req: true,
+      ok: es ? "✓ Base .bacodi listo — podés avanzar al Paso 2." : "✓ Base .bacodi ready — proceed to Step 2.",
+      miss: es ? "⚠ Falta preparar o vincular el modelo base .bacodi. Tocá 'Preparar Base .bacodi' para continuar." : "⚠ Base .bacodi not ready yet. Click 'Prepare Base .bacodi' to continue.",
+      qLabel: es ? "Preparar Base ahora" : "Prepare Base now", qFn: "runPrepareBase()"
+    },
+    2: {
+      done: hasTools, req: true,
+      ok: es ? "✓ Árbol de tools listo — podés avanzar al Paso 3." : "✓ Tool tree configured — proceed to Step 3.",
+      miss: es ? "⚠ Todavía no hay tools cargadas. Cargá el ejemplo de 20 tools (1 click) o importá tu CSV." : "⚠ No tools loaded yet. Load the 20-tool sample (1 click) or import a CSV.",
+      qLabel: es ? "Cargar Ejemplo (20 tools)" : "Load 20-tool Sample", qFn: "loadSample20()"
+    },
+    3: {
+      done: hasCorpus, req: true,
+      ok: es ? "✓ Corpus generado y particionado (0 leakage) — avanzá al Paso 4." : "✓ Corpus generated & split (0 leakage) — proceed to Step 4.",
+      miss: es ? "⚠ Falta generar el corpus. Usá 'Plantilla Offline' (rápido) o un Teacher LLM y tocá 'Generar & Particionar'." : "⚠ Corpus missing. Use 'Offline Template' (instant) or a Teacher LLM and click 'Generate & Split'.",
+      qLabel: es ? "Generar Corpus ahora" : "Generate Corpus now", qFn: "runGenCorpus()"
+    },
+    4: {
+      done: hasCdnv, req: false,
+      ok: es ? "✓ Auditoría CDNV completa — avanzá al Paso 5." : "✓ CDNV audit complete — proceed to Step 5.",
+      miss: es ? "💡 Paso opcional: corré CDNV para medir separabilidad nativa, o avanzá directo a entrenar en el Paso 5." : "💡 Optional: run native CDNV separability audit, or skip straight to Step 5 training.",
+      qLabel: es ? "Correr CDNV" : "Run CDNV", qFn: "runCdnv()"
+    },
+    5: {
+      done: hasPacks, req: true,
+      ok: es ? "✓ .toolpacks y router entrenados — avanzá al Paso 6 para evaluar y probar." : "✓ .toolpacks & router trained — proceed to Step 6 to evaluate & test.",
+      miss: es ? "⚠ Todavía no entrenaste ningún .toolpack. Tocá 'Entrenar .toolpacks + Router' para generarlos." : "⚠ No .toolpacks trained yet. Click 'Train .toolpacks + Router' to build them.",
+      qLabel: es ? "Entrenar ahora" : "Train now", qFn: "runTrainTree()"
+    },
+    6: {
+      done: hasEval, req: false,
+      ok: es ? "✓ Evaluación / servidor listo — avanzá al Paso 7 para publicar." : "✓ Evaluation / test server ready — proceed to Step 7 to publish.",
+      miss: es ? "💡 Corré la evaluación Hold-Out o iniciá codi-server para probar en vivo, o pasá al Paso 7." : "💡 Run Hold-Out evaluation or start codi-server for live testing, or continue to Step 7.",
+      qLabel: es ? "Evaluar Hold-Out" : "Run Hold-Out Eval", qFn: "runEval()"
+    },
+    7: {
+      done: hasMf, req: false,
+      ok: es ? "✓ Manifest & README listos. Podés publicar a Hugging Face Hub cuando quieras." : "✓ Manifest & README ready. Publish to Hugging Face Hub whenever ready.",
+      miss: es ? "💡 Tocá 'Generar Manifest & README' y luego 'Publicar en Hugging Face' (opcional)." : "💡 Click 'Generate Manifest & README', then optionally 'Publish to Hugging Face'.",
+      qLabel: es ? "Generar Manifest" : "Generate Manifest", qFn: "runManifest()"
+    }
+  };
+  return map[step] || { done: true, req: false, ok: "", miss: "" };
+}
+
+function renderWizardFooter() {
+  const hint = document.getElementById("wizard-hint");
+  const prevBtn = document.getElementById("wiz-prev-btn");
+  const nextBtn = document.getElementById("wiz-next-btn");
+  const qBtn = document.getElementById("wiz-quick-btn");
+  if (!hint || !prevBtn || !nextBtn) return;
+
+  const info = _stepCheck(state.step);
+  const es = state.lang === "es";
+  hint.textContent = info.done ? info.ok : info.miss;
+  hint.style.color = info.done ? "#34d399" : (info.req ? "#fbbf24" : "var(--text-2)");
+
+  prevBtn.style.display = state.step > 1 ? "inline-flex" : "none";
+  prevBtn.textContent = es ? "← Anterior" : "← Back";
+
+  if (state.step < 7) {
+    nextBtn.style.display = "inline-flex";
+    nextBtn.textContent = es ? `Siguiente: Paso ${state.step + 1} →` : `Next: Step ${state.step + 1} →`;
+    nextBtn.style.opacity = (!info.done && info.req) ? "0.78" : "1";
+  } else {
+    nextBtn.style.display = "none";
+  }
+
+  if (qBtn) {
+    if (!info.done && info.qLabel && info.qFn) {
+      qBtn.style.display = "inline-flex";
+      qBtn.textContent = info.qLabel;
+      qBtn.setAttribute("onclick", info.qFn);
+    } else {
+      qBtn.style.display = "none";
+    }
+  }
+}
+
+function tryGoNextStep() {
+  const info = _stepCheck(state.step);
+  if (!info.done && info.req && state._warnedSkipStep !== state.step) {
+    state._warnedSkipStep = state.step;
+    const es = state.lang === "es";
+    showToast(info.miss + (es ? " (Tocá Siguiente otra vez para saltar igual)" : " (Click Next again to skip anyway)"), "err");
+    return;
+  }
+  state._warnedSkipStep = null;
+  goNextStep();
 }
 
 function renderStepper() {
@@ -1716,6 +1833,7 @@ function renderWorkspace() {
   }
   renderTreeSvg();
   renderCrud();
+  renderWizardFooter();
 
   // Step 3 corpus chart
   renderCorpusChart(ws.corpus && ws.corpus.split_summary);
@@ -1932,6 +2050,7 @@ function selectBranch(b) {
   state.selTool = tools[0] || null;
   renderTreeSvg();
   renderCrud();
+  renderWizardFooter();
 }
 
 function selectTool(tName) {
@@ -2041,6 +2160,7 @@ function updateBranchParent(val) {
   state.treeSpec.branches[state.selBranch].parent = String(val || "").trim().replace(/^\/+|\/+$/g, "");
   renderTreeSvg();
   renderCrud();
+  renderWizardFooter();
 }
 
 function addBranch() {
@@ -2058,6 +2178,7 @@ function addBranch() {
   state.selTool = null;
   renderTreeSvg();
   renderCrud();
+  renderWizardFooter();
 }
 
 function addTool() {
@@ -2081,6 +2202,7 @@ function addTool() {
   state.selTool = clean;
   renderTreeSvg();
   renderCrud();
+  renderWizardFooter();
 }
 
 function deleteSelectedTool() {
@@ -2091,6 +2213,7 @@ function deleteSelectedTool() {
   state.selTool = br.tools[0] || null;
   renderTreeSvg();
   renderCrud();
+  renderWizardFooter();
 }
 
 function renameTool(newName) {
@@ -2105,6 +2228,7 @@ function renameTool(newName) {
   state.selTool = clean;
   renderTreeSvg();
   renderCrud();
+  renderWizardFooter();
 }
 
 function updateToolDesc(val) {
@@ -2250,20 +2374,25 @@ function applyTeacherPreset(key) {
       model: "Qwen/Qwen3-32B",
       warn: "Requiere GPU con >= 34–64 GB VRAM (A100 80GB o Blackwell 96GB). Lanzar con: vllm serve Qwen/Qwen3-32B --port 8000 --max-model-len 4096"
     },
+    qwen25_72b_awq: {
+      base: "http://127.0.0.1:8000/v1",
+      model: "Qwen/Qwen2.5-72B-Instruct-AWQ",
+      warn: "Requiere GPU con >= 48 GB VRAM (Blackwell 96GB o A100 80GB). Verificado en Blackwell 96GB (~32 tok/s con CUDA graphs)."
+    },
     gemma3_27b: {
       base: "http://127.0.0.1:8000/v1",
-      model: "google/gemma-3-27b-it",
-      warn: "Requiere GPU con >= 54 GB VRAM (A100 80GB o Blackwell 96GB). Lanzar con: vllm serve google/gemma-3-27b-it --port 8000"
+      model: "unsloth/gemma-3-27b-it",
+      warn: "Ungated (no requiere HF_TOKEN). Requiere >= 54 GB VRAM (A100 80GB o Blackwell 96GB). Verificado en Blackwell 96GB."
     },
     idiotsavant_35b: {
       base: "http://127.0.0.1:8000/v1",
       model: "BlairQ/qwen4-35b-a3b-idiotsavant_sm_86",
-      warn: "ALTA VRAM (48–96 GB GPU: 2× RTX 3090 o Blackwell 96GB). Usa el fork github.com/blairq/vllm-idiotsavant (Docker en docker/idiotsavant para Linux/RunPod; en Colab sin Docker requiere instalar desde fuente y verificar compatibilidad sm_86 -> sm_120)."
+      warn: "Requiere TP=2 (2 GPUs, ej. 2× RTX 3090). El checkpoint entrada_q4 (a8_q4.py) parte o_proj/out_proj/down_proj para TP=2; no corre en Colab de 1 sola GPU."
     },
     idiotsavant_27b: {
       base: "http://127.0.0.1:8000/v1",
       model: "BlairQ/qwen3.8_27b_idiotSavant_sm_86",
-      warn: "ALTA VRAM (48–96 GB GPU: 2× RTX 3090 o Blackwell 96GB). Usa el fork github.com/blairq/vllm-idiotsavant (Docker en docker/idiotsavant para Linux/RunPod; en Colab sin Docker requiere instalar desde fuente y verificar compatibilidad sm_86 -> sm_120)."
+      warn: "Verificado en 1× GPU (TP=1) en A100 40GB y Blackwell 96GB con blairq/vllm-idiotsavant (--enforce-eager en sm_120)."
     },
     gemini_flash: {
       base: "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -2596,6 +2725,27 @@ function runPrepareBase() {
 }
 
 function runGenCorpus() {
+  const es = state.lang === "es";
+  if (!state.toolsSchema || !state.toolsSchema.length) {
+    showToast(es ? "Falta definir tools en el Paso 2 (cargá el ejemplo o importá un CSV)." : "Define tools in Step 2 first (load sample or import CSV).", "err");
+    goStep(2);
+    return;
+  }
+  const apiBase = document.getElementById("c-api-base").value.trim();
+  const model = document.getElementById("c-model").value.trim();
+  const apiKey = document.getElementById("c-api-key").value;
+  if (state.corpusMode === "teacher") {
+    if (!apiBase || !model) {
+      showToast(es ? "Completá API Base URL y Model para usar Teacher LLM (o cambiá a Plantilla Offline)." : "Fill in API Base URL and Model for Teacher LLM (or switch to Offline Template).", "err");
+      return;
+    }
+    const isLocal = apiBase.includes("127.0.0.1") || apiBase.includes("localhost");
+    if (!isLocal && !apiKey.trim()) {
+      showToast(es ? "Falta el API Key para el endpoint externo (o usá un teacher local en 127.0.0.1:8000/v1)." : "API Key required for external teacher endpoint.", "err");
+      document.getElementById("c-api-key").focus();
+      return;
+    }
+  }
   launchJob("gen-corpus", {
     mode: state.corpusMode,
     language: document.getElementById("c-lang").value,
@@ -2606,13 +2756,23 @@ function runGenCorpus() {
     eval_ratio: Number(document.getElementById("c-eval-ratio").value),
     dedup_threshold: Number(document.getElementById("c-dedup").value),
     missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
-    api_base: document.getElementById("c-api-base").value.trim(),
-    model: document.getElementById("c-model").value.trim(),
-    api_key: document.getElementById("c-api-key").value
+    api_base: apiBase,
+    model: model,
+    api_key: apiKey
   });
 }
 
 function runCdnv() {
+  const es = state.lang === "es";
+  const st = (state.ws && state.ws.step_status) || {};
+  if (!st["1"]) {
+    showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
+    goStep(1); return;
+  }
+  if (!st["3"]) {
+    showToast(es ? "Falta generar el corpus en el Paso 3." : "Generate corpus in Step 3 first.", "err");
+    goStep(3); return;
+  }
   launchJob("cdnv", {
     base_model: state.selectedModel,
     label_field: document.getElementById("cdnv-label-field").value,
@@ -2624,8 +2784,18 @@ function runCdnv() {
 }
 
 function runTrainTree() {
+  const es = state.lang === "es";
+  const st = (state.ws && state.ws.step_status) || {};
+  if (!st["1"]) {
+    showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
+    goStep(1); return;
+  }
+  if (!st["3"]) {
+    showToast(es ? "Falta generar el corpus en el Paso 3." : "Generate corpus in Step 3 first.", "err");
+    goStep(3); return;
+  }
   const branches = Array.from(document.querySelectorAll(".t-branch-cb:checked")).map(cb => cb.value);
-  if (!branches.length) { showToast("Select at least one branch", "err"); return; }
+  if (!branches.length) { showToast(es ? "Seleccioná al menos una rama para entrenar." : "Select at least one branch", "err"); return; }
   launchJob("train-tree", {
     base_model: state.selectedModel,
     branches,
@@ -2639,6 +2809,16 @@ function runTrainTree() {
 }
 
 function runEval() {
+  const es = state.lang === "es";
+  const st = (state.ws && state.ws.step_status) || {};
+  if (!st["1"]) {
+    showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
+    goStep(1); return;
+  }
+  if (!st["5"]) {
+    showToast(es ? "Falta entrenar al menos un .toolpack en el Paso 5." : "Train at least one .toolpack in Step 5 first.", "err");
+    goStep(5); return;
+  }
   launchJob("eval", {
     base_model: state.selectedModel,
     backend: document.getElementById("e-backend").value,
@@ -2672,9 +2852,21 @@ async function stopTestServer() {
 }
 
 function runManifest() {
+  const es = state.lang === "es";
+  const st = (state.ws && state.ws.step_status) || {};
+  if (!st["1"]) {
+    showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
+    goStep(1); return;
+  }
+  const repoId = document.getElementById("hf-repo").value.trim();
+  if (!repoId || !repoId.includes("/")) {
+    showToast(es ? "Completá Repo ID con formato usuario/nombre-modelo (ej. mi-usuario/mi-codi-tools)." : "Enter Repo ID as user/model-name.", "err");
+    document.getElementById("hf-repo").focus();
+    return;
+  }
   launchJob("manifest", {
-    repo_id: document.getElementById("hf-repo").value.trim(),
-    version: document.getElementById("hf-version").value.trim(),
+    repo_id: repoId,
+    version: document.getElementById("hf-version").value.trim() || "auto",
     base_model: state.selectedModel,
     language: state.lang,
     description: document.getElementById("hf-desc").value.trim()
@@ -2693,9 +2885,16 @@ async function saveReadme() {
 }
 
 function runPublishHf() {
+  const es = state.lang === "es";
+  const repoId = document.getElementById("hf-repo").value.trim();
+  if (!repoId || !repoId.includes("/")) {
+    showToast(es ? "Completá Repo ID con formato usuario/nombre-modelo antes de publicar." : "Enter Repo ID as user/model-name before publishing.", "err");
+    document.getElementById("hf-repo").focus();
+    return;
+  }
   launchJob("publish-hf", {
-    repo_id: document.getElementById("hf-repo").value.trim(),
-    version: document.getElementById("hf-version").value.trim(),
+    repo_id: repoId,
+    version: document.getElementById("hf-version").value.trim() || "auto",
     token: document.getElementById("hf-token").value,
     private: document.getElementById("hf-private").checked,
     tag_toolpacks: document.getElementById("hf-tag-tp").checked,
@@ -2725,8 +2924,8 @@ async function refreshAll() {
     const jobs = (jobsPayload && jobsPayload.jobs) || [];
     const target = jobs.find(j => j.status === "running") || jobs[0];
     if (target && !state.sse) {
-      document.getElementById("console-log").textContent = "";
-      if (target.status === "running") openConsole(true);
+      clearConsole();
+      if (target.status === "running") toggleConsole(true);
       attachJobStream(target.id, target.title || target.kind);
     }
   } catch (e) {
