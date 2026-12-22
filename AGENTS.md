@@ -8,16 +8,15 @@ This repository ships **`codi-studio`** (`examples/codi_studio/studio.py`) and a
    ```bash
    make studio   # http://127.0.0.1:8090/
    ```
-2. Drive the 7-step pipeline either via MCP (`examples/codi_studio/mcp_server.py`) or direct HTTP calls:
-   - `GET /api/hardware` — inspect GPUs, VRAM, CPU, and compiled native backends.
-   - `POST /api/sample/load` or `POST /api/tools/import-csv` — load/import N-level tools (`parent_branch,branch,tool_name,...`).
-   - `POST /api/jobs/prepare-base` — download & quantize base `.bacodi` (or `POST /api/base/validate` for an existing `.bacodi`).
-   - `POST /api/jobs/gen-corpus` — generate corpus (`--offline-template` or OpenAI-compatible teacher) + `split-tree`.
-   - `POST /api/jobs/cdnv` — run native `codi-engine` CDNV collision audit.
-   - `POST /api/jobs/train-tree` — train `.toolpack`s + N-level hierarchical W4 `MlpRouterTree` (`.codirouter`).
-   - `POST /api/jobs/eval` — live hold-out evaluation with `--constrained-schema`.
-   - `POST /api/test-server/start` — launch `codi-server` (proxied at `/test-server/`, supports `no_prose: true`).
-   - `POST /api/jobs/publish-hf` — auto-bump `codi-manifest.json` and publish to 1 versioned Hugging Face repo.
+2. Drive the full 8-step (Step 0–7) pipeline via MCP (`examples/codi_studio/mcp_server.py`, **21 tools**) or direct HTTP calls:
+   - **Projects & HF (Step 0):** `studio_projects`, `studio_create_project`, `studio_select_project`, `studio_update_project`, `studio_test_hf_token`.
+   - **Hardware & Base (Step 1):** `studio_hardware`, `studio_workspace`, `studio_run_job("prepare-base")`.
+   - **Tools & Tree (Step 2):** `studio_load_sample`, `studio_import_csv`, `studio_assist_tree` (AI/guided N-level tree builder), `studio_save_tools`.
+   - **Corpus & Teacher (Step 3):** `studio_teacher_ping`, `studio_run_job("gen-corpus")`.
+   - **CDNV Audit & Auto-Fix (Step 4):** `studio_run_job("cdnv")`, `studio_cdnv_suggest_fix`, `studio_cdnv_apply_fix`.
+   - **Incremental Training (Step 5):** `studio_run_job("train-tree")` (auto-tracks per-branch SHA-256 fingerprints in `branch_sync`).
+   - **Eval, AI Tuning & Live Test (Step 6):** `studio_run_job("eval")`, `studio_eval_assist`, `studio_sample_prompts`, `studio_test_server`, `studio_test_chat`.
+   - **Publish & Job Control (Step 7):** `studio_run_job("manifest")`, `studio_run_job("publish-hf")`, `studio_wait_job`, `studio_job_logs`.
 
 ## 2. Remote Google Colab GPU Workflow (via MCP)
 

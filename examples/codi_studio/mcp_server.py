@@ -30,6 +30,7 @@ def _http(method: str, path: str, body: dict[str, Any] | None = None, timeout: i
     headers = {"Accept": "application/json", "User-Agent": "codi-studio-mcp/1.0"}
     if STUDIO_TOKEN:
         headers["Authorization"] = f"Bearer {STUDIO_TOKEN}"
+        headers["X-API-Key"] = STUDIO_TOKEN
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -45,6 +46,56 @@ def _http(method: str, path: str, body: dict[str, Any] | None = None, timeout: i
 
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "studio_projects",
+        "description": "List all projects in the codi-studio workspace, active project ID, HF token status, and HF repo links.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "studio_create_project",
+        "description": "Create a new isolated project in codi-studio (shares root base .bacodi) and switch to it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Human-readable project name"},
+                "repo_id": {"type": "string", "description": "Optional Hugging Face repo_id (user/repo)"},
+                "description": {"type": "string", "description": "Optional project description"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "studio_select_project",
+        "description": "Switch the active codi-studio project by ID (e.g. 'default' or a project slug).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "studio_update_project",
+        "description": "Update metadata (name, repo_id, description) of the active codi-studio project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "repo_id": {"type": "string"},
+                "description": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "studio_test_hf_token",
+        "description": "Validate a Hugging Face token (or existing env HF_TOKEN) via whoami-v2 and optionally save it in the workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "token": {"type": "string", "description": "Optional hf_... token (omit to test env HF_TOKEN)"},
+                "save": {"type": "boolean", "default": True},
+            },
+        },
+    },
     {
         "name": "studio_hardware",
         "description": "Inspect codi-studio host hardware (GPUs, VRAM, CPU, RAM, compiled backends) and recommended model/profile.",
@@ -108,6 +159,109 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "studio_assist_tree",
+        "description": "Generate an N-level Tool Tree and OpenAI JSON Schema from a natural-language domain prompt (via Teacher LLM or structured offline builder).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Natural-language description of the domain/tools"},
+                "language": {"type": "string", "default": "es"},
+                "api_base": {"type": "string", "description": "Optional Teacher OpenAI-compatible API base URL"},
+                "model": {"type": "string", "description": "Optional Teacher model name"},
+                "api_key": {"type": "string"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "studio_save_tools",
+        "description": "Save custom tools_schema (OpenAI function list) and tree_spec (branches with optional parent sub-routers) directly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tools_schema": {"type": "array"},
+                "tree_spec": {"type": "object"},
+            },
+            "required": ["tools_schema", "tree_spec"],
+        },
+    },
+    {
+        "name": "studio_sample_prompts",
+        "description": "Fetch real held-out / eval test prompts grouped by tool name (and '__prose__').",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "studio_teacher_ping",
+        "description": "Ping an OpenAI-compatible Teacher LLM endpoint (e.g. local vLLM on http://127.0.0.1:8000/v1) and list available models.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "api_base": {"type": "string", "default": "http://127.0.0.1:8000/v1"},
+                "api_key": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "studio_cdnv_suggest_fix",
+        "description": "Ask Teacher LLM (or CODI heuristic) how to fix a colliding CDNV pair (branch_a, branch_b). Pass force_action='rewrite_descriptions' to rewrite tool descriptions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "branch_a": {"type": "string"},
+                "branch_b": {"type": "string"},
+                "cdnv": {"type": "number"},
+                "force_action": {"type": "string", "enum": ["", "rewrite_descriptions", "group_parent", "merge"]},
+                "api_base": {"type": "string"},
+                "model": {"type": "string"},
+                "api_key": {"type": "string"},
+            },
+            "required": ["branch_a", "branch_b"],
+        },
+    },
+    {
+        "name": "studio_cdnv_apply_fix",
+        "description": "Apply a CDNV fix (group_parent, merge, or rewrite_descriptions) directly to tree_spec.json / tools_schema.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["group_parent", "merge", "rewrite_descriptions"]},
+                "branch_a": {"type": "string"},
+                "branch_b": {"type": "string"},
+                "parent_name": {"type": "string"},
+                "rewritten_descriptions": {"type": "object"},
+            },
+            "required": ["action", "branch_a", "branch_b"],
+        },
+    },
+    {
+        "name": "studio_eval_assist",
+        "description": "Analyze hold-out evaluation metrics (Route, FnName, FnExact, Prose) + CDNV + hyperparameters and get per-branch CODI tuning recommendations + quick_apply params.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "language": {"type": "string", "default": "es"},
+                "current_params": {"type": "object"},
+                "api_base": {"type": "string"},
+                "model": {"type": "string"},
+                "api_key": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "studio_test_chat",
+        "description": "Send a live chat completion prompt to the running managed codi-server via /test-server/v1/chat/completions to test tool routing & arguments.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "User message to test"},
+                "max_tokens": {"type": "integer", "default": 96},
+                "temperature": {"type": "number", "default": 0.0},
+                "api_key": {"type": "string", "default": "codi-dev-key"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
         "name": "studio_test_server",
         "description": "Start, stop, or check status of codi-studio's managed codi-server (accessible at /test-server/).",
         "inputSchema": {
@@ -123,6 +277,16 @@ TOOLS: list[dict[str, Any]] = [
 
 
 def _call_tool(name: str, args: dict[str, Any]) -> Any:
+    if name == "studio_projects":
+        return _http("GET", "/api/projects")
+    if name == "studio_create_project":
+        return _http("POST", "/api/projects/create", dict(args))
+    if name == "studio_select_project":
+        return _http("POST", "/api/projects/select", {"id": str(args.get("id") or "default")})
+    if name == "studio_update_project":
+        return _http("POST", "/api/projects/update", dict(args))
+    if name == "studio_test_hf_token":
+        return _http("POST", "/api/hf/test-token", dict(args))
     if name == "studio_hardware":
         return _http("GET", "/api/hardware")
     if name == "studio_workspace":
@@ -131,6 +295,28 @@ def _call_tool(name: str, args: dict[str, Any]) -> Any:
         return _http("POST", "/api/sample/load", {})
     if name == "studio_import_csv":
         return _http("POST", "/api/tools/import-csv", {"csv": str(args.get("csv") or "")})
+    if name == "studio_assist_tree":
+        return _http("POST", "/api/tools/assist-tree", dict(args), timeout=60)
+    if name == "studio_save_tools":
+        return _http("POST", "/api/tools/save", dict(args))
+    if name == "studio_sample_prompts":
+        return _http("GET", "/api/tools/sample-prompts")
+    if name == "studio_teacher_ping":
+        return _http("POST", "/api/teacher/ping", dict(args))
+    if name == "studio_cdnv_suggest_fix":
+        return _http("POST", "/api/cdnv/suggest-fix", dict(args), timeout=45)
+    if name == "studio_cdnv_apply_fix":
+        return _http("POST", "/api/cdnv/apply-fix", dict(args))
+    if name == "studio_eval_assist":
+        return _http("POST", "/api/eval/assist", dict(args), timeout=60)
+    if name == "studio_test_chat":
+        body = {
+            "model": "codi",
+            "messages": [{"role": "user", "content": str(args.get("prompt") or "")}],
+            "max_tokens": int(args.get("max_tokens") or 96),
+            "temperature": float(args.get("temperature") or 0.0),
+        }
+        return _http("POST", "/test-server/v1/chat/completions", body, timeout=60)
     if name == "studio_run_job":
         kind = str(args["kind"])
         return _http("POST", f"/api/jobs/{kind}", dict(args.get("params") or {}))
@@ -142,7 +328,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> Any:
             me = next((j for j in jobs if j.get("id") == jid), None)
             if not me:
                 return {"error": f"Job {jid} not found"}
-            if me.get("status") in ("done", "failed", "cancelled"):
+            if me.get("status") in ("done", "error", "failed", "cancelled"):
                 return {
                     "id": jid,
                     "status": me.get("status"),
