@@ -1726,63 +1726,179 @@ function renderWorkspace() {
   renderStepper();
 }
 
-/* ---------- Step 2: SVG Tree Visualization + CRUD ---------- */
+/* ---------- Step 2: N-Level SVG Tree Visualization + CRUD ---------- */
+function computeBranchDepth(bName, branches) {
+  const meta = branches[bName] || {};
+  let parent = String(meta.parent || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!parent) return 1;
+  let depth = 1;
+  const seen = new Set([bName]);
+  while (parent && depth < 6) {
+    if (seen.has(parent)) break;
+    seen.add(parent);
+    if (branches[parent] && String(branches[parent].parent || "").trim()) {
+      depth += 1;
+      parent = String(branches[parent].parent || "").trim().replace(/^\/+|\/+$/g, "");
+    } else {
+      depth += parent.split("/").filter(Boolean).length;
+      break;
+    }
+  }
+  return depth;
+}
+
 function renderTreeSvg() {
   const wrap = document.getElementById("tree-svg-wrap");
   const branches = state.treeSpec.branches || {};
   const bNames = Object.keys(branches);
   const totalTools = state.toolsSchema.length;
-  document.getElementById("s2-counts").textContent = `${bNames.length} branches · ${totalTools} tools`;
+  const maxDepth = bNames.reduce((m, b) => Math.max(m, computeBranchDepth(b, branches)), 1);
+  document.getElementById("s2-counts").textContent = `${bNames.length} branches · ${totalTools} tools · ${maxDepth} ${maxDepth === 1 ? "level" : "levels"}`;
 
-  const nodes = [
-    { id: "prose", label: "prose", sub: "class 0 · 0 LoRA", color: "#10b981", tools: ["frozen base"] }
-  ];
+  // Build N-level node map (root -> virtual/explicit internal parent routers -> leaves)
+  const nodeMap = new Map();
+  const rootId = "__root__";
+  nodeMap.set(rootId, { id: rootId, parent: null, label: "Root Router (CODIRT01)", sub: "z_{K-1} · <0.02 ms · Hot-Plug Mask", kind: "root", color: "#64748b", tools: [], children: [] });
+  nodeMap.set("__prose__", { id: "__prose__", parent: rootId, label: "prose", sub: "class 0 · 0 LoRA", kind: "prose", color: "#10b981", tools: ["frozen base"], children: [] });
+
+  const ensureParentChain = (parentPath) => {
+    const clean = String(parentPath || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!clean) return rootId;
+    if (nodeMap.has(clean)) return clean;
+    if (branches[clean]) {
+      const gp = ensureParentChain(branches[clean].parent || "");
+      nodeMap.set(clean, {
+        id: clean, parent: gp, label: clean, sub: "parent · sub-router",
+        kind: "leaf", color: clean === "escalate" ? "#38bdf8" : "#f59e0b",
+        tools: branches[clean].tools || [], children: []
+      });
+      return clean;
+    }
+    const parts = clean.split("/").filter(Boolean);
+    let curParent = rootId;
+    let acc = "";
+    for (const seg of parts) {
+      acc = acc ? `${acc}/${seg}` : seg;
+      if (!nodeMap.has(acc)) {
+        nodeMap.set(acc, {
+          id: acc, parent: curParent, label: seg, sub: `sub-router (${acc})`,
+          kind: "internal", color: "#a78bfa", tools: [], children: []
+        });
+      }
+      curParent = acc;
+    }
+    return curParent;
+  };
+
   for (const b of bNames) {
+    const parentId = ensureParentChain(branches[b].parent || "");
     const tList = branches[b].tools || [];
-    nodes.push({
-      id: b,
-      label: b,
-      sub: `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`,
-      color: b === "escalate" ? "#38bdf8" : "#f59e0b",
-      tools: tList
-    });
+    if (nodeMap.has(b)) {
+      const ex = nodeMap.get(b);
+      ex.kind = "leaf";
+      ex.tools = tList;
+      ex.sub = `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`;
+      ex.color = b === "escalate" ? "#38bdf8" : "#f59e0b";
+    } else {
+      nodeMap.set(b, {
+        id: b, parent: parentId, label: b,
+        sub: `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`,
+        kind: "leaf", color: b === "escalate" ? "#38bdf8" : "#f59e0b",
+        tools: tList, children: []
+      });
+    }
   }
 
-  const colW = 164;
-  const gap = 16;
-  const width = Math.max(760, nodes.length * (colW + gap) + 40);
-  const height = 250;
-  const rootX = width / 2;
-  const startX = (width - (nodes.length * colW + (nodes.length - 1) * gap)) / 2;
+  for (const nd of nodeMap.values()) {
+    if (nd.parent && nodeMap.has(nd.parent)) {
+      nodeMap.get(nd.parent).children.push(nd);
+    }
+  }
+
+  // Recursive tidy subtree layout (arbitrary N levels)
+  const leafW = 160;
+  const hGap = 16;
+  const levelStepY = 128;
+  const computeSpan = (nd) => {
+    if (!nd.children.length) {
+      nd.span = leafW;
+      return nd.span;
+    }
+    let sum = 0;
+    nd.children.forEach((ch, idx) => {
+      sum += computeSpan(ch) + (idx > 0 ? hGap : 0);
+    });
+    nd.span = Math.max(leafW, sum);
+    return nd.span;
+  };
+
+  const rootNode = nodeMap.get(rootId);
+  computeSpan(rootNode);
+
+  const width = Math.max(760, rootNode.span + 48);
+  let maxY = 0;
+  const assignPos = (nd, leftX, depth) => {
+    nd.depth = depth;
+    nd.cx = leftX + nd.span / 2;
+    nd.y = 16 + depth * levelStepY;
+    nd.h = nd.kind === "root" ? 56 : (nd.kind === "internal" ? 54 : 104);
+    nd.w = nd.kind === "root" ? 286 : leafW;
+    maxY = Math.max(maxY, nd.y + nd.h);
+    let cursor = leftX + (nd.span - nd.children.reduce((a, c, i) => a + c.span + (i > 0 ? hGap : 0), 0)) / 2;
+    for (const ch of nd.children) {
+      assignPos(ch, cursor, depth + 1);
+      cursor += ch.span + hGap;
+    }
+  };
+  assignPos(rootNode, (width - rootNode.span) / 2, 0);
+  const height = maxY + 20;
 
   let lines = "";
   let boxes = "";
-  nodes.forEach((nd, i) => {
-    const cx = startX + i * (colW + gap) + colW / 2;
-    const bx = startX + i * (colW + gap);
-    const isSel = state.selBranch === nd.id;
-    lines += `<path d="M ${rootX} 74 C ${rootX} 106, ${cx} 96, ${cx} 126" fill="none" stroke="${nd.color}" stroke-opacity="0.55" stroke-width="1.6"/>`;
-    const previewTools = nd.tools.slice(0, 4).map((t, ti) =>
-      `<text x="${bx + 10}" y="${174 + ti * 14}" fill="#94a3b8" font-family="monospace" font-size="10">${esc(t.length > 21 ? t.slice(0, 20) + "…" : t)}</text>`
-    ).join("");
-    const more = nd.tools.length > 4
-      ? `<text x="${bx + 10}" y="${230}" fill="#64748b" font-family="monospace" font-size="9.5">+${nd.tools.length - 4} more</text>`
-      : "";
-    boxes += `
-      <g style="cursor:${nd.id !== "prose" ? "pointer" : "default"}" ${nd.id !== "prose" ? `onclick="selectBranch('${esc(nd.id)}')"` : ""}>
-        <rect x="${bx}" y="126" width="${colW}" height="112" rx="6" fill="#111720" stroke="${isSel ? "#f59e0b" : nd.color}" stroke-opacity="${isSel ? "1" : "0.55"}" stroke-width="${isSel ? "2" : "1.2"}"/>
-        <text x="${bx + 10}" y="145" fill="#e8eef5" font-family="monospace" font-size="12" font-weight="700">${esc(nd.label)}</text>
-        <text x="${bx + 10}" y="159" fill="${nd.color}" font-family="monospace" font-size="10">${esc(nd.sub)}</text>
-        ${previewTools}${more}
-      </g>
-    `;
-  });
+  const drawRec = (nd) => {
+    for (const ch of nd.children) {
+      const y1 = nd.y + nd.h;
+      const y2 = ch.y;
+      const midY = (y1 + y2) / 2;
+      lines += `<path d="M ${nd.cx} ${y1} C ${nd.cx} ${midY}, ${ch.cx} ${midY}, ${ch.cx} ${y2}" fill="none" stroke="${ch.color}" stroke-opacity="0.55" stroke-width="1.6"/>`;
+      drawRec(ch);
+    }
+    const bx = nd.cx - nd.w / 2;
+    if (nd.kind === "root") {
+      boxes += `
+        <rect x="${bx}" y="${nd.y}" width="${nd.w}" height="${nd.h}" rx="6" fill="#17202c" stroke="#33455c" stroke-width="1.2"/>
+        <text x="${nd.cx}" y="${nd.y + 23}" text-anchor="middle" fill="#e8eef5" font-family="monospace" font-size="12" font-weight="700">${esc(nd.label)}</text>
+        <text x="${nd.cx}" y="${nd.y + 41}" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="10">${esc(nd.sub)}</text>
+      `;
+    } else if (nd.kind === "internal") {
+      boxes += `
+        <rect x="${bx}" y="${nd.y}" width="${nd.w}" height="${nd.h}" rx="6" fill="#171429" stroke="${nd.color}" stroke-dasharray="4 3" stroke-opacity="0.85" stroke-width="1.4"/>
+        <text x="${nd.cx}" y="${nd.y + 22}" text-anchor="middle" fill="#e8eef5" font-family="monospace" font-size="12" font-weight="700">${esc(nd.label)}</text>
+        <text x="${nd.cx}" y="${nd.y + 39}" text-anchor="middle" fill="${nd.color}" font-family="monospace" font-size="9.5">L${nd.depth} · sub-router</text>
+      `;
+    } else {
+      const isSel = state.selBranch === nd.id;
+      const clickable = nd.kind === "leaf";
+      const previewTools = (nd.tools || []).slice(0, 3).map((t, ti) =>
+        `<text x="${bx + 10}" y="${nd.y + 52 + ti * 14}" fill="#94a3b8" font-family="monospace" font-size="9.8">${esc(t.length > 20 ? t.slice(0, 19) + "…" : t)}</text>`
+      ).join("");
+      const more = (nd.tools || []).length > 3
+        ? `<text x="${bx + 10}" y="${nd.y + 95}" fill="#64748b" font-family="monospace" font-size="9.2">+${nd.tools.length - 3} more</text>`
+        : "";
+      boxes += `
+        <g style="cursor:${clickable ? "pointer" : "default"}" ${clickable ? `onclick="selectBranch('${esc(nd.id)}')"` : ""}>
+          <rect x="${bx}" y="${nd.y}" width="${nd.w}" height="${nd.h}" rx="6" fill="#111720" stroke="${isSel ? "#f59e0b" : nd.color}" stroke-opacity="${isSel ? "1" : "0.6"}" stroke-width="${isSel ? "2" : "1.2"}"/>
+          <text x="${bx + 10}" y="${nd.y + 19}" fill="#e8eef5" font-family="monospace" font-size="11.5" font-weight="700">${esc(nd.label)}</text>
+          <text x="${bx + 10}" y="${nd.y + 34}" fill="${nd.color}" font-family="monospace" font-size="9.5">${nd.kind === "leaf" ? `L${nd.depth} · ` : ""}${esc(nd.sub)}</text>
+          ${previewTools}${more}
+        </g>
+      `;
+    }
+  };
+  drawRec(rootNode);
 
   wrap.innerHTML = `
-    <svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="Tool Tree Topology">
-      <rect x="${rootX - 145}" y="14" width="290" height="60" rx="6" fill="#17202c" stroke="#33455c" stroke-width="1.2"/>
-      <text x="${rootX}" y="38" text-anchor="middle" fill="#e8eef5" font-family="monospace" font-size="12" font-weight="700">z_{K-1} → Root Router (CODIRT01)</text>
-      <text x="${rootX}" y="56" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="10.5">Frozen Base · Live Hot-Plug Mask · &lt;0.02 ms</text>
+    <svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="N-Level Tool Tree Topology">
       ${lines}
       ${boxes}
     </svg>
@@ -1812,10 +1928,12 @@ function renderCrud() {
 
   bEl.innerHTML = bNames.length ? bNames.map(b => {
     const cnt = (branches[b].tools || []).length;
+    const p = String(branches[b].parent || "").trim();
+    const depth = computeBranchDepth(b, branches);
     return `
-      <button type="button" class="crud-item ${state.selBranch === b ? "active" : ""}" onclick="selectBranch('${esc(b)}')">
-        <span>${esc(b)}</span>
-        <span style="opacity:.7">${cnt}</span>
+      <button type="button" class="crud-item ${state.selBranch === b ? "active" : ""}" onclick="selectBranch('${esc(b)}')" title="${p ? `Parent: ${esc(p)}` : "Root child (Level 1)"}">
+        <span style="overflow:hidden;text-overflow:ellipsis;">${p ? `<span style="color:#a78bfa;opacity:.85;">${esc(p)}/</span>` : ""}${esc(b)}</span>
+        <span style="opacity:.7">L${depth} · ${cnt}</span>
       </button>
     `;
   }).join("") : `<div class="empty-state" style="padding:12px;">0</div>`;
@@ -1875,8 +1993,8 @@ function renderCrud() {
         <input type="text" class="mono" value="${esc(fn.name)}" onchange="renameTool(this.value)" />
       </div>
       <div class="field">
-        <label>Branch</label>
-        <input type="text" class="mono" value="${esc(state.selBranch)}" readonly />
+        <label>Branch · Parent path (N levels, empty = Level 1)</label>
+        <input type="text" class="mono" value="${esc((curBranch && curBranch.parent) || "")}" placeholder="e.g. workspace or devops/k8s" onchange="updateBranchParent(this.value)" />
       </div>
     </div>
     <div class="field">
@@ -1897,14 +2015,23 @@ function getSelectedSchemaObj() {
   return state.toolsSchema.find(x => (x.function && x.function.name) === state.selTool);
 }
 
+function updateBranchParent(val) {
+  if (!state.selBranch || !state.treeSpec.branches[state.selBranch]) return;
+  state.treeSpec.branches[state.selBranch].parent = String(val || "").trim().replace(/^\/+|\/+$/g, "");
+  renderTreeSvg();
+  renderCrud();
+}
+
 function addBranch() {
   const name = prompt("New branch name (lowercase, no spaces):");
   if (!name) return;
   const clean = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
   if (!clean) return;
+  const parentRaw = prompt("Parent branch path (empty = Level 1, e.g. 'workspace' or 'devops/k8s'):", "");
+  const parent = String(parentRaw || "").trim().replace(/^\/+|\/+$/g, "");
   if (!state.treeSpec.branches) state.treeSpec.branches = {};
   if (!state.treeSpec.branches[clean]) {
-    state.treeSpec.branches[clean] = { parent: "", description: `${clean} tools`, tools: [] };
+    state.treeSpec.branches[clean] = { parent, description: `${clean} tools`, tools: [] };
   }
   state.selBranch = clean;
   state.selTool = null;

@@ -287,10 +287,33 @@ def detect_hardware(workdir: Path) -> dict[str, Any]:
 # CSV <-> tools_schema.json + tree_spec.json conversion
 # ---------------------------------------------------------------------------
 
+def _compute_tree_depth(branch: str, branches_meta: dict[str, Any], max_depth: int = 4) -> tuple[str, int]:
+    """Compute (parent_branch, tree_depth 1..max_depth) for arbitrary N-level trees."""
+    meta = branches_meta.get(branch) if isinstance(branches_meta.get(branch), dict) else {}
+    parent = str(meta.get("parent") or "").strip().strip("/")
+    if not parent:
+        return "", 1
+    # Support both explicit parent chains in tree_spec and slash-delimited paths like "devops/k8s"
+    depth = 1
+    cur = parent
+    seen: set[str] = {branch}
+    while cur and depth < max_depth:
+        if cur in seen:
+            break
+        seen.add(cur)
+        if cur in branches_meta and isinstance(branches_meta[cur], dict) and str(branches_meta[cur].get("parent") or "").strip():
+            depth += 1
+            cur = str(branches_meta[cur].get("parent") or "").strip().strip("/")
+        else:
+            depth += len([seg for seg in cur.split("/") if seg])
+            break
+    return parent, min(max_depth, max(1, depth))
+
+
 def parse_csv_to_specs(csv_text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Parse CSV with columns:
-    branch,tool_name,tool_description,param_name,param_type,required,param_description
-    into (tools_schema, tree_spec).
+    [parent_branch,]branch,tool_name,tool_description,param_name,param_type,required,param_description
+    into (tools_schema, tree_spec). Supports arbitrary N-level parent_branch paths.
     """
     reader = csv.DictReader(io.StringIO(csv_text.strip()))
     if not reader.fieldnames:
@@ -311,16 +334,19 @@ def parse_csv_to_specs(csv_text: str) -> tuple[list[dict[str, Any]], dict[str, A
 
     for row in reader:
         branch = _col(row, "branch")
+        parent_branch = (_col(row, "parent_branch") or _col(row, "parent")).strip().strip("/")
         tool_name = _col(row, "tool_name")
         if not branch or not tool_name:
             continue
 
         if branch not in branches:
             branches[branch] = {
-                "parent": "",
+                "parent": parent_branch,
                 "description": f"{branch} tools",
                 "tools": [],
             }
+        elif parent_branch and not branches[branch].get("parent"):
+            branches[branch]["parent"] = parent_branch
         if tool_name not in branches[branch]["tools"]:
             branches[branch]["tools"].append(tool_name)
 
@@ -390,7 +416,7 @@ def export_specs_to_csv(tools_schema: list[dict[str, Any]], tree_spec: dict[str,
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
-        ["branch", "tool_name", "tool_description", "param_name", "param_type", "required", "param_description"]
+        ["parent_branch", "branch", "tool_name", "tool_description", "param_name", "param_type", "required", "param_description"]
     )
 
     seen_tools: set[str] = set()
@@ -401,12 +427,13 @@ def export_specs_to_csv(tools_schema: list[dict[str, Any]], tree_spec: dict[str,
             continue
         seen_tools.add(t_name)
         b_name = tool_to_branch.get(t_name, "default")
+        p_branch = str((branches.get(b_name) or {}).get("parent") or "").strip()
         t_desc = str(fn.get("description") or "")
         params = fn.get("parameters") or {}
         props = params.get("properties") or {}
         req_set = set(params.get("required") or [])
         if not props:
-            writer.writerow([b_name, t_name, t_desc, "", "", "", ""])
+            writer.writerow([p_branch, b_name, t_name, t_desc, "", "", "", ""])
         else:
             for p_name, p_meta in props.items():
                 p_type = str(p_meta.get("type") or "string")
@@ -414,13 +441,14 @@ def export_specs_to_csv(tools_schema: list[dict[str, Any]], tree_spec: dict[str,
                     p_type = "enum:" + "|".join(str(x) for x in p_meta["enum"])
                 p_req = "true" if p_name in req_set else "false"
                 p_desc = str(p_meta.get("description") or "")
-                writer.writerow([b_name, t_name, t_desc, p_name, p_type, p_req, p_desc])
+                writer.writerow([p_branch, b_name, t_name, t_desc, p_name, p_type, p_req, p_desc])
 
     # Include escalate or any branch-only tools
     for b_name, b_meta in branches.items():
+        p_branch = str((b_meta or {}).get("parent") or "").strip()
         for t_name in (b_meta.get("tools") or []):
             if t_name not in seen_tools:
-                writer.writerow([b_name, t_name, b_meta.get("description") or "", "reason", "string", "true", "Reason for escalation."])
+                writer.writerow([p_branch, b_name, t_name, b_meta.get("description") or "", "reason", "string", "true", "Reason for escalation."])
 
     return buf.getvalue()
 
@@ -1252,9 +1280,7 @@ class StudioApp:
             out_tp = self.workdir / "toolpacks" / f"{branch}.toolpack"
             job.emit({"type": "progress", "phase": f"train:{branch}", "done": idx, "total": total_stages, "unit": "branches", "pct": round(100.0 * idx / max(1, total_stages), 1), "detail": f"Training {branch}.toolpack"})
 
-            b_meta = branches_meta.get(str(branch)) if isinstance(branches_meta.get(str(branch)), dict) else {}
-            parent_branch = str(b_meta.get("parent") or "").strip()
-            tree_depth = 2 if parent_branch else 1
+            parent_branch, tree_depth = _compute_tree_depth(str(branch), branches_meta)
 
             cmd = [
                 self.python_exe,

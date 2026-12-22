@@ -1,43 +1,43 @@
-branch,tool_name,tool_description,param_name,param_type,required,param_description
-calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",title,string,true,Short descriptive title of the calendar event.
-calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",date,string,true,Event date in YYYY-MM-DD format.
-calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",time,string,true,Start time in HH:MM 24-hour format.
-calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",duration_min,integer,false,Duration in minutes (default 30).
-calendar,calendar_list_events,List scheduled calendar events within a date range.,start_date,string,true,Start date in YYYY-MM-DD format.
-calendar,calendar_list_events,List scheduled calendar events within a date range.,end_date,string,false,Optional end date in YYYY-MM-DD format.
-calendar,calendar_list_events,List scheduled calendar events within a date range.,limit,integer,false,Maximum number of events to return.
-calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",event_id,string,true,Unique identifier of the calendar event.
-calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",new_date,string,false,Updated date in YYYY-MM-DD format.
-calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",new_time,string,false,Updated start time in HH:MM format.
-calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",new_title,string,false,Updated event title.
-calendar,calendar_cancel_event,Cancel an existing calendar event and optionally notify attendees.,event_id,string,true,Unique identifier of the event to cancel.
-calendar,calendar_cancel_event,Cancel an existing calendar event and optionally notify attendees.,notify_attendees,boolean,false,Whether to send cancellation notices to invitees.
-calendar,calendar_find_free_slot,Find available time slots on a given date for a requested meeting duration.,date,string,true,Target date in YYYY-MM-DD format.
-calendar,calendar_find_free_slot,Find available time slots on a given date for a requested meeting duration.,duration_min,integer,true,Required free block duration in minutes.
-calendar,calendar_find_free_slot,Find available time slots on a given date for a requested meeting duration.,window,string,false,Preferred part of the day.
-audio,audio_set_volume,Set the volume percentage of a specific audio channel.,channel,string,true,Target audio channel name.
-audio,audio_set_volume,Set the volume percentage of a specific audio channel.,level,integer,true,Volume percentage from 0 to 100.
-audio,audio_set_volume,Set the volume percentage of a specific audio channel.,fade_ms,integer,false,Optional fade transition duration in milliseconds.
-audio,audio_mute,Mute an audio output channel immediately.,channel,string,true,Audio channel to mute.
-audio,audio_unmute,Restore audio output on a previously muted channel.,channel,string,true,Audio channel to unmute.
-audio,audio_set_eq,Apply an equalizer preset or band gain adjustment to an audio channel.,channel,string,true,Target audio channel.
-audio,audio_set_eq,Apply an equalizer preset or band gain adjustment to an audio channel.,preset,string,true,Equalizer preset profile.
-audio,audio_set_eq,Apply an equalizer preset or band gain adjustment to an audio channel.,gain_db,number,false,Optional overall gain trim in dB.
-audio,audio_route_output,Route an audio channel to a physical or virtual output device.,channel,string,true,Audio channel to route.
-audio,audio_route_output,Route an audio channel to a physical or virtual output device.,device,string,true,Destination audio output device.
-devops,devops_deploy_service,Deploy a service version to a target environment.,service,string,true,Microservice or application name.
-devops,devops_deploy_service,Deploy a service version to a target environment.,environment,string,true,Target deployment environment.
-devops,devops_deploy_service,Deploy a service version to a target environment.,version,string,true,Release tag or container image version.
-devops,devops_rollback_release,Roll back a service deployment in an environment to a previous stable revision.,service,string,true,Service name to roll back.
-devops,devops_rollback_release,Roll back a service deployment in an environment to a previous stable revision.,environment,string,true,Target environment.
-devops,devops_rollback_release,Roll back a service deployment in an environment to a previous stable revision.,revision,string,false,Optional target revision tag (defaults to previous healthy revision).
-devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,service,string,true,Service name.
-devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,environment,string,true,Deployment environment.
-devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,level,string,false,Minimum log severity level.
-devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,tail_lines,integer,false,Number of most recent log lines to retrieve.
-devops,devops_scale_replicas,Scale the number of running replicas for a service in a target environment.,service,string,true,Service name.
-devops,devops_scale_replicas,Scale the number of running replicas for a service in a target environment.,environment,string,true,Target environment.
-devops,devops_scale_replicas,Scale the number of running replicas for a service in a target environment.,replicas,integer,true,Desired replica count.
-devops,devops_check_health,Run a live readiness and latency health check on a deployed service.,service,string,true,Service name to probe.
-devops,devops_check_health,Run a live readiness and latency health check on a deployed service.,environment,string,true,Target environment.
-escalate,escalate,"Escalate complex, multi-step, or out-of-scope requests (Level 1)",reason,string,true,Reason for escalating the request
+parent_branch,branch,tool_name,tool_description,param_name,param_type,required,param_description
+workspace,audio,audio_set_volume,Set the volume percentage of a specific audio channel.,channel,enum:master|music|voice|alerts,true,Target audio channel name.
+workspace,audio,audio_set_volume,Set the volume percentage of a specific audio channel.,level,integer,true,Volume percentage from 0 to 100.
+workspace,audio,audio_set_volume,Set the volume percentage of a specific audio channel.,fade_ms,integer,false,Optional fade transition duration in milliseconds.
+workspace,audio,audio_mute,Mute an audio output channel immediately.,channel,enum:master|music|voice|alerts,true,Audio channel to mute.
+workspace,audio,audio_unmute,Restore audio output on a previously muted channel.,channel,enum:master|music|voice|alerts,true,Audio channel to unmute.
+workspace,audio,audio_set_eq,Apply an equalizer preset or band gain adjustment to an audio channel.,channel,enum:master|music|voice|alerts,true,Target audio channel.
+workspace,audio,audio_set_eq,Apply an equalizer preset or band gain adjustment to an audio channel.,preset,enum:flat|voice_clarity|bass_boost|night_mode,true,Equalizer preset profile.
+workspace,audio,audio_set_eq,Apply an equalizer preset or band gain adjustment to an audio channel.,gain_db,number,false,Optional overall gain trim in dB.
+workspace,audio,audio_route_output,Route an audio channel to a physical or virtual output device.,channel,enum:master|music|voice|alerts,true,Audio channel to route.
+workspace,audio,audio_route_output,Route an audio channel to a physical or virtual output device.,device,enum:speakers|headphones|hdmi|usb_dac,true,Destination audio output device.
+,calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",title,string,true,Short descriptive title of the calendar event.
+,calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",date,string,true,Event date in YYYY-MM-DD format.
+,calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",time,string,true,Start time in HH:MM 24-hour format.
+,calendar,calendar_create_event,"Schedule a new calendar event with title, date, and start time.",duration_min,integer,false,Duration in minutes (default 30).
+,calendar,calendar_list_events,List scheduled calendar events within a date range.,start_date,string,true,Start date in YYYY-MM-DD format.
+,calendar,calendar_list_events,List scheduled calendar events within a date range.,end_date,string,false,Optional end date in YYYY-MM-DD format.
+,calendar,calendar_list_events,List scheduled calendar events within a date range.,limit,integer,false,Maximum number of events to return.
+,calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",event_id,string,true,Unique identifier of the calendar event.
+,calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",new_date,string,false,Updated date in YYYY-MM-DD format.
+,calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",new_time,string,false,Updated start time in HH:MM format.
+,calendar,calendar_update_event,"Modify the date, time, or title of an existing calendar event.",new_title,string,false,Updated event title.
+,calendar,calendar_cancel_event,Cancel an existing calendar event and optionally notify attendees.,event_id,string,true,Unique identifier of the event to cancel.
+,calendar,calendar_cancel_event,Cancel an existing calendar event and optionally notify attendees.,notify_attendees,boolean,false,Whether to send cancellation notices to invitees.
+,calendar,calendar_find_free_slot,Find available time slots on a given date for a requested meeting duration.,date,string,true,Target date in YYYY-MM-DD format.
+,calendar,calendar_find_free_slot,Find available time slots on a given date for a requested meeting duration.,duration_min,integer,true,Required free block duration in minutes.
+,calendar,calendar_find_free_slot,Find available time slots on a given date for a requested meeting duration.,window,enum:morning|afternoon|any,false,Preferred part of the day.
+workspace,devops,devops_deploy_service,Deploy a service version to a target environment.,service,string,true,Microservice or application name.
+workspace,devops,devops_deploy_service,Deploy a service version to a target environment.,environment,enum:dev|staging|production,true,Target deployment environment.
+workspace,devops,devops_deploy_service,Deploy a service version to a target environment.,version,string,true,Release tag or container image version.
+workspace,devops,devops_rollback_release,Roll back a service deployment in an environment to a previous stable revision.,service,string,true,Service name to roll back.
+workspace,devops,devops_rollback_release,Roll back a service deployment in an environment to a previous stable revision.,environment,enum:dev|staging|production,true,Target environment.
+workspace,devops,devops_rollback_release,Roll back a service deployment in an environment to a previous stable revision.,revision,string,false,Optional target revision tag (defaults to previous healthy revision).
+workspace,devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,service,string,true,Service name.
+workspace,devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,environment,enum:dev|staging|production,true,Deployment environment.
+workspace,devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,level,enum:debug|info|warn|error,false,Minimum log severity level.
+workspace,devops,devops_get_logs,Fetch recent runtime logs for a deployed service filtered by severity.,tail_lines,integer,false,Number of most recent log lines to retrieve.
+workspace,devops,devops_scale_replicas,Scale the number of running replicas for a service in a target environment.,service,string,true,Service name.
+workspace,devops,devops_scale_replicas,Scale the number of running replicas for a service in a target environment.,environment,enum:dev|staging|production,true,Target environment.
+workspace,devops,devops_scale_replicas,Scale the number of running replicas for a service in a target environment.,replicas,integer,true,Desired replica count.
+workspace,devops,devops_check_health,Run a live readiness and latency health check on a deployed service.,service,string,true,Service name to probe.
+workspace,devops,devops_check_health,Run a live readiness and latency health check on a deployed service.,environment,enum:dev|staging|production,true,Target environment.
+,escalate,escalate,"Escalate complex, multi-step, or out-of-scope requests (Level 1)",reason,string,true,Reason for escalation.
