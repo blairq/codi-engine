@@ -87,15 +87,18 @@ class CodiHTTPServer(ThreadingHTTPServer):
         return dict(info)
 
     @staticmethod
-    def _peek_toolpack_parent(path: Path) -> str:
-        """Read parent_branch from a .toolpack binary header without loading weights."""
+    def _peek_toolpack_meta(path: Path) -> tuple[str, list[str], str]:
+        """Read (parent_branch, tools, description) from a .toolpack binary header."""
         try:
             from codi_runtime.hub import inspect_toolpack  # type: ignore
 
             info = inspect_toolpack(path, verify_sha256=False)
-            return str(info.get("parent_branch") or "").strip()
+            pb = str(info.get("parent_branch") or "").strip()
+            tools = [str(t) for t in (info.get("tools") or []) if str(t).strip()]
+            desc = str(info.get("description") or "").strip()
+            return pb, tools, desc
         except Exception:
-            return ""
+            return "", [], ""
 
     def register_toolpack_path(
         self,
@@ -107,16 +110,21 @@ class CodiHTTPServer(ThreadingHTTPServer):
         key = str(p)
         prev = self.known_toolpacks.get(key) or {}
         size = p.stat().st_size if p.is_file() else prev.get("file_bytes", 0)
+        peek_pb, peek_tools, peek_desc = ("", [], "")
+        if p.is_file() and (not prev.get("tools") or (parent_branch is None and not prev.get("parent_branch"))):
+            peek_pb, peek_tools, peek_desc = self._peek_toolpack_meta(p)
         pb = (
             parent_branch.strip()
             if parent_branch is not None and parent_branch.strip()
-            else (prev.get("parent_branch") or (self._peek_toolpack_parent(p) if p.is_file() else ""))
+            else (prev.get("parent_branch") or peek_pb)
         )
         self.known_toolpacks[key] = {
             "name": branch_name or prev.get("name") or p.stem,
             "path": key,
             "file_bytes": size,
             "parent_branch": pb,
+            "tools": prev.get("tools") or peek_tools,
+            "description": prev.get("description") or peek_desc,
         }
 
     def scan_toolpacks_dir(self) -> None:
@@ -351,6 +359,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                         "pack_id": lp.pack_id if lp else None,
                         "lora_rank_max": lp.lora_rank_max if lp else 0,
                         "parent_branch": (lp.parent_branch if (lp and lp.parent_branch) else meta.get("parent_branch", "")),
+                        "tools": meta.get("tools") or [],
+                        "description": meta.get("description") or "",
                     }
                 )
             for p in packs:

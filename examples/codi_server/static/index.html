@@ -1317,18 +1317,26 @@
         const checked = item.loaded ? 'checked' : '';
         const stateColor = item.loaded ? 'var(--green)' : 'var(--muted)';
         const stateLabel = item.loaded ? `ACTIVA · id=${item.pack_id} · r=${item.lora_rank_max}` : 'inactiva (clic para cargar)';
-        return `<div class="tt-item" style="${indent};opacity:${item.loaded ? '1' : '0.68'}">
-          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
-            <input type="checkbox" class="tt-toggle-chk" ${checked}
-              data-path="${escapeHtml(item.path)}"
-              data-pack-id="${item.pack_id || ''}"
-              data-name="${escapeHtml(item.name)}"
-              style="width:15px;height:15px;accent-color:var(--green);cursor:pointer;flex-shrink:0;" />
-            <div class="tt-item-info">
-              <span class="tt-branch">${escapeHtml(item.name)}</span>
-              <span class="tt-meta" style="color:${stateColor}">${sizeMb} MiB · ${stateLabel}</span>
-            </div>
-          </label>
+        const realTools = (item.tools || []).filter(t => t !== 'ask_clarification');
+        const chipsHtml = realTools.length
+          ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;padding-left:23px;">${realTools.map(t => `<button type="button" class="burst-btn tt-probe-btn" data-branch="${escapeHtml(item.name)}" data-tool="${escapeHtml(t)}" style="padding:1px 6px;font-size:10px;opacity:.9;" title="Enviar pregunta de prueba para ${escapeHtml(t)}">⚡ ${escapeHtml(t)}</button>`).join('')}</div>`
+          : '';
+        return `<div class="tt-item" style="${indent};opacity:${item.loaded ? '1' : '0.72'};flex-direction:column;align-items:stretch;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
+              <input type="checkbox" class="tt-toggle-chk" ${checked}
+                data-path="${escapeHtml(item.path)}"
+                data-pack-id="${item.pack_id || ''}"
+                data-name="${escapeHtml(item.name)}"
+                style="width:15px;height:15px;accent-color:var(--green);cursor:pointer;flex-shrink:0;" />
+              <div class="tt-item-info">
+                <span class="tt-branch">${escapeHtml(item.name)}</span>
+                <span class="tt-meta" style="color:${stateColor}">${sizeMb} MiB · ${stateLabel}</span>
+              </div>
+            </label>
+            <button type="button" class="burst-btn tt-probe-btn" data-branch="${escapeHtml(item.name)}" data-tool="${escapeHtml(realTools[0] || item.name)}" style="padding:2px 7px;font-size:10.5px;flex-shrink:0;" title="Probar esta capa ahora">⚡ Probar</button>
+          </div>
+          ${chipsHtml}
         </div>`;
       };
 
@@ -1353,6 +1361,20 @@
       });
 
       listEl.innerHTML = html;
+      listEl.querySelectorAll('.tt-probe-btn').forEach(btn => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const tName = ev.currentTarget.dataset.tool || '';
+          const bName = ev.currentTarget.dataset.branch || '';
+          const human = tName.replace(/_/g, ' ');
+          const sample = tName === 'escalate'
+            ? 'Necesito hablar con un operador humano urgente por un problema complejo.'
+            : `Por favor ejecutá ${human} en el sistema (${bName}).`;
+          promptInput.value = sample;
+          sendChat();
+        });
+      });
+
       listEl.querySelectorAll('.tt-group-chk').forEach(gchk => {
         if (gchk.dataset.partial === '1') gchk.indeterminate = true;
         gchk.addEventListener('change', async (ev) => {
