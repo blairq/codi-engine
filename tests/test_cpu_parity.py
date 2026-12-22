@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
+import os
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("PYTHONWARNINGS", "ignore")
 
 import numpy as np
 import torch
@@ -22,11 +27,14 @@ from codi_dev.exporter import export_model_to_bacodi
 from codi_dev.format_io import BacodiFile, BacodiWriter, Dtype, Flags
 from codi_dev.oracle import CodiOracle
 from codi_dev.quant import pack_tensor
+from codi_dev.trie import ToolSpecTrie
 from test_hadamard_codi_oracle import MiniQwen35
 
 DEFAULT_LIB = ROOT / "build-cpu" / "libcodi_cpu.so"
 DEFAULT_REAL_W4 = Path("/home/usuario/entrenamientos/fabrica/v10-codi-es/v10-codi-es-w4lm8g32.bacodi")
 DEFAULT_REAL_E8 = Path("/home/usuario/entrenamientos/fabrica/v10-codi-es/v10-codi-es-e8mlp.bacodi")
+DEFAULT_TOKENIZER = Path("/home/usuario/entrenamientos/fabrica/v10-codi-es/adaptador")
+DEFAULT_CORPUS = Path("/home/usuario/entrenamientos/corpus/es/validar_codi.jsonl")
 
 
 def get_cpu_device_info(eng: CudaCodiEngine) -> tuple[str, int, str]:
@@ -292,6 +300,194 @@ def verify_prefill_batch_vs_1by1(lib_path: Path, bacodi_path: Path, label: str, 
     return {"label": label, "cos": cos, "max_err": max_err, "tok": tok_batch}
 
 
+def verify_trie_speculative_parity(lib_path: Path, bacodi_path: Path, label: str, threads: int = 8) -> dict:
+    """Test diferencial 100% lossless de verify_tokens (trie ON vs trie OFF):
+    ejercita rechazo inmediato (n_acc==1), rechazo parcial (1<n_acc<M) y aceptación total (n_acc==M)."""
+    prompt = [1, 5, 9, 12, 20, 33, 44, 55]
+    n_gen = 16
+    with CudaCodiEngine(lib_path, bacodi_path, device_index=threads) as eng:
+        assert eng.has_verify_tokens(), "codi_engine_verify_tokens no exportada en libcodi_cpu.so!"
+
+        # 1. Referencia trie OFF (decode_step_graph 1-por-1)
+        eng.reset_session(restore_prefix=False)
+        eng.prefill(prompt)
+        t0 = eng.run_codi_and_sample_graph(eng.info.codi_k)
+        ref_seq = [t0]
+        cur = t0
+        for _ in range(n_gen - 1):
+            cur = eng.decode_step_graph(cur)
+            ref_seq.append(cur)
+
+        # 2. Trie ON (ejercitando n_acc==M, 1<n_acc<M y n_acc==1 + rollback exacto GDN/QSA)
+        eng.reset_session(restore_prefix=False)
+        eng.prefill(prompt)
+        cur = eng.run_codi_and_sample_graph(eng.info.codi_k)
+        got_seq = [cur]
+        saw_full = False
+        saw_partial = False
+        saw_reject1 = False
+        step_kind = 0
+
+        while len(got_seq) < n_gen:
+            pos = len(got_seq)  # índice del próximo token esperado en ref_seq
+            rem = n_gen - pos
+            if step_kind == 0 and rem >= 4:
+                # Aceptación total: draft exacto de 3 tokens (M=4 -> n_acc==4)
+                draft = [cur] + ref_seq[pos : pos + 3]
+                acc = eng.verify_tokens(draft)
+                assert len(acc) == 4, f"{label}: expected full accept 4, got {len(acc)}"
+                saw_full = True
+            elif step_kind == 1 and rem >= 4:
+                # Rechazo parcial: 2 buenos + 2 malos (M=5 -> n_acc==3)
+                bad = (ref_seq[pos + 2] + 1) % 64
+                draft = [cur, ref_seq[pos], ref_seq[pos + 1], bad, (bad + 1) % 64]
+                acc = eng.verify_tokens(draft)
+                assert len(acc) == 3, f"{label}: expected partial accept 3, got {len(acc)}"
+                saw_partial = True
+            elif step_kind == 2 and rem >= 3:
+                # Rechazo inmediato: 1er borrador malo (M=4 -> n_acc==1)
+                bad = (ref_seq[pos] + 1) % 64
+                draft = [cur, bad, (bad + 1) % 64, (bad + 2) % 64]
+                acc = eng.verify_tokens(draft)
+                assert len(acc) == 1, f"{label}: expected reject-1 accept 1, got {len(acc)}"
+                saw_reject1 = True
+            else:
+                # Resto con mezcla de trie (M=3 exacto o M=1)
+                take = min(2, rem - 1)
+                draft = [cur] + ref_seq[pos : pos + take]
+                acc = eng.verify_tokens(draft)
+            step_kind += 1
+            for tok in acc:
+                if len(got_seq) < n_gen:
+                    got_seq.append(tok)
+            cur = got_seq[-1]
+
+    assert saw_full and saw_partial and saw_reject1, f"{label}: missing verify_tokens branch coverage"
+    assert got_seq == ref_seq, f"{label}: trie ON vs OFF mismatch!\n  got={got_seq}\n  ref={ref_seq}"
+    print(
+        f"  [verify_tokens:{label}] lossless 100% ({n_gen} toks) | full_acc=OK partial_rollback=OK reject1_rollback=OK",
+        flush=True,
+    )
+    return {"label": label, "tokens": n_gen}
+
+
+def run_real_trie_benchmark(
+    lib_path: Path,
+    model_path: Path,
+    threads: int = 16,
+    n_cases: int = 15,
+    max_tokens: int = 96,
+    tag: str = "",
+) -> dict:
+    """Benchmark en vivo sobre n_cases reales de tool-calling (trie OFF vs trie ON a 16T)."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(DEFAULT_TOKENIZER))
+    im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
+    eos_ids = {im_end_id, tok.eos_token_id}
+
+    prefix_path = Path(str(model_path) + ".prefix.txt")
+    prefix_text = prefix_path.read_text(encoding="utf-8")
+    trie = ToolSpecTrie.from_prefix_and_tools(tok, prefix_text, eos_id=tok.eos_token_id)
+
+    cases: list[list[int]] = []
+    with open(DEFAULT_CORPUS, encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            if r.get("tipo") == "herramienta" and r["prompt"].startswith(prefix_text):
+                suffix = r["prompt"][len(prefix_text) :]
+                cases.append(tok.encode(suffix, add_special_tokens=False))
+                if len(cases) >= n_cases:
+                    break
+    assert len(cases) == n_cases, f"Solo se encontraron {len(cases)} casos herramienta en {DEFAULT_CORPUS}"
+
+    lbl = tag or model_path.stem
+    with CudaCodiEngine(lib_path, model_path, device_index=threads) as eng:
+        cpu_name, eff_t, isa = get_cpu_device_info(eng)
+        # Warmup
+        eng.reset_session(restore_prefix=True)
+        eng.prefill(cases[0][:4])
+        t0 = eng.run_codi_and_sample_graph(eng.info.codi_k)
+        eng.verify_tokens([t0, t0])
+
+        off_ms_tot = 0.0
+        on_ms_tot = 0.0
+        off_toks_tot = 0
+        on_toks_tot = 0
+        on_steps_tot = 0
+
+        for idx, suffix_ids in enumerate(cases, start=1):
+            # --- Trie OFF ---
+            eng.reset_session(restore_prefix=True)
+            eng.prefill(suffix_ids)
+            first_off = eng.run_codi_and_sample_graph(eng.info.codi_k)
+            gen_off = [first_off]
+            cur = first_off
+            t_d0 = time.perf_counter()
+            while len(gen_off) < max_tokens and cur not in eos_ids:
+                cur = eng.decode_step_graph(cur)
+                gen_off.append(cur)
+                if cur in eos_ids:
+                    break
+            off_ms_tot += (time.perf_counter() - t_d0) * 1000.0
+            off_toks_tot += len(gen_off) - 1
+
+            # --- Trie ON ---
+            eng.reset_session(restore_prefix=True)
+            eng.prefill(suffix_ids)
+            first_on = eng.run_codi_and_sample_graph(eng.info.codi_k)
+            gen_on = [first_on]
+            cur = first_on
+            t_d0 = time.perf_counter()
+            while len(gen_on) < max_tokens and cur not in eos_ids:
+                draft = trie.propose(gen_on, max_draft=6)
+                rem = max_tokens - len(gen_on)
+                if len(draft) >= rem:
+                    draft = draft[: max(0, rem - 1)]
+                acc = eng.verify_tokens([cur] + draft)
+                on_steps_tot += 1
+                for nt in acc:
+                    gen_on.append(nt)
+                    cur = nt
+                    if cur in eos_ids or len(gen_on) >= max_tokens:
+                        break
+            on_ms_tot += (time.perf_counter() - t_d0) * 1000.0
+            on_toks_tot += len(gen_on) - 1
+
+            assert gen_on == gen_off, (
+                f"{lbl} case {idx}: trie ON vs OFF mismatch!\n"
+                f"  OFF ({len(gen_off)}): {gen_off}\n"
+                f"  ON  ({len(gen_on)}):  {gen_on}"
+            )
+            print(
+                f"@@TP hecho={idx} total={n_cases} unidad=casos detalle=\"{lbl} {eff_t}T caso={idx}/{n_cases} toks={len(gen_off)} exact=OK\"",
+                flush=True,
+            )
+
+    off_tps = (off_toks_tot * 1000.0) / off_ms_tot if off_ms_tot > 0 else 0.0
+    on_tps = (on_toks_tot * 1000.0) / on_ms_tot if on_ms_tot > 0 else 0.0
+    avg_acc = on_toks_tot / on_steps_tot if on_steps_tot > 0 else 1.0
+    speedup = off_ms_tot / on_ms_tot if on_ms_tot > 0 else 1.0
+    print(
+        f"  [trie-bench:{lbl} | {eff_t}T | {isa} | {n_cases} casos ({off_toks_tot} toks) | 100% lossless]\n"
+        f"    Trie OFF: {off_ms_tot:7.1f} ms ({off_tps:5.2f} tok/s)\n"
+        f"    Trie ON : {on_ms_tot:7.1f} ms ({on_tps:5.2f} tok/s) | avg_acc={avg_acc:.2f} tok/step | speedup={speedup:.2f}x",
+        flush=True,
+    )
+    return {
+        "label": lbl,
+        "threads": eff_t,
+        "cases": n_cases,
+        "tokens": off_toks_tot,
+        "off_ms": off_ms_tot,
+        "on_ms": on_ms_tot,
+        "off_tps": off_tps,
+        "on_tps": on_tps,
+        "avg_acc": avg_acc,
+        "speedup": speedup,
+    }
+
+
 def run_real_model_benchmark(
     lib_path: Path,
     model_path: Path,
@@ -390,9 +586,20 @@ def main() -> int:
     ap.add_argument("--real-w4", type=Path, default=DEFAULT_REAL_W4)
     ap.add_argument("--real-e8", type=Path, default=DEFAULT_REAL_E8)
     ap.add_argument("--decode-tokens", type=int, default=8)
+    ap.add_argument("--trie-bench", action="store_true", help="Ejecutar benchmark real de 15 casos tool-calling trie ON vs OFF")
+    ap.add_argument("--trie-cases", type=int, default=15)
     args = ap.parse_args()
 
     thread_counts = [int(x.strip()) for x in args.threads.split(",") if x.strip()]
+
+    if args.trie_bench:
+        print("@@TP pasos=trie_w4,trie_e8", flush=True)
+        print(f"@@TP fase=trie_w4 tope=600 detalle=\"Trie ON vs OFF ({args.trie_cases} casos) v10-codi-es-w4lm8g32 16T\"", flush=True)
+        run_real_trie_benchmark(args.lib, args.real_w4, threads=16, n_cases=args.trie_cases, tag="w4_lm8_g32")
+        print(f"@@TP fase=trie_e8 tope=600 detalle=\"Trie ON vs OFF ({args.trie_cases} casos) v10-codi-es-e8mlp 16T\"", flush=True)
+        run_real_trie_benchmark(args.lib, args.real_e8, threads=16, n_cases=args.trie_cases, tag="e8_mlp_w3_gdn")
+        print("@@TP resultado=\"ok benchmark trie ON vs OFF 100% lossless\"", flush=True)
+        return 0
 
     print("@@TP pasos=export,parity,bench_w4,bench_e8", flush=True)
     print("@@TP fase=export tope=120 detalle=\"Exportando mini-Qwen3.5 (fp16_ref, w4_lm8_g32, w4_smart_mix, e8_mlp_w3_gdn)\"", flush=True)
@@ -443,33 +650,39 @@ def main() -> int:
         )
         print("@@TP hecho=4 total=4 unidad=modelos detalle=\"e8_mlp_w3_gdn exportado\"", flush=True)
 
-        print("@@TP fase=parity tope=180 detalle=\"Paridad CPU AVX-512 vs CodiOracle(bit_exact) + prefill_batch vs 1by1\"", flush=True)
+        print("@@TP fase=parity tope=180 detalle=\"Paridad CPU AVX-512 vs CodiOracle(bit_exact) + prefill_batch + verify_tokens\"", flush=True)
         verify_case(args.lib, p_fp16, prompt, "fp16_ref", threads=8)
-        print("@@TP hecho=1 total=8 unidad=casos detalle=\"fp16_ref OK\"", flush=True)
+        print("@@TP hecho=1 total=10 unidad=casos detalle=\"fp16_ref OK\"", flush=True)
 
         verify_case(args.lib, p_w4g32, prompt, "w4_lm8_g32", threads=8)
-        print("@@TP hecho=2 total=8 unidad=casos detalle=\"w4_lm8_g32 OK\"", flush=True)
+        print("@@TP hecho=2 total=10 unidad=casos detalle=\"w4_lm8_g32 OK\"", flush=True)
 
         verify_case(
             args.lib, p_w4g32, prompt, "w4_lm8_g32_snap",
             threads=8, use_prefix_snapshot=True, suffix_ids=suffix,
         )
-        print("@@TP hecho=3 total=8 unidad=casos detalle=\"w4_lm8_g32_snap OK\"", flush=True)
+        print("@@TP hecho=3 total=10 unidad=casos detalle=\"w4_lm8_g32_snap OK\"", flush=True)
 
         verify_case(args.lib, p_w4mix, prompt, "w4_smart_mix", threads=8)
-        print("@@TP hecho=4 total=8 unidad=casos detalle=\"w4_smart_mix OK\"", flush=True)
+        print("@@TP hecho=4 total=10 unidad=casos detalle=\"w4_smart_mix OK\"", flush=True)
 
         verify_case(args.lib, p_e8mlp, prompt, "e8_mlp_w3_gdn", threads=8)
-        print("@@TP hecho=5 total=8 unidad=casos detalle=\"e8_mlp_w3_gdn OK\"", flush=True)
+        print("@@TP hecho=5 total=10 unidad=casos detalle=\"e8_mlp_w3_gdn OK\"", flush=True)
 
         verify_pruned_w8_embed(args.lib, p_w4g32, active_ids, threads=8)
-        print("@@TP hecho=6 total=8 unidad=casos detalle=\"embed_w8_pruned OK\"", flush=True)
+        print("@@TP hecho=6 total=10 unidad=casos detalle=\"embed_w8_pruned OK\"", flush=True)
 
         verify_prefill_batch_vs_1by1(args.lib, p_w4g32, "w4_lm8_g32", threads=8)
-        print("@@TP hecho=7 total=8 unidad=casos detalle=\"prefill_batch_vs_1by1 w4 OK\"", flush=True)
+        print("@@TP hecho=7 total=10 unidad=casos detalle=\"prefill_batch_vs_1by1 w4 OK\"", flush=True)
 
         verify_prefill_batch_vs_1by1(args.lib, p_e8mlp, "e8_mlp_w3_gdn", threads=8)
-        print("@@TP hecho=8 total=8 unidad=casos detalle=\"prefill_batch_vs_1by1 e8 OK\"", flush=True)
+        print("@@TP hecho=8 total=10 unidad=casos detalle=\"prefill_batch_vs_1by1 e8 OK\"", flush=True)
+
+        verify_trie_speculative_parity(args.lib, p_w4g32, "w4_lm8_g32", threads=8)
+        print("@@TP hecho=9 total=10 unidad=casos detalle=\"verify_tokens w4 OK\"", flush=True)
+
+        verify_trie_speculative_parity(args.lib, p_e8mlp, "e8_mlp_w3_gdn", threads=8)
+        print("@@TP hecho=10 total=10 unidad=casos detalle=\"verify_tokens e8 OK\"", flush=True)
 
     if not args.skip_real and args.real_w4.exists():
         print(f"@@TP fase=bench_w4 tope=240 detalle=\"Benchmark real v10-codi-es-w4lm8g32 ({args.threads} hilos)\"", flush=True)
