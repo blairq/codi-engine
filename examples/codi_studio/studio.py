@@ -1024,7 +1024,7 @@ class StudioApp:
             "bacodi_path": "",
             "repo_id": "org/qwen3.5-4b-20tools-codi",
             "version": "v1.0.0",
-            "language": "en",
+            "language": "es",
         }
 
     def save_state(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -1419,7 +1419,8 @@ class StudioApp:
             return
 
         mode = str(params.get("mode") or "offline").strip()
-        language = str(params.get("language") or "en").strip()
+        language = str(params.get("language") or "es").strip()
+        self.save_state({"language": language})
         per_tool = int(params.get("per_tool") or 30)
         missing_per_tool = int(params.get("missing_per_tool") or 5)
         escalate_count = int(params.get("escalate_count") or 40)

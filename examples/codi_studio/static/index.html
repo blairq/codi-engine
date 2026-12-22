@@ -1221,9 +1221,9 @@
           <div class="field-grid">
             <div class="field">
               <label data-i18n="language">Idioma del corpus</label>
-              <select id="c-lang" class="mono">
+              <select id="c-lang" class="mono" onchange="state._cLangTouched=true">
+                <option value="es" selected>es (Español)</option>
                 <option value="en">en (English)</option>
-                <option value="es">es (Español)</option>
               </select>
             </div>
             <div class="field">
@@ -1867,6 +1867,8 @@ function setLang(lang) {
   document.documentElement.lang = lang;
   document.getElementById("lang-es").classList.toggle("active", lang === "es");
   document.getElementById("lang-en").classList.toggle("active", lang === "en");
+  const cLangEl = document.getElementById("c-lang");
+  if (cLangEl && !state._cLangTouched) cLangEl.value = lang;
   const dict = I18N[lang];
   document.querySelectorAll("[data-i18n]").forEach(el => {
     const k = el.getAttribute("data-i18n");
