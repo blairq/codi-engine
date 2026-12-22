@@ -82,6 +82,40 @@ int codi_engine_verify_tokens(codi_engine_t* eng,
                               uint32_t* out_tokens,
                               size_t* out_n_accepted);
 
+// -----------------------------------------------------------------------------
+// Concurrencia Nivel 2 — Multi-Slot & Continuous Batching (compartiendo pesos)
+// -----------------------------------------------------------------------------
+// Reserva max_slots (>= 1) estados independientes (24x GDN + 8x KV INT8) compartiendo
+// los mismos pesos en VRAM/RAM y el mismo snapshot de prefijo.
+int codi_engine_set_max_slots(codi_engine_t* eng, uint32_t max_slots);
+uint32_t codi_engine_get_max_slots(codi_engine_t* eng);
+
+// Resetea un slot específico (0..max_slots-1), restaurando opcionalmente el snapshot de prefijo.
+int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot);
+
+// Prefill en un slot específico.
+int codi_engine_prefill_slot(codi_engine_t* eng,
+                             uint32_t slot_id,
+                             const uint32_t* token_ids,
+                             size_t num_tokens);
+
+// Ejecuta K pasos CODI + lm_head + argmax en batch sobre batch_size slots simultáneos,
+// leyendo los pesos del modelo una sola vez por capa para todo el batch.
+int codi_engine_run_codi_batch(codi_engine_t* eng,
+                               const uint32_t* slot_ids,
+                               size_t batch_size,
+                               uint32_t num_steps,
+                               uint32_t* out_first_tokens);
+
+// Ejecuta 1 paso de decode greedy en batch sobre batch_size slots simultáneos
+// (in_tokens[b] entra al slot slot_ids[b], escribe el siguiente token en out_next_tokens[b]),
+// leyendo los pesos una sola vez por capa para todo el batch.
+int codi_engine_decode_batch(codi_engine_t* eng,
+                             const uint32_t* slot_ids,
+                             const uint32_t* in_tokens,
+                             size_t batch_size,
+                             uint32_t* out_next_tokens);
+
 #ifdef __cplusplus
 }
 #endif

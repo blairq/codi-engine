@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""codi-server — OpenAI-compatible HTTP server with API key auth, SSE streaming,
+Continuous Batching, Prometheus /metrics (vLLM-style) and built-in web console.
+
+Zero external Python dependencies beyond the standard library (+ codi_runtime).
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import signal
+import sys
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+# Ensure repo/python is on sys.path when executed directly
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PY_ROOT = _REPO_ROOT / "python"
+if str(_PY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PY_ROOT))
+
+from codi_runtime import (  # noqa: E402
+    CodiRuntime,
+    ContinuousBatchScheduler,
+    PrometheusMetrics,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class CodiHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        runtime: CodiRuntime,
+        scheduler: ContinuousBatchScheduler,
+        metrics: PrometheusMetrics,
+        api_key: str | None,
+    ):
+        self.runtime = runtime
+        self.scheduler = scheduler
+        self.metrics = metrics
+        self.api_key = api_key  # None => auth disabled
+        self.created_ts = int(time.time())
+        super().__init__(server_address, CodiRequestHandler)
+
+
+class CodiRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: CodiHTTPServer
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        if os.environ.get("CODI_SERVER_QUIET") == "1":
+            return
+        sys.stderr.write(f"[codi-server] {self.address_string()} - {fmt % args}\n")
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(self, status: int, text: str, content_type: str = "text/plain; charset=utf-8") -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_auth(self, allow_query_param: bool = False) -> bool:
+        expected = self.server.api_key
+        if not expected:
+            return True
+
+        provided: str | None = None
+        auth_hdr = self.headers.get("Authorization", "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            provided = auth_hdr[7:].strip()
+        elif self.headers.get("X-API-Key"):
+            provided = self.headers.get("X-API-Key", "").strip()
+        elif allow_query_param:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if "api_key" in qs and qs["api_key"]:
+                provided = qs["api_key"][0].strip()
+
+        if provided and hmac.compare_digest(provided, expected):
+            return True
+
+        self.server.metrics.inc_request("auth_failed")
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {
+                "error": {
+                    "message": "Invalid or missing API key. Provide 'Authorization: Bearer <key>' or 'X-API-Key: <key>'.",
+                    "type": "authentication_error",
+                    "code": "invalid_api_key",
+                }
+            },
+        )
+        return False
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "Missing Content-Length header"}})
+            return None
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "Invalid Content-Length"}})
+            return None
+        if length <= 0 or length > 4 * 1024 * 1024:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "Request body empty or too large"}})
+            return None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": f"Invalid JSON: {exc}"}})
+            return None
+        if not isinstance(data, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "JSON body must be an object"}})
+            return None
+        return data
+
+    # ------------------------------------------------------------------
+    # HTTP verbs
+    # ------------------------------------------------------------------
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path.rstrip("/") or "/"
+
+        if route == "/":
+            index_file = STATIC_DIR / "index.html"
+            if not index_file.is_file():
+                self._send_text(HTTPStatus.NOT_FOUND, "static/index.html not found")
+                return
+            html = index_file.read_text(encoding="utf-8")
+            self._send_text(HTTPStatus.OK, html, "text/html; charset=utf-8")
+            return
+
+        if route == "/health":
+            hw = self.server.runtime.hardware_info()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "backend": hw["backend"],
+                    "model": hw["model"],
+                    "max_slots": hw["max_slots"],
+                    "level2_batching": hw["level2_batching"],
+                    "auth_enabled": bool(self.server.api_key),
+                    "mock": hw["mock"],
+                },
+            )
+            return
+
+        if route == "/metrics":
+            prom_text = self.server.metrics.render_prometheus()
+            self._send_text(HTTPStatus.OK, prom_text, "text/plain; version=0.0.4; charset=utf-8")
+            return
+
+        if route == "/api/stats":
+            if not self._check_auth(allow_query_param=True):
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "hardware": self.server.runtime.hardware_info(),
+                    "metrics": self.server.metrics.snapshot_dict(),
+                },
+            )
+            return
+
+        if route == "/api/telemetry":
+            if not self._check_auth(allow_query_param=True):
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                limit = int(qs.get("limit", ["60"])[0])
+            except ValueError:
+                limit = 60
+            events = self.server.scheduler.get_recent_telemetry(limit=limit)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "count": len(events),
+                    "events": events,
+                },
+            )
+            return
+
+        if route == "/v1/models":
+            if not self._check_auth():
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": self.server.runtime.model_name,
+                            "object": "model",
+                            "created": self.server.created_ts,
+                            "owned_by": "codi-engine",
+                            "codi_backend": self.server.runtime.backend_name,
+                            "max_slots": self.server.runtime.max_slots,
+                        }
+                    ],
+                },
+            )
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path.rstrip("/")
+
+        if route == "/v1/chat/completions":
+            if not self._check_auth():
+                return
+            self._handle_chat_completions()
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
+
+    def _handle_chat_completions(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "'messages' must be a non-empty list of {role, content} objects"}},
+            )
+            return
+
+        max_tokens = int(body.get("max_tokens", 128))
+        max_tokens = max(1, min(2048, max_tokens))
+        stream = bool(body.get("stream", False))
+        priority = int(body.get("priority", 1))
+        use_prefix = bool(body.get("use_prefix_snapshot", True))
+        include_telemetry = bool(body.get("include_telemetry", False))
+        model_id = str(body.get("model") or self.server.runtime.model_name)
+
+        if not stream:
+            try:
+                res = self.server.scheduler.generate(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    priority=priority,
+                    use_prefix_snapshot=use_prefix,
+                    include_telemetry=include_telemetry,
+                )
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
+                return
+
+            payload: dict[str, Any] = {
+                "id": res.request_id,
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": model_id,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": res.text},
+                        "finish_reason": res.finish_reason,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": res.prompt_tokens,
+                    "completion_tokens": res.completion_tokens,
+                    "total_tokens": res.prompt_tokens + res.completion_tokens,
+                },
+                "codi_metrics": res.metrics_dict(),
+            }
+            if include_telemetry:
+                payload["codi_telemetry"] = res.telemetry
+            self._send_json(HTTPStatus.OK, payload)
+            return
+
+        # Streaming SSE response
+        self.send_response(HTTPStatus.OK)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        created = int(time.time())
+        sent_role = False
+        req_id = f"chatcmpl-{int(time.time() * 1000)}"
+
+        try:
+            for chunk in self.server.scheduler.stream(
+                messages=messages,
+                max_tokens=max_tokens,
+                priority=priority,
+                use_prefix_snapshot=use_prefix,
+                include_telemetry=include_telemetry,
+            ):
+                if chunk.error:
+                    err_evt = {"error": {"message": chunk.error}}
+                    self.wfile.write(f"data: {json.dumps(err_evt, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    break
+
+                if not chunk.done:
+                    delta: dict[str, Any] = {}
+                    if not sent_role:
+                        delta["role"] = "assistant"
+                        sent_role = True
+                    if chunk.text_delta:
+                        delta["content"] = chunk.text_delta
+                    if not delta:
+                        continue
+                    evt = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                else:
+                    res = chunk.result
+                    final_evt: dict[str, Any] = {
+                        "id": res.request_id if res else req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": res.finish_reason if res else "stop",
+                            }
+                        ],
+                    }
+                    if res is not None:
+                        final_evt["usage"] = {
+                            "prompt_tokens": res.prompt_tokens,
+                            "completion_tokens": res.completion_tokens,
+                            "total_tokens": res.prompt_tokens + res.completion_tokens,
+                        }
+                        final_evt["codi_metrics"] = res.metrics_dict()
+                        if include_telemetry:
+                            final_evt["codi_telemetry"] = res.telemetry
+                    self.wfile.write(f"data: {json.dumps(final_evt, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="codi-server — OpenAI-compatible HTTP server for codi-engine")
+    ap.add_argument("--model", default=None, help="Path to .bacodi model file (not required with --mock)")
+    ap.add_argument("--tokenizer", default="Qwen/Qwen3.5-4B", help="HuggingFace model ID or local tokenizer dir")
+    ap.add_argument(
+        "--backend",
+        default="auto",
+        choices=["auto", "cuda", "cpu", "cpu-avx2", "cpu-scalar", "vulkan", "metal"],
+        help="Native backend to load (default: auto)",
+    )
+    ap.add_argument("--device", type=int, default=0, help="GPU device index (default: 0)")
+    ap.add_argument("--threads", type=int, default=16, help="CPU threads for CPU backend (default: 16)")
+    ap.add_argument("--max-slots", type=int, default=8, help="Max concurrent slots for Continuous Batching (default: 8)")
+    ap.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    ap.add_argument(
+        "--api-key",
+        default=os.environ.get("CODI_API_KEY", "codi-dev-key"),
+        help="API key for Bearer / X-API-Key auth (default: $CODI_API_KEY or 'codi-dev-key')",
+    )
+    ap.add_argument("--no-auth", action="store_true", help="Disable API key authentication")
+    ap.add_argument("--no-trie", action="store_true", help="Disable lossless Trie speculative decoding")
+    ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if not args.mock and not args.model:
+        sys.stderr.write("Error: --model es obligatorio (o usá --mock para modo simulación).\n")
+        return 2
+
+    runtime = CodiRuntime(
+        model_path=args.model,
+        tokenizer=args.tokenizer,
+        backend=args.backend,
+        device_index=args.device,
+        threads=args.threads,
+        max_slots=args.max_slots,
+        enable_trie=not args.no_trie,
+        mock=args.mock,
+    )
+    metrics = PrometheusMetrics()
+    scheduler = ContinuousBatchScheduler(runtime, metrics)
+    scheduler.start()
+
+    api_key = None if args.no_auth else args.api_key
+    httpd = CodiHTTPServer((args.host, args.port), runtime, scheduler, metrics, api_key)
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        sys.stderr.write(f"\n[codi-server] Señal {signum} recibida, cerrando...\n")
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    hw = runtime.hardware_info()
+    print(
+        f"[codi-server] ONLINE http://{args.host}:{args.port} | "
+        f"backend={hw['backend']} model={hw['model']} slots={hw['max_slots']} "
+        f"L2={hw['level2_batching']} auth={'ON' if api_key else 'OFF'}",
+        flush=True,
+    )
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        scheduler.stop()
+        runtime.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

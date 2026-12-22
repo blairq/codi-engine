@@ -2431,6 +2431,11 @@ uint32_t detect_default_threads() {
 // Estructuras de capa y motor CPU
 // ---------------------------------------------------------------------------
 
+struct GdnSlotState {
+    std::vector<float> conv_state;      // [conv_dim * (K - 1)]
+    std::vector<float> recurrent_state; // [Hv * Dk * Dv]
+};
+
 struct GdnLayerCpu {
     bool split_qkvz_ab = true;
     CpuTensor w_qkvz;
@@ -2444,8 +2449,9 @@ struct GdnLayerCpu {
     const float* dt_bias = nullptr; // [Hv]
     const float* norm_w  = nullptr; // [Dv]
 
-    std::vector<float> conv_state;      // [conv_dim * (K - 1)]
-    std::vector<float> recurrent_state; // [Hv * Dk * Dv]
+    std::vector<GdnSlotState> slots; // [max_slots]
+    size_t conv_state_elems      = 0;
+    size_t recurrent_state_elems = 0;
 
     // Buffers pre-alocados para rollback exacto en codi_engine_verify_tokens (M <= 16)
     std::vector<float> conv_state_bak;
@@ -2457,12 +2463,7 @@ struct GdnLayerCpu {
     const float* snap_recurrent_state = nullptr; // zero-copy desde mmap
 };
 
-struct AttnLayerCpu {
-    CpuTensor w_qkvg;
-    CpuTensor w_o;
-    const float* q_norm_w = nullptr; // [head_dim]
-    const float* k_norm_w = nullptr; // [head_dim]
-
+struct AttnSlotState {
     // Layout [Hkv, max_ctx, head_dim] para lectura contigua por cabeza KV en decode!
     std::vector<int8_t>   k_cache_i8;
     std::vector<int8_t>   v_cache_i8;
@@ -2471,6 +2472,17 @@ struct AttnLayerCpu {
 
     std::vector<float> k_cache_f32;
     std::vector<float> v_cache_f32;
+};
+
+struct AttnLayerCpu {
+    CpuTensor w_qkvg;
+    CpuTensor w_o;
+    const float* q_norm_w = nullptr; // [head_dim]
+    const float* k_norm_w = nullptr; // [head_dim]
+
+    std::vector<AttnSlotState> slots; // [max_slots]
+    size_t kv_elems = 0;
+    size_t sc_elems = 0;
 
     // Snapshot pre-transpuesto a [Hkv, prefix, head_dim] para reset_session instantáneo
     std::vector<int8_t>   snap_k_i8;
@@ -2514,6 +2526,7 @@ struct CpuEngine {
     uint32_t embed_fallback_act_id = 0;
 
     uint32_t max_ctx        = 4096;
+    uint32_t slot_kv_cap    = 2048;
     uint32_t had_down_block = 0;
     uint32_t had_o_block    = 0;
     uint32_t had_out_block  = 0;
@@ -2521,13 +2534,17 @@ struct CpuEngine {
     uint32_t rotary_dim     = 0;
     std::vector<float> rope_inv_freq;
 
-    int32_t cur_pos = 0;
+    uint32_t max_slots = 1;
+    static constexpr uint32_t kMaxSupportedSlots = 32;
+    std::vector<int32_t> slot_cur_pos;
+    std::vector<int32_t> slot_prefix_len;
+    std::vector<std::vector<float>> slot_x_res;
     uint64_t mapped_weights_bytes = 0;
     uint64_t state_bytes = 0;
+    uint64_t slot_state_bytes = 0;
     bool hibernated = false;
 
     // Workspace pre-alojado (100% FP32 en residual/activaciones)
-    std::vector<float> x_res;
     std::vector<float> x_norm;
     std::vector<float> proj_buf;
     std::vector<float> ab_buf;
@@ -2616,7 +2633,10 @@ struct CpuEngine {
 
     void release_state() {
         layers.clear();
-        x_res.clear(); x_norm.clear(); proj_buf.clear(); ab_buf.clear();
+        slot_cur_pos.clear();
+        slot_prefix_len.clear();
+        slot_x_res.clear();
+        x_norm.clear(); proj_buf.clear(); ab_buf.clear();
         conv_out.clear(); gdn_out.clear(); q_work.clear(); gate_buf.clear();
         attn_out.clear(); attn_scores.clear(); mlp_act.clear();
         codi_a.clear(); codi_b.clear(); logits.clear();
@@ -2626,6 +2646,7 @@ struct CpuEngine {
         gdn_layer_idxs.clear();
         mapped_weights_bytes = 0;
         state_bytes = 0;
+        slot_state_bytes = 0;
     }
 
     bool init_state(std::string* err_out) {
@@ -2638,6 +2659,8 @@ struct CpuEngine {
 
         max_ctx = std::max<uint32_t>(4096u, m.prefix_num_tokens + 4096u);
         if (max_ctx > 32768u) max_ctx = 32768u;
+        // Prefix KV Zero-Copy: si existe snapshot de prefijo, cada slot solo aloja un sufijo privado de 2048 tokens!
+        slot_kv_cap = (has_prefix_snapshot && m.prefix_num_tokens > 0) ? 2048u : max_ctx;
 
         rotary_dim = static_cast<uint32_t>(static_cast<float>(m.head_dim) * m.partial_rotary_factor + 0.5f);
         rope_inv_freq.resize(rotary_dim / 2);
@@ -2699,15 +2722,14 @@ struct CpuEngine {
                 lg.gdn.norm_w  = bind_f32_opt(pfx + "gdn.norm.weight",   true,  err_out);
                 if (!lg.gdn.conv_w || !lg.gdn.A_log || !lg.gdn.dt_bias || !lg.gdn.norm_w) return false;
 
-                lg.gdn.conv_state.assign(static_cast<size_t>(conv_dim) * (m.linear_conv_kernel_dim - 1), 0.0f);
-                lg.gdn.recurrent_state.assign(static_cast<size_t>(m.linear_num_value_heads) * m.linear_key_head_dim * m.linear_value_head_dim, 0.0f);
-                lg.gdn.conv_state_bak.resize(lg.gdn.conv_state.size());
-                lg.gdn.recurrent_state_bak.resize(lg.gdn.recurrent_state.size());
+                lg.gdn.conv_state_elems      = static_cast<size_t>(conv_dim) * (m.linear_conv_kernel_dim - 1);
+                lg.gdn.recurrent_state_elems = static_cast<size_t>(m.linear_num_value_heads) * m.linear_key_head_dim * m.linear_value_head_dim;
+                lg.gdn.conv_state_bak.resize(lg.gdn.conv_state_elems);
+                lg.gdn.recurrent_state_bak.resize(lg.gdn.recurrent_state_elems);
                 uint32_t qkvz_out_f = lg.gdn.split_qkvz_ab ? lg.gdn.w_qkvz.out_f : lg.gdn.w_qkvzba.out_f;
                 lg.gdn.verify_qkvz_b.resize(static_cast<size_t>(kMaxVerifyTokens) * qkvz_out_f);
                 lg.gdn.verify_ab_b.resize(static_cast<size_t>(kMaxVerifyTokens) * 2 * m.linear_num_value_heads);
                 gdn_layer_idxs.push_back(l);
-                state_bytes += (lg.gdn.conv_state.size() + lg.gdn.recurrent_state.size()) * sizeof(float);
 
                 if (has_prefix_snapshot) {
                     const auto* sc = file.find_tensor("snapshot." + pfx + "gdn.conv_state");
@@ -2724,19 +2746,8 @@ struct CpuEngine {
                 lg.attn.k_norm_w = bind_f32_opt(pfx + "attn.k_norm.weight", true, err_out);
                 if (!lg.attn.q_norm_w || !lg.attn.k_norm_w) return false;
 
-                const size_t kv_elems = static_cast<size_t>(m.num_key_value_heads) * max_ctx * m.head_dim;
-                const size_t sc_elems = static_cast<size_t>(m.num_key_value_heads) * max_ctx;
-                if (m.kv_int8_hadamard) {
-                    lg.attn.k_cache_i8.assign(kv_elems, 0);
-                    lg.attn.v_cache_i8.assign(kv_elems, 0);
-                    lg.attn.k_scales.assign(sc_elems, 0);
-                    lg.attn.v_scales.assign(sc_elems, 0);
-                    state_bytes += 2 * kv_elems * sizeof(int8_t) + 2 * sc_elems * sizeof(uint16_t);
-                } else {
-                    lg.attn.k_cache_f32.assign(kv_elems, 0.0f);
-                    lg.attn.v_cache_f32.assign(kv_elems, 0.0f);
-                    state_bytes += 2 * kv_elems * sizeof(float);
-                }
+                lg.attn.kv_elems = static_cast<size_t>(m.num_key_value_heads) * slot_kv_cap * m.head_dim;
+                lg.attn.sc_elems = static_cast<size_t>(m.num_key_value_heads) * slot_kv_cap;
 
                 if (has_prefix_snapshot && m.prefix_num_tokens > 0) {
                     const auto* sk = file.find_tensor("snapshot." + pfx + "attn.k_cache");
@@ -2798,7 +2809,6 @@ struct CpuEngine {
             q_proj_out + 2 * kv_dim,
             2 * m.intermediate_size
         });
-        x_res.assign(m.hidden_size, 0.0f);
         x_norm.assign(m.hidden_size, 0.0f);
         proj_buf.assign(max_proj, 0.0f);
         ab_buf.assign(2 * m.linear_num_value_heads, 0.0f);
@@ -2827,64 +2837,110 @@ struct CpuEngine {
         attn_out_b.assign(static_cast<size_t>(kCpuPrefillTile) * q_dim, 0.0f);
         mlp_act_b.assign(static_cast<size_t>(kCpuPrefillTile) * m.intermediate_size, 0.0f);
         x_pack_b.assign(static_cast<size_t>(kCpuPrefillTile) * std::max({m.hidden_size, val_dim, q_dim, m.intermediate_size}), 0.0f);
-        logits_b.assign(static_cast<size_t>(kMaxVerifyTokens) * m.active_vocab_size, 0.0f);
+        logits_b.assign(static_cast<size_t>(kCpuPrefillTile) * m.active_vocab_size, 0.0f);
 
         hibernated = false;
-        return reset_session(false);
+        return allocate_slot_states(max_slots);
     }
 
-    bool reset_session(bool restore_prefix) {
-        if (hibernated) return false;
+    bool allocate_slot_states(uint32_t n_slots) {
+        if (n_slots < 1 || n_slots > kMaxSupportedSlots) return false;
+        const auto& m = file.manifest();
+        const uint32_t old_slots = static_cast<uint32_t>(slot_cur_pos.size());
+
+        state_bytes -= slot_state_bytes;
+        slot_state_bytes = 0;
+
+        slot_cur_pos.resize(n_slots, 0);
+        slot_prefix_len.resize(n_slots, 0);
+        slot_x_res.resize(n_slots);
+        for (uint32_t s = 0; s < n_slots; ++s) {
+            if (slot_x_res[s].size() != m.hidden_size) {
+                slot_x_res[s].assign(m.hidden_size, 0.0f);
+            }
+            slot_state_bytes += slot_x_res[s].size() * sizeof(float);
+        }
+
+        for (auto& lg : layers) {
+            if (!lg.is_full_attn) {
+                lg.gdn.slots.resize(n_slots);
+                for (uint32_t s = 0; s < n_slots; ++s) {
+                    if (lg.gdn.slots[s].conv_state.size() != lg.gdn.conv_state_elems) {
+                        lg.gdn.slots[s].conv_state.assign(lg.gdn.conv_state_elems, 0.0f);
+                    }
+                    if (lg.gdn.slots[s].recurrent_state.size() != lg.gdn.recurrent_state_elems) {
+                        lg.gdn.slots[s].recurrent_state.assign(lg.gdn.recurrent_state_elems, 0.0f);
+                    }
+                    slot_state_bytes += (lg.gdn.conv_state_elems + lg.gdn.recurrent_state_elems) * sizeof(float);
+                }
+            } else {
+                lg.attn.slots.resize(n_slots);
+                for (uint32_t s = 0; s < n_slots; ++s) {
+                    auto& st = lg.attn.slots[s];
+                    if (m.kv_int8_hadamard) {
+                        if (st.k_cache_i8.size() != lg.attn.kv_elems) {
+                            st.k_cache_i8.assign(lg.attn.kv_elems, 0);
+                            st.v_cache_i8.assign(lg.attn.kv_elems, 0);
+                            st.k_scales.assign(lg.attn.sc_elems, 0);
+                            st.v_scales.assign(lg.attn.sc_elems, 0);
+                        }
+                        slot_state_bytes += 2 * lg.attn.kv_elems * sizeof(int8_t) + 2 * lg.attn.sc_elems * sizeof(uint16_t);
+                    } else {
+                        if (st.k_cache_f32.size() != lg.attn.kv_elems) {
+                            st.k_cache_f32.assign(lg.attn.kv_elems, 0.0f);
+                            st.v_cache_f32.assign(lg.attn.kv_elems, 0.0f);
+                        }
+                        slot_state_bytes += 2 * lg.attn.kv_elems * sizeof(float);
+                    }
+                }
+            }
+        }
+        state_bytes += slot_state_bytes;
+        max_slots = n_slots;
+        for (uint32_t s = old_slots; s < n_slots; ++s) {
+            if (!reset_slot(s, false)) return false;
+        }
+        return true;
+    }
+
+    bool set_max_slots(uint32_t n_slots) {
+        if (hibernated || n_slots < 1 || n_slots > kMaxSupportedSlots) return false;
+        if (n_slots == max_slots && slot_cur_pos.size() == n_slots) return true;
+        return allocate_slot_states(n_slots);
+    }
+
+    bool reset_slot(uint32_t slot_id, bool restore_prefix) {
+        if (hibernated || slot_id >= max_slots) return false;
         const auto& m = file.manifest();
         if (restore_prefix && has_prefix_snapshot && m.prefix_num_tokens > 0) {
-            cur_pos = static_cast<int32_t>(m.prefix_num_tokens);
-            const uint32_t P   = m.prefix_num_tokens;
-            const uint32_t Hkv = m.num_key_value_heads;
-            const uint32_t Dh  = m.head_dim;
+            slot_cur_pos[slot_id] = static_cast<int32_t>(m.prefix_num_tokens);
+            slot_prefix_len[slot_id] = static_cast<int32_t>(m.prefix_num_tokens);
+            // Prefix KV Zero-Copy: solo copia los 24 estados GDN (~48 MB); el KV del prefijo es 100% compartido read-only!
             for (auto& lg : layers) {
                 if (!lg.is_full_attn) {
                     if (lg.gdn.snap_conv_state && lg.gdn.snap_recurrent_state) {
-                        std::memcpy(lg.gdn.conv_state.data(), lg.gdn.snap_conv_state, lg.gdn.conv_state.size() * sizeof(float));
-                        std::memcpy(lg.gdn.recurrent_state.data(), lg.gdn.snap_recurrent_state, lg.gdn.recurrent_state.size() * sizeof(float));
-                    }
-                } else if (lg.attn.snap_tokens == P) {
-                    if (m.kv_int8_hadamard) {
-                        for (uint32_t h = 0; h < Hkv; ++h) {
-                            std::memcpy(&lg.attn.k_cache_i8[static_cast<size_t>(h) * max_ctx * Dh],
-                                        &lg.attn.snap_k_i8[static_cast<size_t>(h) * P * Dh],
-                                        static_cast<size_t>(P) * Dh);
-                            std::memcpy(&lg.attn.v_cache_i8[static_cast<size_t>(h) * max_ctx * Dh],
-                                        &lg.attn.snap_v_i8[static_cast<size_t>(h) * P * Dh],
-                                        static_cast<size_t>(P) * Dh);
-                            std::memcpy(&lg.attn.k_scales[static_cast<size_t>(h) * max_ctx],
-                                        &lg.attn.snap_k_scales[static_cast<size_t>(h) * P],
-                                        static_cast<size_t>(P) * sizeof(uint16_t));
-                            std::memcpy(&lg.attn.v_scales[static_cast<size_t>(h) * max_ctx],
-                                        &lg.attn.snap_v_scales[static_cast<size_t>(h) * P],
-                                        static_cast<size_t>(P) * sizeof(uint16_t));
-                        }
-                    } else {
-                        for (uint32_t h = 0; h < Hkv; ++h) {
-                            std::memcpy(&lg.attn.k_cache_f32[static_cast<size_t>(h) * max_ctx * Dh],
-                                        &lg.attn.snap_k_f32[static_cast<size_t>(h) * P * Dh],
-                                        static_cast<size_t>(P) * Dh * sizeof(float));
-                            std::memcpy(&lg.attn.v_cache_f32[static_cast<size_t>(h) * max_ctx * Dh],
-                                        &lg.attn.snap_v_f32[static_cast<size_t>(h) * P * Dh],
-                                        static_cast<size_t>(P) * Dh * sizeof(float));
-                        }
+                        auto& st = lg.gdn.slots[slot_id];
+                        std::memcpy(st.conv_state.data(), lg.gdn.snap_conv_state, st.conv_state.size() * sizeof(float));
+                        std::memcpy(st.recurrent_state.data(), lg.gdn.snap_recurrent_state, st.recurrent_state.size() * sizeof(float));
                     }
                 }
             }
         } else {
-            cur_pos = 0;
+            slot_cur_pos[slot_id] = 0;
+            slot_prefix_len[slot_id] = 0;
             for (auto& lg : layers) {
                 if (!lg.is_full_attn) {
-                    std::fill(lg.gdn.conv_state.begin(), lg.gdn.conv_state.end(), 0.0f);
-                    std::fill(lg.gdn.recurrent_state.begin(), lg.gdn.recurrent_state.end(), 0.0f);
+                    auto& st = lg.gdn.slots[slot_id];
+                    std::fill(st.conv_state.begin(), st.conv_state.end(), 0.0f);
+                    std::fill(st.recurrent_state.begin(), st.recurrent_state.end(), 0.0f);
                 }
             }
         }
         return true;
+    }
+
+    bool reset_session(bool restore_prefix) {
+        return reset_slot(0, restore_prefix);
     }
 
     // -----------------------------------------------------------------------
@@ -2918,14 +2974,15 @@ struct CpuEngine {
         }
     }
 
-    void embed_lookup(uint32_t tok_id) noexcept {
-        embed_lookup_to(tok_id, x_res.data());
+    void embed_lookup(uint32_t tok_id, uint32_t slot_id = 0) noexcept {
+        embed_lookup_to(tok_id, slot_x_res[slot_id].data());
     }
 
     // -----------------------------------------------------------------------
     // Gated DeltaNet (conv1d + SiLU + L2-norm + delta-rule 2-pass + RMSNormGated + H_out)
     // -----------------------------------------------------------------------
-    void run_gdn_core_ptrs(GdnLayerCpu& gdn, const float* qkvz_ptr, const float* ab_ptr, float* out_ptr) {
+    void run_gdn_core_ptrs(GdnLayerCpu& gdn, const float* qkvz_ptr, const float* ab_ptr, float* out_ptr, uint32_t slot_id = 0) {
+        auto& gdn_st = gdn.slots[slot_id];
         const auto& m = file.manifest();
         const uint32_t Hk = m.linear_num_key_heads;
         const uint32_t Hv = m.linear_num_value_heads;
@@ -2948,7 +3005,7 @@ struct CpuEngine {
             const uint32_t c1 = (conv_dim * (tid + 1)) / nt;
             for (uint32_t c = c0; c < c1; ++c) {
                 const float* cw = gdn.conv_w + static_cast<size_t>(c) * K;
-                float* cs       = gdn.conv_state.data() + static_cast<size_t>(c) * state_cols;
+                float* cs       = gdn_st.conv_state.data() + static_cast<size_t>(c) * state_cols;
                 float x_cur     = mixed_qkv[c];
                 float acc       = gdn.conv_b ? gdn.conv_b[c] : 0.0f;
                 for (uint32_t k = 0; k < state_cols; ++k) {
@@ -2996,7 +3053,7 @@ struct CpuEngine {
                 const float* kh = conv_out.data() + key_dim + kh_idx * Dk;
                 const float* vh = conv_out.data() + 2 * key_dim + h * Dv;
                 const float* zh = z_buf + h * Dv;
-                float* S = gdn.recurrent_state.data() + static_cast<size_t>(h) * Dk * Dv;
+                float* S = gdn_st.recurrent_state.data() + static_cast<size_t>(h) * Dk * Dv;
 
                 const float beta  = sigmoid_f32(b_buf[h]);
                 const float g     = -std::exp(gdn.A_log[h]) * softplus_f32(a_buf[h] + gdn.dt_bias[h]);
@@ -3087,13 +3144,14 @@ struct CpuEngine {
         }
     }
 
-    void run_gdn_core(GdnLayerCpu& gdn) {
-        run_gdn_core_ptrs(gdn, proj_buf.data(), ab_buf.data(), gdn_out.data());
+    void run_gdn_core(GdnLayerCpu& gdn, uint32_t slot_id = 0) {
+        run_gdn_core_ptrs(gdn, proj_buf.data(), ab_buf.data(), gdn_out.data(), slot_id);
     }
 
     // GDN batcheado sobre M tokens: mantiene S_h (64 KB) residente en L2 durante los M tokens!
     void run_gdn_core_batch(GdnLayerCpu& gdn, const float* qkvz_b, uint32_t qkvz_stride,
-                            const float* ab_b, uint32_t ab_stride, float* out_b, uint32_t M) {
+                            const float* ab_b, uint32_t ab_stride, float* out_b, uint32_t M, uint32_t slot_id = 0) {
+        auto& gdn_st = gdn.slots[slot_id];
         const auto& m = file.manifest();
         const uint32_t Hk = m.linear_num_key_heads;
         const uint32_t Hv = m.linear_num_value_heads;
@@ -3111,7 +3169,7 @@ struct CpuEngine {
             const uint32_t c1 = (conv_dim * (tid + 1)) / nt;
             for (uint32_t c = c0; c < c1; ++c) {
                 const float* cw = gdn.conv_w + static_cast<size_t>(c) * K;
-                float* cs       = gdn.conv_state.data() + static_cast<size_t>(c) * state_cols;
+                float* cs       = gdn_st.conv_state.data() + static_cast<size_t>(c) * state_cols;
                 const float cb  = gdn.conv_b ? gdn.conv_b[c] : 0.0f;
                 for (uint32_t t = 0; t < M; ++t) {
                     float x_cur = qkvz_b[static_cast<size_t>(t) * qkvz_stride + c];
@@ -3155,7 +3213,7 @@ struct CpuEngine {
 
             for (uint32_t h = h0; h < h1; ++h) {
                 const uint32_t kh_idx = h / rep;
-                float* S = gdn.recurrent_state.data() + static_cast<size_t>(h) * Dk * Dv;
+                float* S = gdn_st.recurrent_state.data() + static_cast<size_t>(h) * Dk * Dv;
                 const float exp_A = std::exp(gdn.A_log[h]);
                 const float dtb   = gdn.dt_bias[h];
 
@@ -3256,6 +3314,172 @@ struct CpuEngine {
         }
     }
 
+    // GDN Multi-Slot: actualiza B slots independientes en paralelo sobre (B * Hv) cabezas!
+    void run_gdn_core_multislot(GdnLayerCpu& gdn, const float* qkvz_b, uint32_t qkvz_stride,
+                                const float* ab_b, uint32_t ab_stride, float* out_b,
+                                const uint32_t* slot_ids, uint32_t B) {
+        const auto& m = file.manifest();
+        const uint32_t Hk = m.linear_num_key_heads;
+        const uint32_t Hv = m.linear_num_value_heads;
+        const uint32_t Dk = m.linear_key_head_dim;
+        const uint32_t Dv = m.linear_value_head_dim;
+        const uint32_t K  = m.linear_conv_kernel_dim;
+        const uint32_t key_dim    = Hk * Dk;
+        const uint32_t val_dim    = Hv * Dv;
+        const uint32_t conv_dim   = 2 * key_dim + val_dim;
+        const uint32_t state_cols = K - 1;
+
+        // 1. Conv1d + SiLU en paralelo sobre conv_dim (cada hilo procesa los B slots para su rango de canales)
+        pool.dispatch(pool.num_threads(), [&](uint32_t tid, uint32_t nt) {
+            const uint32_t c0 = (conv_dim * tid) / nt;
+            const uint32_t c1 = (conv_dim * (tid + 1)) / nt;
+            for (uint32_t c = c0; c < c1; ++c) {
+                const float* cw = gdn.conv_w + static_cast<size_t>(c) * K;
+                const float cb  = gdn.conv_b ? gdn.conv_b[c] : 0.0f;
+                for (uint32_t b = 0; b < B; ++b) {
+                    float* cs   = gdn.slots[slot_ids[b]].conv_state.data() + static_cast<size_t>(c) * state_cols;
+                    float x_cur = qkvz_b[static_cast<size_t>(b) * qkvz_stride + c];
+                    float acc   = cb;
+                    for (uint32_t k = 0; k < state_cols; ++k) acc += cw[k] * cs[k];
+                    acc += cw[state_cols] * x_cur;
+                    for (uint32_t k = 0; k + 1 < state_cols; ++k) cs[k] = cs[k + 1];
+                    cs[state_cols - 1] = x_cur;
+                    conv_out_b[static_cast<size_t>(b) * conv_dim + c] = silu_f32(acc);
+                }
+            }
+        });
+
+        // 2. L2-norm por cabeza sobre q y k para los B slots
+        const float inv_sqrt_dk = 1.0f / std::sqrt(static_cast<float>(Dk));
+        for (uint32_t b = 0; b < B; ++b) {
+            float* co = conv_out_b.data() + static_cast<size_t>(b) * conv_dim;
+            for (uint32_t h = 0; h < Hk; ++h) {
+                float* qh = co + h * Dk;
+                float* kh = co + key_dim + h * Dk;
+                float q_inv = inv_sqrt_dk / std::sqrt(dot_f32_f32(qh, qh, Dk) + 1e-6f);
+                float k_inv = 1.0f / std::sqrt(dot_f32_f32(kh, kh, Dk) + 1e-6f);
+                for (uint32_t d = 0; d < Dk; ++d) {
+                    qh[d] *= q_inv;
+                    kh[d] *= k_inv;
+                }
+            }
+        }
+
+        // 3. Delta-rule + RMSNormGated + SiLU(z) + H_out paralelizado sobre B * Hv cabezas independientes
+        const uint32_t rep = Hv / Hk;
+        const bool fuse_had_out = is_rotated && (had_out_block == Dv);
+        const float eps = m.rms_norm_eps;
+        const uint32_t total_heads = B * Hv;
+
+        pool.dispatch(total_heads, [&](uint32_t tid, uint32_t nt) {
+            const uint32_t idx0 = (total_heads * tid) / nt;
+            const uint32_t idx1 = (total_heads * (tid + 1)) / nt;
+            float kv_mem[256];
+            float delta[256];
+            float o_vec[256];
+
+            for (uint32_t idx = idx0; idx < idx1; ++idx) {
+                const uint32_t b   = idx / Hv;
+                const uint32_t h   = idx % Hv;
+                const uint32_t sid = slot_ids[b];
+                const uint32_t kh_idx = h / rep;
+
+                const float* co = conv_out_b.data() + static_cast<size_t>(b) * conv_dim;
+                const float* qh = co + kh_idx * Dk;
+                const float* kh = co + key_dim + kh_idx * Dk;
+                const float* vh = co + 2 * key_dim + h * Dv;
+                const float* qkvz_t = qkvz_b + static_cast<size_t>(b) * qkvz_stride;
+                const float* zh     = qkvz_t + conv_dim + h * Dv;
+                const float* b_ptr  = gdn.split_qkvz_ab ? (ab_b + static_cast<size_t>(b) * ab_stride) : (qkvz_t + conv_dim + val_dim);
+                const float* a_ptr  = b_ptr + Hv;
+                float* S = gdn.slots[sid].recurrent_state.data() + static_cast<size_t>(h) * Dk * Dv;
+
+                const float beta  = sigmoid_f32(b_ptr[h]);
+                const float decay = std::exp(-std::exp(gdn.A_log[h]) * softplus_f32(a_ptr[h] + gdn.dt_bias[h]));
+
+                std::memset(kv_mem, 0, Dv * sizeof(float));
+                for (uint32_t dk = 0; dk < Dk; ++dk) {
+                    float* s_row = S + dk * Dv;
+                    const float kd = kh[dk];
+                    uint32_t dv = 0;
+#if defined(CODI_ISA_AVX512)
+                    __m512 vdec = _mm512_set1_ps(decay);
+                    __m512 vkd  = _mm512_set1_ps(kd);
+                    for (; dv + 16 <= Dv; dv += 16) {
+                        __m512 s = _mm512_mul_ps(_mm512_loadu_ps(s_row + dv), vdec);
+                        _mm512_storeu_ps(s_row + dv, s);
+                        _mm512_storeu_ps(kv_mem + dv, _mm512_fmadd_ps(s, vkd, _mm512_loadu_ps(kv_mem + dv)));
+                    }
+#elif defined(CODI_ISA_AVX2)
+                    __m256 vdec = _mm256_set1_ps(decay);
+                    __m256 vkd  = _mm256_set1_ps(kd);
+                    for (; dv + 8 <= Dv; dv += 8) {
+                        __m256 s = _mm256_mul_ps(_mm256_loadu_ps(s_row + dv), vdec);
+                        _mm256_storeu_ps(s_row + dv, s);
+                        _mm256_storeu_ps(kv_mem + dv, _mm256_fmadd_ps(s, vkd, _mm256_loadu_ps(kv_mem + dv)));
+                    }
+#endif
+                    for (; dv < Dv; ++dv) {
+                        float s = s_row[dv] * decay;
+                        s_row[dv] = s;
+                        kv_mem[dv] += s * kd;
+                    }
+                }
+
+                for (uint32_t dv = 0; dv < Dv; ++dv) delta[dv] = (vh[dv] - kv_mem[dv]) * beta;
+
+                std::memset(o_vec, 0, Dv * sizeof(float));
+                for (uint32_t dk = 0; dk < Dk; ++dk) {
+                    float* s_row = S + dk * Dv;
+                    const float kd = kh[dk];
+                    const float qd = qh[dk];
+                    uint32_t dv = 0;
+#if defined(CODI_ISA_AVX512)
+                    __m512 vkd = _mm512_set1_ps(kd);
+                    __m512 vqd = _mm512_set1_ps(qd);
+                    for (; dv + 16 <= Dv; dv += 16) {
+                        __m512 s = _mm512_fmadd_ps(vkd, _mm512_loadu_ps(delta + dv), _mm512_loadu_ps(s_row + dv));
+                        _mm512_storeu_ps(s_row + dv, s);
+                        _mm512_storeu_ps(o_vec + dv, _mm512_fmadd_ps(s, vqd, _mm512_loadu_ps(o_vec + dv)));
+                    }
+#elif defined(CODI_ISA_AVX2)
+                    __m256 vkd = _mm256_set1_ps(kd);
+                    __m256 vqd = _mm256_set1_ps(qd);
+                    for (; dv + 8 <= Dv; dv += 8) {
+                        __m256 s = _mm256_fmadd_ps(vkd, _mm256_loadu_ps(delta + dv), _mm256_loadu_ps(s_row + dv));
+                        _mm256_storeu_ps(s_row + dv, s);
+                        _mm256_storeu_ps(o_vec + dv, _mm256_fmadd_ps(s, vqd, _mm256_loadu_ps(o_vec + dv)));
+                    }
+#endif
+                    for (; dv < Dv; ++dv) {
+                        float s = s_row[dv] + kd * delta[dv];
+                        s_row[dv] = s;
+                        o_vec[dv] += s * qd;
+                    }
+                }
+
+                float* out_h = out_b + static_cast<size_t>(b) * val_dim + h * Dv;
+                float sq = dot_f32_f32(o_vec, o_vec, Dv);
+                float rrms = 1.0f / std::sqrt(sq / static_cast<float>(Dv) + eps);
+                for (uint32_t dv = 0; dv < Dv; ++dv) {
+                    out_h[dv] = (o_vec[dv] * rrms * gdn.norm_w[dv]) * silu_f32(zh[dv]);
+                }
+                if (fuse_had_out) {
+                    fwht_inplace_norm(out_h, Dv);
+                }
+            }
+        });
+
+        if (is_rotated && had_out_block > 0 && !fuse_had_out && (val_dim % had_out_block == 0)) {
+            for (uint32_t b = 0; b < B; ++b) {
+                float* ot = out_b + static_cast<size_t>(b) * val_dim;
+                for (uint32_t off = 0; off < val_dim; off += had_out_block) {
+                    fwht_inplace_norm(ot + off, had_out_block);
+                }
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Full-Attention QSA (q/k norm + mRoPE parcial + KV INT8 H_D + decode 2-pass + gate + H_o)
     // -----------------------------------------------------------------------
@@ -3273,7 +3497,8 @@ struct CpuEngine {
         }
     }
 
-    void run_qsa_core_ptrs(AttnLayerCpu& attn, const float* qkvg_ptr, float* out_ptr, int32_t token_pos) {
+    void run_qsa_core_ptrs(AttnLayerCpu& attn, const float* qkvg_ptr, float* out_ptr, int32_t token_pos, uint32_t slot_id = 0) {
+        auto& attn_st = attn.slots[slot_id];
         const auto& m = file.manifest();
         const uint32_t Hq  = m.num_attention_heads;
         const uint32_t Hkv = m.num_key_value_heads;
@@ -3283,6 +3508,9 @@ struct CpuEngine {
         const uint32_t kv_dim = Hkv * Dh;
         const float eps = m.rms_norm_eps;
         const uint32_t pos = static_cast<uint32_t>(token_pos);
+        const uint32_t pfx = static_cast<uint32_t>(slot_prefix_len[slot_id]);
+        const uint32_t wpos = pos - pfx;
+        const uint32_t P_snap = attn.snap_tokens;
 
         // 1. Preparar Q (y gate si attn_output_gate)
         for (uint32_t h = 0; h < Hq; ++h) {
@@ -3298,31 +3526,29 @@ struct CpuEngine {
             }
         }
 
-        // 2. Preparar K y V y escribir en KV-cache en posición `pos`
+        // 2. Preparar K y V y escribir en el sufijo privado del slot en `wpos = pos - pfx`
         float tmp_kv[512];
         for (uint32_t h = 0; h < Hkv; ++h) {
             const float* src_k = qkvg_ptr + q_proj_out + h * Dh;
             const float* src_v = qkvg_ptr + q_proj_out + kv_dim + h * Dh;
 
-            // K: k_norm -> RoPE -> (opcional H_D + INT8)
             rmsnorm_f32(src_k, attn.k_norm_w, tmp_kv, Dh, eps);
             apply_rope_head(tmp_kv, token_pos);
             if (m.kv_int8_hadamard) {
                 fwht_inplace_norm(tmp_kv, Dh);
                 float amax = 0.0f;
                 for (uint32_t d = 0; d < Dh; ++d) amax = std::max(amax, std::fabs(tmp_kv[d]));
-                constexpr float kMinScale = 1.0f / 16384.0f; // 2^-14
+                constexpr float kMinScale = 1.0f / 16384.0f;
                 uint16_t sc_h = f32_to_fp16(std::max(amax / 127.0f, kMinScale));
                 float sc = fp16_to_f32(sc_h);
                 float inv_sc = 1.0f / sc;
-                int8_t* dst_k = &attn.k_cache_i8[(static_cast<size_t>(h) * max_ctx + pos) * Dh];
+                int8_t* dst_k = &attn_st.k_cache_i8[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh];
                 for (uint32_t d = 0; d < Dh; ++d) {
                     int qv = static_cast<int>(std::nearbyint(tmp_kv[d] * inv_sc));
                     dst_k[d] = static_cast<int8_t>(std::clamp(qv, -127, 127));
                 }
-                attn.k_scales[static_cast<size_t>(h) * max_ctx + pos] = sc_h;
+                attn_st.k_scales[static_cast<size_t>(h) * slot_kv_cap + wpos] = sc_h;
 
-                // V: H_D + INT8
                 std::memcpy(tmp_kv, src_v, Dh * sizeof(float));
                 fwht_inplace_norm(tmp_kv, Dh);
                 amax = 0.0f;
@@ -3330,20 +3556,19 @@ struct CpuEngine {
                 sc_h = f32_to_fp16(std::max(amax / 127.0f, kMinScale));
                 sc = fp16_to_f32(sc_h);
                 inv_sc = 1.0f / sc;
-                int8_t* dst_v = &attn.v_cache_i8[(static_cast<size_t>(h) * max_ctx + pos) * Dh];
+                int8_t* dst_v = &attn_st.v_cache_i8[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh];
                 for (uint32_t d = 0; d < Dh; ++d) {
                     int qv = static_cast<int>(std::nearbyint(tmp_kv[d] * inv_sc));
                     dst_v[d] = static_cast<int8_t>(std::clamp(qv, -127, 127));
                 }
-                attn.v_scales[static_cast<size_t>(h) * max_ctx + pos] = sc_h;
+                attn_st.v_scales[static_cast<size_t>(h) * slot_kv_cap + wpos] = sc_h;
             } else {
-                std::memcpy(&attn.k_cache_f32[(static_cast<size_t>(h) * max_ctx + pos) * Dh], tmp_kv, Dh * sizeof(float));
-                std::memcpy(&attn.v_cache_f32[(static_cast<size_t>(h) * max_ctx + pos) * Dh], src_v,  Dh * sizeof(float));
+                std::memcpy(&attn_st.k_cache_f32[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh], tmp_kv, Dh * sizeof(float));
+                std::memcpy(&attn_st.v_cache_f32[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh], src_v,  Dh * sizeof(float));
             }
         }
 
-        // 3. Atención causal sobre T = pos + 1 tokens
-        // Ruta ultra-rápida GQA-grouped + Split-T para kv_int8_hadamard con rep==4 (lee K/V 1x en vez de 4x!)
+        // 3. Atención causal sobre T = pos + 1 tokens (Prefix KV Zero-Copy: [0..pfx) compartido + [pfx..T) privado)
         const uint32_t T = pos + 1;
         const uint32_t rep = Hq / Hkv;
         const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(Dh));
@@ -3360,6 +3585,8 @@ struct CpuEngine {
                     const uint32_t sp  = task % n_splits;
                     const uint32_t t0  = (T * sp) / n_splits;
                     const uint32_t t1  = (T * (sp + 1)) / n_splits;
+                    const uint32_t pfx_end   = std::min(t1, pfx);
+                    const uint32_t sfx_start = std::max(t0, pfx);
                     const uint32_t hq0 = hkv * 4;
 
                     const float* q0 = q_work.data() + (hq0 + 0) * Dh;
@@ -3372,19 +3599,33 @@ struct CpuEngine {
                     float* sc2 = attn_scores.data() + static_cast<size_t>(hq0 + 2) * max_ctx;
                     float* sc3 = attn_scores.data() + static_cast<size_t>(hq0 + 3) * max_ctx;
 
-                    const int8_t* kc   = &attn.k_cache_i8[static_cast<size_t>(hkv) * max_ctx * Dh];
-                    const uint16_t* ks = &attn.k_scales[static_cast<size_t>(hkv) * max_ctx];
-
                     float m0 = -std::numeric_limits<float>::infinity();
                     float m1 = m0, m2 = m0, m3 = m0;
                     float dots[4];
-                    for (uint32_t t = t0; t < t1; ++t) {
-                        dot4_f32_i8(q0, q1, q2, q3, kc + static_cast<size_t>(t) * Dh, Dh, dots);
-                        float mult = fp16_to_f32(ks[t]) * inv_sqrt_d;
-                        float s0 = dots[0] * mult; sc0[t] = s0; if (s0 > m0) m0 = s0;
-                        float s1 = dots[1] * mult; sc1[t] = s1; if (s1 > m1) m1 = s1;
-                        float s2 = dots[2] * mult; sc2[t] = s2; if (s2 > m2) m2 = s2;
-                        float s3 = dots[3] * mult; sc3[t] = s3; if (s3 > m3) m3 = s3;
+                    if (t0 < pfx_end) {
+                        const int8_t* kc_sh   = &attn.snap_k_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                        const uint16_t* ks_sh = &attn.snap_k_scales[static_cast<size_t>(hkv) * P_snap];
+                        for (uint32_t t = t0; t < pfx_end; ++t) {
+                            dot4_f32_i8(q0, q1, q2, q3, kc_sh + static_cast<size_t>(t) * Dh, Dh, dots);
+                            float mult = fp16_to_f32(ks_sh[t]) * inv_sqrt_d;
+                            float s0 = dots[0] * mult; sc0[t] = s0; if (s0 > m0) m0 = s0;
+                            float s1 = dots[1] * mult; sc1[t] = s1; if (s1 > m1) m1 = s1;
+                            float s2 = dots[2] * mult; sc2[t] = s2; if (s2 > m2) m2 = s2;
+                            float s3 = dots[3] * mult; sc3[t] = s3; if (s3 > m3) m3 = s3;
+                        }
+                    }
+                    if (sfx_start < t1) {
+                        const int8_t* kc   = &attn_st.k_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        const uint16_t* ks = &attn_st.k_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                        for (uint32_t t = sfx_start; t < t1; ++t) {
+                            uint32_t ti = t - pfx;
+                            dot4_f32_i8(q0, q1, q2, q3, kc + static_cast<size_t>(ti) * Dh, Dh, dots);
+                            float mult = fp16_to_f32(ks[ti]) * inv_sqrt_d;
+                            float s0 = dots[0] * mult; sc0[t] = s0; if (s0 > m0) m0 = s0;
+                            float s1 = dots[1] * mult; sc1[t] = s1; if (s1 > m1) m1 = s1;
+                            float s2 = dots[2] * mult; sc2[t] = s2; if (s2 > m2) m2 = s2;
+                            float s3 = dots[3] * mult; sc3[t] = s3; if (s3 > m3) m3 = s3;
+                        }
                     }
 
                     float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
@@ -3402,14 +3643,29 @@ struct CpuEngine {
                     float* o3 = attn_part_o.data() + po_base + 3 * Dh;
                     std::memset(o0, 0, 4 * Dh * sizeof(float));
 
-                    const int8_t* vc   = &attn.v_cache_i8[static_cast<size_t>(hkv) * max_ctx * Dh];
-                    const uint16_t* vs = &attn.v_scales[static_cast<size_t>(hkv) * max_ctx];
-                    for (uint32_t t = t0; t < t1; ++t) {
-                        float w0 = sc0[t], w1 = sc1[t], w2 = sc2[t], w3 = sc3[t];
-                        if ((w0 + w1 + w2 + w3) > 0.0f) {
-                            float vsc = fp16_to_f32(vs[t]);
-                            axpy4_i8(o0, o1, o2, o3, vc + static_cast<size_t>(t) * Dh,
-                                     w0 * vsc, w1 * vsc, w2 * vsc, w3 * vsc, Dh);
+                    if (t0 < pfx_end) {
+                        const int8_t* vc_sh   = &attn.snap_v_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                        const uint16_t* vs_sh = &attn.snap_v_scales[static_cast<size_t>(hkv) * P_snap];
+                        for (uint32_t t = t0; t < pfx_end; ++t) {
+                            float w0 = sc0[t], w1 = sc1[t], w2 = sc2[t], w3 = sc3[t];
+                            if ((w0 + w1 + w2 + w3) > 0.0f) {
+                                float vsc = fp16_to_f32(vs_sh[t]);
+                                axpy4_i8(o0, o1, o2, o3, vc_sh + static_cast<size_t>(t) * Dh,
+                                         w0 * vsc, w1 * vsc, w2 * vsc, w3 * vsc, Dh);
+                            }
+                        }
+                    }
+                    if (sfx_start < t1) {
+                        const int8_t* vc   = &attn_st.v_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        const uint16_t* vs = &attn_st.v_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                        for (uint32_t t = sfx_start; t < t1; ++t) {
+                            float w0 = sc0[t], w1 = sc1[t], w2 = sc2[t], w3 = sc3[t];
+                            if ((w0 + w1 + w2 + w3) > 0.0f) {
+                                uint32_t ti = t - pfx;
+                                float vsc = fp16_to_f32(vs[ti]);
+                                axpy4_i8(o0, o1, o2, o3, vc + static_cast<size_t>(ti) * Dh,
+                                         w0 * vsc, w1 * vsc, w2 * vsc, w3 * vsc, Dh);
+                            }
                         }
                     }
 
@@ -3420,7 +3676,6 @@ struct CpuEngine {
                 }
             });
 
-            // Reducción FlashDecoding sobre n_splits + H_D + gate + H_o
             for (uint32_t hq = 0; hq < Hq; ++hq) {
                 float m_glob = -std::numeric_limits<float>::infinity();
                 for (uint32_t sp = 0; sp < n_splits; ++sp) {
@@ -3455,6 +3710,7 @@ struct CpuEngine {
         pool.dispatch(Hq, [&](uint32_t tid, uint32_t nt) {
             const uint32_t h0 = (Hq * tid) / nt;
             const uint32_t h1 = (Hq * (tid + 1)) / nt;
+            const uint32_t pfx_end = std::min(T, pfx);
             for (uint32_t hq = h0; hq < h1; ++hq) {
                 const uint32_t hkv = hq / rep;
                 const float* qh    = q_work.data() + hq * Dh;
@@ -3464,10 +3720,20 @@ struct CpuEngine {
 
                 float max_s = -std::numeric_limits<float>::infinity();
                 if (m.kv_int8_hadamard) {
-                    const int8_t* kc   = &attn.k_cache_i8[static_cast<size_t>(hkv) * max_ctx * Dh];
-                    const uint16_t* ks = &attn.k_scales[static_cast<size_t>(hkv) * max_ctx];
-                    for (uint32_t t = 0; t < T; ++t) {
-                        float s = dot_f32_i8(qh, kc + static_cast<size_t>(t) * Dh, Dh) * fp16_to_f32(ks[t]) * inv_sqrt_d;
+                    if (pfx_end > 0) {
+                        const int8_t* kc_sh   = &attn.snap_k_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                        const uint16_t* ks_sh = &attn.snap_k_scales[static_cast<size_t>(hkv) * P_snap];
+                        for (uint32_t t = 0; t < pfx_end; ++t) {
+                            float s = dot_f32_i8(qh, kc_sh + static_cast<size_t>(t) * Dh, Dh) * fp16_to_f32(ks_sh[t]) * inv_sqrt_d;
+                            scores[t] = s;
+                            if (s > max_s) max_s = s;
+                        }
+                    }
+                    const int8_t* kc   = &attn_st.k_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                    const uint16_t* ks = &attn_st.k_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                    for (uint32_t t = pfx_end; t < T; ++t) {
+                        uint32_t ti = t - pfx;
+                        float s = dot_f32_i8(qh, kc + static_cast<size_t>(ti) * Dh, Dh) * fp16_to_f32(ks[ti]) * inv_sqrt_d;
                         scores[t] = s;
                         if (s > max_s) max_s = s;
                     }
@@ -3478,19 +3744,36 @@ struct CpuEngine {
                         sum_e += e;
                     }
                     const float inv_sum = 1.0f / sum_e;
-                    const int8_t* vc   = &attn.v_cache_i8[static_cast<size_t>(hkv) * max_ctx * Dh];
-                    const uint16_t* vs = &attn.v_scales[static_cast<size_t>(hkv) * max_ctx];
-                    for (uint32_t t = 0; t < T; ++t) {
+                    if (pfx_end > 0) {
+                        const int8_t* vc_sh   = &attn.snap_v_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                        const uint16_t* vs_sh = &attn.snap_v_scales[static_cast<size_t>(hkv) * P_snap];
+                        for (uint32_t t = 0; t < pfx_end; ++t) {
+                            float p = scores[t] * inv_sum;
+                            if (p > 0.0f) axpy_i8(out_h, vc_sh + static_cast<size_t>(t) * Dh, p * fp16_to_f32(vs_sh[t]), Dh);
+                        }
+                    }
+                    const int8_t* vc   = &attn_st.v_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                    const uint16_t* vs = &attn_st.v_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                    for (uint32_t t = pfx_end; t < T; ++t) {
                         float p = scores[t] * inv_sum;
                         if (p > 0.0f) {
-                            axpy_i8(out_h, vc + static_cast<size_t>(t) * Dh, p * fp16_to_f32(vs[t]), Dh);
+                            uint32_t ti = t - pfx;
+                            axpy_i8(out_h, vc + static_cast<size_t>(ti) * Dh, p * fp16_to_f32(vs[ti]), Dh);
                         }
                     }
                     fwht_inplace_norm(out_h, Dh);
                 } else {
-                    const float* kc = &attn.k_cache_f32[static_cast<size_t>(hkv) * max_ctx * Dh];
-                    for (uint32_t t = 0; t < T; ++t) {
-                        float s = dot_f32_f32(qh, kc + static_cast<size_t>(t) * Dh, Dh) * inv_sqrt_d;
+                    if (pfx_end > 0) {
+                        const float* kc_sh = &attn.snap_k_f32[static_cast<size_t>(hkv) * P_snap * Dh];
+                        for (uint32_t t = 0; t < pfx_end; ++t) {
+                            float s = dot_f32_f32(qh, kc_sh + static_cast<size_t>(t) * Dh, Dh) * inv_sqrt_d;
+                            scores[t] = s;
+                            if (s > max_s) max_s = s;
+                        }
+                    }
+                    const float* kc = &attn_st.k_cache_f32[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                    for (uint32_t t = pfx_end; t < T; ++t) {
+                        float s = dot_f32_f32(qh, kc + static_cast<size_t>(t - pfx) * Dh, Dh) * inv_sqrt_d;
                         scores[t] = s;
                         if (s > max_s) max_s = s;
                     }
@@ -3501,12 +3784,17 @@ struct CpuEngine {
                         sum_e += e;
                     }
                     const float inv_sum = 1.0f / sum_e;
-                    const float* vc = &attn.v_cache_f32[static_cast<size_t>(hkv) * max_ctx * Dh];
-                    for (uint32_t t = 0; t < T; ++t) {
-                        float p = scores[t] * inv_sum;
-                        if (p > 0.0f) {
-                            axpy_f32(out_h, vc + static_cast<size_t>(t) * Dh, p, Dh);
+                    if (pfx_end > 0) {
+                        const float* vc_sh = &attn.snap_v_f32[static_cast<size_t>(hkv) * P_snap * Dh];
+                        for (uint32_t t = 0; t < pfx_end; ++t) {
+                            float p = scores[t] * inv_sum;
+                            if (p > 0.0f) axpy_f32(out_h, vc_sh + static_cast<size_t>(t) * Dh, p, Dh);
                         }
+                    }
+                    const float* vc = &attn_st.v_cache_f32[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                    for (uint32_t t = pfx_end; t < T; ++t) {
+                        float p = scores[t] * inv_sum;
+                        if (p > 0.0f) axpy_f32(out_h, vc + static_cast<size_t>(t - pfx) * Dh, p, Dh);
                     }
                 }
 
@@ -3530,13 +3818,14 @@ struct CpuEngine {
         }
     }
 
-    void run_qsa_core(AttnLayerCpu& attn) {
-        run_qsa_core_ptrs(attn, proj_buf.data(), attn_out.data(), cur_pos);
+    void run_qsa_core(AttnLayerCpu& attn, uint32_t slot_id = 0) {
+        run_qsa_core_ptrs(attn, proj_buf.data(), attn_out.data(), slot_cur_pos[slot_id], slot_id);
     }
 
     // QSA batcheado FlashAttention-tiled sobre M tokens: lee K/V-cache 1x en vez de Mx!
     void run_qsa_core_batch(AttnLayerCpu& attn, const float* qkvg_b, uint32_t qkvg_stride,
-                            float* out_b, uint32_t M, int32_t start_pos) {
+                            float* out_b, uint32_t M, int32_t start_pos, uint32_t slot_id = 0) {
+        auto& attn_st = attn.slots[slot_id];
         const auto& m = file.manifest();
         const uint32_t Hq  = m.num_attention_heads;
         const uint32_t Hkv = m.num_key_value_heads;
@@ -3546,12 +3835,14 @@ struct CpuEngine {
         const uint32_t kv_dim = Hkv * Dh;
         const float eps = m.rms_norm_eps;
 
-        // 1. Preparar Q, gate, K y V para todos los M tokens y escribir KV-cache en [start_pos .. start_pos + M - 1]
+        // 1. Preparar Q, gate, K y V para todos los M tokens y escribir en el sufijo privado del slot
+        const uint32_t pfx = static_cast<uint32_t>(slot_prefix_len[slot_id]);
+        const uint32_t P_snap = attn.snap_tokens;
         float tmp_kv[512];
         for (uint32_t mt = 0; mt < M; ++mt) {
             const float* qkvg_ptr = qkvg_b + static_cast<size_t>(mt) * qkvg_stride;
             const int32_t tpos    = start_pos + static_cast<int32_t>(mt);
-            const uint32_t pos    = static_cast<uint32_t>(tpos);
+            const uint32_t wpos   = static_cast<uint32_t>(tpos) - pfx;
             float* qw_t = q_work_b.data() + static_cast<size_t>(mt) * q_dim;
             float* gb_t = gate_buf_b.data() + static_cast<size_t>(mt) * q_dim;
 
@@ -3575,11 +3866,11 @@ struct CpuEngine {
                     constexpr float kMinScale = 1.0f / 16384.0f;
                     uint16_t sc_h = f32_to_fp16(std::max(amax / 127.0f, kMinScale));
                     float inv_sc = 1.0f / fp16_to_f32(sc_h);
-                    int8_t* dst_k = &attn.k_cache_i8[(static_cast<size_t>(h) * max_ctx + pos) * Dh];
+                    int8_t* dst_k = &attn_st.k_cache_i8[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh];
                     for (uint32_t d = 0; d < Dh; ++d) {
                         dst_k[d] = static_cast<int8_t>(std::clamp(static_cast<int>(std::nearbyint(tmp_kv[d] * inv_sc)), -127, 127));
                     }
-                    attn.k_scales[static_cast<size_t>(h) * max_ctx + pos] = sc_h;
+                    attn_st.k_scales[static_cast<size_t>(h) * slot_kv_cap + wpos] = sc_h;
 
                     std::memcpy(tmp_kv, src_v, Dh * sizeof(float));
                     fwht_inplace_norm(tmp_kv, Dh);
@@ -3587,19 +3878,19 @@ struct CpuEngine {
                     for (uint32_t d = 0; d < Dh; ++d) amax = std::max(amax, std::fabs(tmp_kv[d]));
                     sc_h = f32_to_fp16(std::max(amax / 127.0f, kMinScale));
                     inv_sc = 1.0f / fp16_to_f32(sc_h);
-                    int8_t* dst_v = &attn.v_cache_i8[(static_cast<size_t>(h) * max_ctx + pos) * Dh];
+                    int8_t* dst_v = &attn_st.v_cache_i8[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh];
                     for (uint32_t d = 0; d < Dh; ++d) {
                         dst_v[d] = static_cast<int8_t>(std::clamp(static_cast<int>(std::nearbyint(tmp_kv[d] * inv_sc)), -127, 127));
                     }
-                    attn.v_scales[static_cast<size_t>(h) * max_ctx + pos] = sc_h;
+                    attn_st.v_scales[static_cast<size_t>(h) * slot_kv_cap + wpos] = sc_h;
                 } else {
-                    std::memcpy(&attn.k_cache_f32[(static_cast<size_t>(h) * max_ctx + pos) * Dh], tmp_kv, Dh * sizeof(float));
-                    std::memcpy(&attn.v_cache_f32[(static_cast<size_t>(h) * max_ctx + pos) * Dh], src_v,  Dh * sizeof(float));
+                    std::memcpy(&attn_st.k_cache_f32[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh], tmp_kv, Dh * sizeof(float));
+                    std::memcpy(&attn_st.v_cache_f32[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh], src_v,  Dh * sizeof(float));
                 }
             }
         }
 
-        // 2. Atención FlashAttention-tiled paralelizada sobre Hq=16 cabezas (comparte cada K/V con los M tokens!)
+        // 2. Atención FlashAttention-tiled paralelizada sobre Hq=16 cabezas (Prefix KV Zero-Copy!)
         const uint32_t T_total = static_cast<uint32_t>(start_pos) + M;
         const uint32_t rep = Hq / Hkv;
         const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(Dh));
@@ -3625,12 +3916,19 @@ struct CpuEngine {
                 }
                 std::fill(acc_buf.begin(), acc_buf.end(), 0.0f);
 
-                const int8_t* kc_i8   = m.kv_int8_hadamard ? &attn.k_cache_i8[static_cast<size_t>(hkv) * max_ctx * Dh] : nullptr;
-                const uint16_t* ks_16 = m.kv_int8_hadamard ? &attn.k_scales[static_cast<size_t>(hkv) * max_ctx] : nullptr;
-                const int8_t* vc_i8   = m.kv_int8_hadamard ? &attn.v_cache_i8[static_cast<size_t>(hkv) * max_ctx * Dh] : nullptr;
-                const uint16_t* vs_16 = m.kv_int8_hadamard ? &attn.v_scales[static_cast<size_t>(hkv) * max_ctx] : nullptr;
-                const float* kc_f32   = m.kv_int8_hadamard ? nullptr : &attn.k_cache_f32[static_cast<size_t>(hkv) * max_ctx * Dh];
-                const float* vc_f32   = m.kv_int8_hadamard ? nullptr : &attn.v_cache_f32[static_cast<size_t>(hkv) * max_ctx * Dh];
+                const int8_t* sh_kc_i8   = (m.kv_int8_hadamard && P_snap > 0) ? &attn.snap_k_i8[static_cast<size_t>(hkv) * P_snap * Dh] : nullptr;
+                const uint16_t* sh_ks_16 = (m.kv_int8_hadamard && P_snap > 0) ? &attn.snap_k_scales[static_cast<size_t>(hkv) * P_snap] : nullptr;
+                const int8_t* sh_vc_i8   = (m.kv_int8_hadamard && P_snap > 0) ? &attn.snap_v_i8[static_cast<size_t>(hkv) * P_snap * Dh] : nullptr;
+                const uint16_t* sh_vs_16 = (m.kv_int8_hadamard && P_snap > 0) ? &attn.snap_v_scales[static_cast<size_t>(hkv) * P_snap] : nullptr;
+                const float* sh_kc_f32   = (!m.kv_int8_hadamard && P_snap > 0) ? &attn.snap_k_f32[static_cast<size_t>(hkv) * P_snap * Dh] : nullptr;
+                const float* sh_vc_f32   = (!m.kv_int8_hadamard && P_snap > 0) ? &attn.snap_v_f32[static_cast<size_t>(hkv) * P_snap * Dh] : nullptr;
+
+                const int8_t* kc_i8   = m.kv_int8_hadamard ? &attn_st.k_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh] : nullptr;
+                const uint16_t* ks_16 = m.kv_int8_hadamard ? &attn_st.k_scales[static_cast<size_t>(hkv) * slot_kv_cap] : nullptr;
+                const int8_t* vc_i8   = m.kv_int8_hadamard ? &attn_st.v_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh] : nullptr;
+                const uint16_t* vs_16 = m.kv_int8_hadamard ? &attn_st.v_scales[static_cast<size_t>(hkv) * slot_kv_cap] : nullptr;
+                const float* kc_f32   = m.kv_int8_hadamard ? nullptr : &attn_st.k_cache_f32[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                const float* vc_f32   = m.kv_int8_hadamard ? nullptr : &attn_st.v_cache_f32[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
 
                 for (uint32_t t0 = 0; t0 < T_total; t0 += kTileT) {
                     const uint32_t t1 = std::min(t0 + kTileT, T_total);
@@ -3642,9 +3940,11 @@ struct CpuEngine {
                     // Pass 1 del tile: cargar K[t] UNA sola vez para los M tokens!
                     for (uint32_t dt = 0; dt < tlen; ++dt) {
                         const uint32_t t = t0 + dt;
+                        const bool use_sh = (t < pfx);
+                        const uint32_t ti = use_sh ? t : (t - pfx);
                         if (m.kv_int8_hadamard) {
-                            const int8_t* kt = kc_i8 + static_cast<size_t>(t) * Dh;
-                            const float mult = fp16_to_f32(ks_16[t]) * inv_sqrt_d;
+                            const int8_t* kt = (use_sh ? sh_kc_i8 : kc_i8) + static_cast<size_t>(ti) * Dh;
+                            const float mult = fp16_to_f32((use_sh ? sh_ks_16 : ks_16)[ti]) * inv_sqrt_d;
                             uint32_t mt = 0;
                             for (; mt + 4 <= M; mt += 4) {
                                 float d4[4];
@@ -3670,7 +3970,7 @@ struct CpuEngine {
                                 }
                             }
                         } else {
-                            const float* kt = kc_f32 + static_cast<size_t>(t) * Dh;
+                            const float* kt = (use_sh ? sh_kc_f32 : kc_f32) + static_cast<size_t>(ti) * Dh;
                             for (uint32_t mt = 0; mt < M; ++mt) {
                                 if (t <= static_cast<uint32_t>(start_pos) + mt) {
                                     float s = dot_f32_f32(q_ptrs[mt], kt, Dh) * inv_sqrt_d;
@@ -3715,9 +4015,11 @@ struct CpuEngine {
                     // Pass 2 del tile: cargar V[t] UNA sola vez para los M tokens!
                     for (uint32_t dt = 0; dt < tlen; ++dt) {
                         const uint32_t t = t0 + dt;
+                        const bool use_sh = (t < pfx);
+                        const uint32_t ti = use_sh ? t : (t - pfx);
                         if (m.kv_int8_hadamard) {
-                            const int8_t* vt = vc_i8 + static_cast<size_t>(t) * Dh;
-                            const float vsc  = fp16_to_f32(vs_16[t]);
+                            const int8_t* vt = (use_sh ? sh_vc_i8 : vc_i8) + static_cast<size_t>(ti) * Dh;
+                            const float vsc  = fp16_to_f32((use_sh ? sh_vs_16 : vs_16)[ti]);
                             uint32_t mt = 0;
                             for (; mt + 4 <= M; mt += 4) {
                                 float w0 = scores_tile[static_cast<size_t>(mt + 0) * kTileT + dt];
@@ -3737,7 +4039,7 @@ struct CpuEngine {
                                 if (w > 0.0f) axpy_i8(acc_buf.data() + static_cast<size_t>(mt) * Dh, vt, w * vsc, Dh);
                             }
                         } else {
-                            const float* vt = vc_f32 + static_cast<size_t>(t) * Dh;
+                            const float* vt = (use_sh ? sh_vc_f32 : vc_f32) + static_cast<size_t>(ti) * Dh;
                             for (uint32_t mt = 0; mt < M; ++mt) {
                                 float w = scores_tile[static_cast<size_t>(mt) * kTileT + dt];
                                 if (w > 0.0f) axpy_f32(acc_buf.data() + static_cast<size_t>(mt) * Dh, vt, w, Dh);
@@ -3765,6 +4067,300 @@ struct CpuEngine {
         if (is_rotated && had_o_block > 0 && !fuse_had_o && (q_dim % had_o_block == 0)) {
             for (uint32_t mt = 0; mt < M; ++mt) {
                 float* ot = out_b + static_cast<size_t>(mt) * q_dim;
+                for (uint32_t off = 0; off < q_dim; off += had_o_block) {
+                    fwht_inplace_norm(ot + off, had_o_block);
+                }
+            }
+        }
+    }
+
+    // QSA Multi-Slot: actualiza KV-cache y calcula atención para B slots independientes en paralelo!
+    void run_qsa_core_multislot(AttnLayerCpu& attn, const float* qkvg_b, uint32_t qkvg_stride,
+                                float* out_b, const uint32_t* slot_ids, uint32_t B) {
+        const auto& m = file.manifest();
+        const uint32_t Hq  = m.num_attention_heads;
+        const uint32_t Hkv = m.num_key_value_heads;
+        const uint32_t Dh  = m.head_dim;
+        const uint32_t q_dim = Hq * Dh;
+        const uint32_t q_proj_out = (m.attn_output_gate ? 2u : 1u) * q_dim;
+        const uint32_t kv_dim = Hkv * Dh;
+        const float eps = m.rms_norm_eps;
+
+        // 1. Preparar Q, gate, K, V y escribir en el sufijo privado de cada slot en paralelo
+        const uint32_t P_snap = attn.snap_tokens;
+        pool.dispatch(B, [&](uint32_t tid, uint32_t nt) {
+            float tmp_kv[512];
+            for (uint32_t b = tid; b < B; b += nt) {
+                const uint32_t sid = slot_ids[b];
+                auto& attn_st = attn.slots[sid];
+                const int32_t tpos  = slot_cur_pos[sid];
+                const uint32_t pfx  = static_cast<uint32_t>(slot_prefix_len[sid]);
+                const uint32_t wpos = static_cast<uint32_t>(tpos) - pfx;
+                const float* qkvg_ptr = qkvg_b + static_cast<size_t>(b) * qkvg_stride;
+                float* qw_t = q_work_b.data() + static_cast<size_t>(b) * q_dim;
+                float* gb_t = gate_buf_b.data() + static_cast<size_t>(b) * q_dim;
+
+                for (uint32_t h = 0; h < Hq; ++h) {
+                    const float* src_q = qkvg_ptr + h * (m.attn_output_gate ? 2u * Dh : Dh);
+                    float* dst_q = qw_t + h * Dh;
+                    rmsnorm_f32(src_q, attn.q_norm_w, dst_q, Dh, eps);
+                    apply_rope_head(dst_q, tpos);
+                    if (m.kv_int8_hadamard) fwht_inplace_norm(dst_q, Dh);
+                    if (m.attn_output_gate) std::memcpy(gb_t + h * Dh, src_q + Dh, Dh * sizeof(float));
+                }
+                for (uint32_t h = 0; h < Hkv; ++h) {
+                    const float* src_k = qkvg_ptr + q_proj_out + h * Dh;
+                    const float* src_v = qkvg_ptr + q_proj_out + kv_dim + h * Dh;
+                    rmsnorm_f32(src_k, attn.k_norm_w, tmp_kv, Dh, eps);
+                    apply_rope_head(tmp_kv, tpos);
+                    if (m.kv_int8_hadamard) {
+                        fwht_inplace_norm(tmp_kv, Dh);
+                        float amax = 0.0f;
+                        for (uint32_t d = 0; d < Dh; ++d) amax = std::max(amax, std::fabs(tmp_kv[d]));
+                        constexpr float kMinScale = 1.0f / 16384.0f;
+                        uint16_t sc_h = f32_to_fp16(std::max(amax / 127.0f, kMinScale));
+                        float inv_sc = 1.0f / fp16_to_f32(sc_h);
+                        int8_t* dst_k = &attn_st.k_cache_i8[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh];
+                        for (uint32_t d = 0; d < Dh; ++d) {
+                            dst_k[d] = static_cast<int8_t>(std::clamp(static_cast<int>(std::nearbyint(tmp_kv[d] * inv_sc)), -127, 127));
+                        }
+                        attn_st.k_scales[static_cast<size_t>(h) * slot_kv_cap + wpos] = sc_h;
+
+                        std::memcpy(tmp_kv, src_v, Dh * sizeof(float));
+                        fwht_inplace_norm(tmp_kv, Dh);
+                        amax = 0.0f;
+                        for (uint32_t d = 0; d < Dh; ++d) amax = std::max(amax, std::fabs(tmp_kv[d]));
+                        sc_h = f32_to_fp16(std::max(amax / 127.0f, kMinScale));
+                        inv_sc = 1.0f / fp16_to_f32(sc_h);
+                        int8_t* dst_v = &attn_st.v_cache_i8[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh];
+                        for (uint32_t d = 0; d < Dh; ++d) {
+                            dst_v[d] = static_cast<int8_t>(std::clamp(static_cast<int>(std::nearbyint(tmp_kv[d] * inv_sc)), -127, 127));
+                        }
+                        attn_st.v_scales[static_cast<size_t>(h) * slot_kv_cap + wpos] = sc_h;
+                    } else {
+                        std::memcpy(&attn_st.k_cache_f32[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh], tmp_kv, Dh * sizeof(float));
+                        std::memcpy(&attn_st.v_cache_f32[(static_cast<size_t>(h) * slot_kv_cap + wpos) * Dh], src_v,  Dh * sizeof(float));
+                    }
+                }
+            }
+        });
+
+        // 2. Atención paralelizada sobre (B * Hkv) con Prefix KV Zero-Copy (2 loops sin branches!)
+        const uint32_t rep = Hq / Hkv;
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(Dh));
+        const bool fuse_had_o = is_rotated && (had_o_block == Dh);
+
+        if (m.kv_int8_hadamard && rep == 4) {
+            const uint32_t total_tasks = B * Hkv;
+            pool.dispatch(total_tasks, [&](uint32_t tid, uint32_t nt) {
+                std::vector<float> sc_buf;
+                for (uint32_t task = tid; task < total_tasks; task += nt) {
+                    const uint32_t b   = task / Hkv;
+                    const uint32_t hkv = task % Hkv;
+                    const uint32_t sid = slot_ids[b];
+                    const auto& attn_st = attn.slots[sid];
+                    const uint32_t T = static_cast<uint32_t>(slot_cur_pos[sid]) + 1;
+                    const uint32_t pfx = static_cast<uint32_t>(slot_prefix_len[sid]);
+                    const uint32_t pfx_end = std::min(T, pfx);
+                    const uint32_t hq0 = hkv * 4;
+
+                    if (sc_buf.size() < 4 * static_cast<size_t>(T)) sc_buf.resize(4 * static_cast<size_t>(T));
+                    float* sc0 = sc_buf.data() + 0 * T;
+                    float* sc1 = sc_buf.data() + 1 * T;
+                    float* sc2 = sc_buf.data() + 2 * T;
+                    float* sc3 = sc_buf.data() + 3 * T;
+
+                    const float* qw_t = q_work_b.data() + static_cast<size_t>(b) * q_dim;
+                    const float* q0 = qw_t + (hq0 + 0) * Dh;
+                    const float* q1 = qw_t + (hq0 + 1) * Dh;
+                    const float* q2 = qw_t + (hq0 + 2) * Dh;
+                    const float* q3 = qw_t + (hq0 + 3) * Dh;
+
+                    float m0 = -std::numeric_limits<float>::infinity();
+                    float m1 = m0, m2 = m0, m3 = m0;
+                    float dots[4];
+                    if (pfx_end > 0) {
+                        const int8_t* kc_sh   = &attn.snap_k_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                        const uint16_t* ks_sh = &attn.snap_k_scales[static_cast<size_t>(hkv) * P_snap];
+                        for (uint32_t t = 0; t < pfx_end; ++t) {
+                            dot4_f32_i8(q0, q1, q2, q3, kc_sh + static_cast<size_t>(t) * Dh, Dh, dots);
+                            float mult = fp16_to_f32(ks_sh[t]) * inv_sqrt_d;
+                            float s0 = dots[0] * mult; sc0[t] = s0; if (s0 > m0) m0 = s0;
+                            float s1 = dots[1] * mult; sc1[t] = s1; if (s1 > m1) m1 = s1;
+                            float s2 = dots[2] * mult; sc2[t] = s2; if (s2 > m2) m2 = s2;
+                            float s3 = dots[3] * mult; sc3[t] = s3; if (s3 > m3) m3 = s3;
+                        }
+                    }
+                    {
+                        const int8_t* kc   = &attn_st.k_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        const uint16_t* ks = &attn_st.k_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                        for (uint32_t t = pfx_end; t < T; ++t) {
+                            uint32_t ti = t - pfx;
+                            dot4_f32_i8(q0, q1, q2, q3, kc + static_cast<size_t>(ti) * Dh, Dh, dots);
+                            float mult = fp16_to_f32(ks[ti]) * inv_sqrt_d;
+                            float s0 = dots[0] * mult; sc0[t] = s0; if (s0 > m0) m0 = s0;
+                            float s1 = dots[1] * mult; sc1[t] = s1; if (s1 > m1) m1 = s1;
+                            float s2 = dots[2] * mult; sc2[t] = s2; if (s2 > m2) m2 = s2;
+                            float s3 = dots[3] * mult; sc3[t] = s3; if (s3 > m3) m3 = s3;
+                        }
+                    }
+
+                    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+                    for (uint32_t t = 0; t < T; ++t) {
+                        float e0 = std::exp(sc0[t] - m0); sc0[t] = e0; l0 += e0;
+                        float e1 = std::exp(sc1[t] - m1); sc1[t] = e1; l1 += e1;
+                        float e2 = std::exp(sc2[t] - m2); sc2[t] = e2; l2 += e2;
+                        float e3 = std::exp(sc3[t] - m3); sc3[t] = e3; l3 += e3;
+                    }
+
+                    float* ob = out_b + static_cast<size_t>(b) * q_dim + hq0 * Dh;
+                    float* o0 = ob + 0 * Dh;
+                    float* o1 = ob + 1 * Dh;
+                    float* o2 = ob + 2 * Dh;
+                    float* o3 = ob + 3 * Dh;
+                    std::memset(o0, 0, 4 * Dh * sizeof(float));
+
+                    if (pfx_end > 0) {
+                        const int8_t* vc_sh   = &attn.snap_v_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                        const uint16_t* vs_sh = &attn.snap_v_scales[static_cast<size_t>(hkv) * P_snap];
+                        for (uint32_t t = 0; t < pfx_end; ++t) {
+                            float w0 = sc0[t], w1 = sc1[t], w2 = sc2[t], w3 = sc3[t];
+                            if ((w0 + w1 + w2 + w3) > 0.0f) {
+                                float vsc = fp16_to_f32(vs_sh[t]);
+                                axpy4_i8(o0, o1, o2, o3, vc_sh + static_cast<size_t>(t) * Dh,
+                                         w0 * vsc, w1 * vsc, w2 * vsc, w3 * vsc, Dh);
+                            }
+                        }
+                    }
+                    {
+                        const int8_t* vc   = &attn_st.v_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        const uint16_t* vs = &attn_st.v_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                        for (uint32_t t = pfx_end; t < T; ++t) {
+                            float w0 = sc0[t], w1 = sc1[t], w2 = sc2[t], w3 = sc3[t];
+                            if ((w0 + w1 + w2 + w3) > 0.0f) {
+                                uint32_t ti = t - pfx;
+                                float vsc = fp16_to_f32(vs[ti]);
+                                axpy4_i8(o0, o1, o2, o3, vc + static_cast<size_t>(ti) * Dh,
+                                         w0 * vsc, w1 * vsc, w2 * vsc, w3 * vsc, Dh);
+                            }
+                        }
+                    }
+
+                    const float inv_l[4] = {1.0f / l0, 1.0f / l1, 1.0f / l2, 1.0f / l3};
+                    for (uint32_t u = 0; u < 4; ++u) {
+                        float* out_h = ob + u * Dh;
+                        for (uint32_t d = 0; d < Dh; ++d) out_h[d] *= inv_l[u];
+                        fwht_inplace_norm(out_h, Dh);
+                        if (m.attn_output_gate) {
+                            const float* gh = gate_buf_b.data() + static_cast<size_t>(b) * q_dim + (hq0 + u) * Dh;
+                            for (uint32_t d = 0; d < Dh; ++d) out_h[d] *= sigmoid_f32(gh[d]);
+                        }
+                        if (fuse_had_o) fwht_inplace_norm(out_h, Dh);
+                    }
+                }
+            });
+        } else {
+            const uint32_t total_tasks = B * Hq;
+            pool.dispatch(total_tasks, [&](uint32_t tid, uint32_t nt) {
+                std::vector<float> scores;
+                for (uint32_t task = tid; task < total_tasks; task += nt) {
+                    const uint32_t b   = task / Hq;
+                    const uint32_t hq  = task % Hq;
+                    const uint32_t hkv = hq / rep;
+                    const uint32_t sid = slot_ids[b];
+                    const auto& attn_st = attn.slots[sid];
+                    const uint32_t T = static_cast<uint32_t>(slot_cur_pos[sid]) + 1;
+                    const uint32_t pfx = static_cast<uint32_t>(slot_prefix_len[sid]);
+                    const uint32_t pfx_end = std::min(T, pfx);
+                    if (scores.size() < T) scores.resize(T);
+
+                    const float* qh = q_work_b.data() + static_cast<size_t>(b) * q_dim + hq * Dh;
+                    float* out_h = out_b + static_cast<size_t>(b) * q_dim + hq * Dh;
+                    std::memset(out_h, 0, Dh * sizeof(float));
+
+                    float max_s = -std::numeric_limits<float>::infinity();
+                    if (m.kv_int8_hadamard) {
+                        if (pfx_end > 0) {
+                            const int8_t* kc_sh   = &attn.snap_k_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                            const uint16_t* ks_sh = &attn.snap_k_scales[static_cast<size_t>(hkv) * P_snap];
+                            for (uint32_t t = 0; t < pfx_end; ++t) {
+                                float s = dot_f32_i8(qh, kc_sh + static_cast<size_t>(t) * Dh, Dh) * fp16_to_f32(ks_sh[t]) * inv_sqrt_d;
+                                scores[t] = s;
+                                if (s > max_s) max_s = s;
+                            }
+                        }
+                        const int8_t* kc   = &attn_st.k_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        const uint16_t* ks = &attn_st.k_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                        for (uint32_t t = pfx_end; t < T; ++t) {
+                            uint32_t ti = t - pfx;
+                            float s = dot_f32_i8(qh, kc + static_cast<size_t>(ti) * Dh, Dh) * fp16_to_f32(ks[ti]) * inv_sqrt_d;
+                            scores[t] = s;
+                            if (s > max_s) max_s = s;
+                        }
+                        float sum_e = 0.0f;
+                        for (uint32_t t = 0; t < T; ++t) { float e = std::exp(scores[t] - max_s); scores[t] = e; sum_e += e; }
+                        const float inv_sum = 1.0f / sum_e;
+                        if (pfx_end > 0) {
+                            const int8_t* vc_sh   = &attn.snap_v_i8[static_cast<size_t>(hkv) * P_snap * Dh];
+                            const uint16_t* vs_sh = &attn.snap_v_scales[static_cast<size_t>(hkv) * P_snap];
+                            for (uint32_t t = 0; t < pfx_end; ++t) {
+                                float p = scores[t] * inv_sum;
+                                if (p > 0.0f) axpy_i8(out_h, vc_sh + static_cast<size_t>(t) * Dh, p * fp16_to_f32(vs_sh[t]), Dh);
+                            }
+                        }
+                        const int8_t* vc   = &attn_st.v_cache_i8[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        const uint16_t* vs = &attn_st.v_scales[static_cast<size_t>(hkv) * slot_kv_cap];
+                        for (uint32_t t = pfx_end; t < T; ++t) {
+                            float p = scores[t] * inv_sum;
+                            if (p > 0.0f) {
+                                uint32_t ti = t - pfx;
+                                axpy_i8(out_h, vc + static_cast<size_t>(ti) * Dh, p * fp16_to_f32(vs[ti]), Dh);
+                            }
+                        }
+                        fwht_inplace_norm(out_h, Dh);
+                    } else {
+                        if (pfx_end > 0) {
+                            const float* kc_sh = &attn.snap_k_f32[static_cast<size_t>(hkv) * P_snap * Dh];
+                            for (uint32_t t = 0; t < pfx_end; ++t) {
+                                float s = dot_f32_f32(qh, kc_sh + static_cast<size_t>(t) * Dh, Dh) * inv_sqrt_d;
+                                scores[t] = s;
+                                if (s > max_s) max_s = s;
+                            }
+                        }
+                        const float* kc = &attn_st.k_cache_f32[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        for (uint32_t t = pfx_end; t < T; ++t) {
+                            float s = dot_f32_f32(qh, kc + static_cast<size_t>(t - pfx) * Dh, Dh) * inv_sqrt_d;
+                            scores[t] = s;
+                            if (s > max_s) max_s = s;
+                        }
+                        float sum_e = 0.0f;
+                        for (uint32_t t = 0; t < T; ++t) { float e = std::exp(scores[t] - max_s); scores[t] = e; sum_e += e; }
+                        const float inv_sum = 1.0f / sum_e;
+                        if (pfx_end > 0) {
+                            const float* vc_sh = &attn.snap_v_f32[static_cast<size_t>(hkv) * P_snap * Dh];
+                            for (uint32_t t = 0; t < pfx_end; ++t) {
+                                float p = scores[t] * inv_sum;
+                                if (p > 0.0f) axpy_f32(out_h, vc_sh + static_cast<size_t>(t) * Dh, p, Dh);
+                            }
+                        }
+                        const float* vc = &attn_st.v_cache_f32[static_cast<size_t>(hkv) * slot_kv_cap * Dh];
+                        for (uint32_t t = pfx_end; t < T; ++t) {
+                            float p = scores[t] * inv_sum;
+                            if (p > 0.0f) axpy_f32(out_h, vc + static_cast<size_t>(t - pfx) * Dh, p, Dh);
+                        }
+                    }
+                    if (m.attn_output_gate) {
+                        const float* gh = gate_buf_b.data() + static_cast<size_t>(b) * q_dim + hq * Dh;
+                        for (uint32_t d = 0; d < Dh; ++d) out_h[d] *= sigmoid_f32(gh[d]);
+                    }
+                    if (fuse_had_o) fwht_inplace_norm(out_h, Dh);
+                }
+            });
+        }
+
+        if (is_rotated && had_o_block > 0 && !fuse_had_o && (q_dim % had_o_block == 0)) {
+            for (uint32_t b = 0; b < B; ++b) {
+                float* ot = out_b + static_cast<size_t>(b) * q_dim;
                 for (uint32_t off = 0; off < q_dim; off += had_o_block) {
                     fwht_inplace_norm(ot + off, had_o_block);
                 }
@@ -3809,16 +4405,16 @@ struct CpuEngine {
     // -----------------------------------------------------------------------
     // Puente Kronecker CODI exacto (maneja H20 Paley asimétrica!)
     // -----------------------------------------------------------------------
-    void run_codi_bridge() {
+    void run_codi_bridge_vec(float* x_vec, float* tmp_a, float* tmp_b) {
         const auto& m = file.manifest();
         const uint32_t D = m.hidden_size;
-        rmsnorm_f32(x_res.data(), nullptr, codi_a.data(), D, m.rms_norm_eps);
+        rmsnorm_f32(x_vec, nullptr, tmp_a, D, m.rms_norm_eps);
 
         if (!is_rotated) {
             if (norm_w) {
-                for (uint32_t i = 0; i < D; ++i) x_res[i] = codi_a[i] * norm_w[i];
+                for (uint32_t i = 0; i < D; ++i) x_vec[i] = tmp_a[i] * norm_w[i];
             } else {
-                std::memcpy(x_res.data(), codi_a.data(), D * sizeof(float));
+                std::memcpy(x_vec, tmp_a, D * sizeof(float));
             }
             return;
         }
@@ -3827,10 +4423,10 @@ struct CpuEngine {
         const float* gamma = hd.gamma_final.data();
 
         if (h_outer_dim == 0) {
-            fwht_inplace_norm(codi_a.data(), D);
-            for (uint32_t i = 0; i < D; ++i) codi_a[i] *= gamma[i];
-            fwht_inplace_norm(codi_a.data(), D);
-            std::memcpy(x_res.data(), codi_a.data(), D * sizeof(float));
+            fwht_inplace_norm(tmp_a, D);
+            for (uint32_t i = 0; i < D; ++i) tmp_a[i] *= gamma[i];
+            fwht_inplace_norm(tmp_a, D);
+            std::memcpy(x_vec, tmp_a, D * sizeof(float));
             return;
         }
 
@@ -3838,48 +4434,49 @@ struct CpuEngine {
         const uint32_t N = D / M;
         const float* ho = hd.h_outer.data();
 
-        // 1. H_inner en cada una de las M filas de largo N
         for (uint32_t r = 0; r < M; ++r) {
-            fwht_inplace_norm(codi_a.data() + r * N, N);
+            fwht_inplace_norm(tmp_a + r * N, N);
         }
 
-        // 2. Des-rotar H_outer @ codi_a (NO transpuesta) * gamma_final
         for (uint32_t r = 0; r < M; ++r) {
-            float* dst = codi_b.data() + r * N;
+            float* dst = tmp_b + r * N;
             std::memset(dst, 0, N * sizeof(float));
             for (uint32_t k = 0; k < M; ++k) {
-                axpy_f32(dst, codi_a.data() + k * N, ho[r * M + k], N);
+                axpy_f32(dst, tmp_a + k * N, ho[r * M + k], N);
             }
             const float* gr = gamma + r * N;
             for (uint32_t c = 0; c < N; ++c) dst[c] *= gr[c];
         }
 
-        // 3. Re-rotar H_outer^T @ codi_b (TRANSPUESTA)
         for (uint32_t r = 0; r < M; ++r) {
-            float* dst = codi_a.data() + r * N;
+            float* dst = tmp_a + r * N;
             std::memset(dst, 0, N * sizeof(float));
             for (uint32_t k = 0; k < M; ++k) {
-                axpy_f32(dst, codi_b.data() + k * N, ho[k * M + r], N);
+                axpy_f32(dst, tmp_b + k * N, ho[k * M + r], N);
             }
         }
 
-        // 4. H_inner en cada una de las M filas de largo N
         for (uint32_t r = 0; r < M; ++r) {
-            fwht_inplace_norm(codi_a.data() + r * N, N);
+            fwht_inplace_norm(tmp_a + r * N, N);
         }
-        std::memcpy(x_res.data(), codi_a.data(), D * sizeof(float));
+        std::memcpy(x_vec, tmp_a, D * sizeof(float));
+    }
+
+    void run_codi_bridge(uint32_t slot_id = 0) {
+        run_codi_bridge_vec(slot_x_res[slot_id].data(), codi_a.data(), codi_b.data());
     }
 
     // -----------------------------------------------------------------------
-    // Forward de todas las capas (1 token sobre x_res)
+    // Forward de todas las capas (1 token sobre slot_x_res[slot_id])
     // -----------------------------------------------------------------------
-    void run_all_layers() {
+    void run_all_layers(uint32_t slot_id = 0) {
         const auto& m = file.manifest();
         const uint32_t D = m.hidden_size;
+        float* xr = slot_x_res[slot_id].data();
 
         for (uint32_t l = 0; l < m.num_layers; ++l) {
             auto& lg = layers[l];
-            rmsnorm_f32(x_res.data(), lg.in_norm_w, x_norm.data(), D, m.rms_norm_eps);
+            rmsnorm_f32(xr, lg.in_norm_w, x_norm.data(), D, m.rms_norm_eps);
 
             if (!lg.is_full_attn) {
                 if (lg.gdn.split_qkvz_ab) {
@@ -3888,33 +4485,29 @@ struct CpuEngine {
                 } else {
                     dispatch_gemv(pool, x_norm.data(), lg.gdn.w_qkvzba, proj_buf.data(), false);
                 }
-                run_gdn_core(lg.gdn);
-                dispatch_gemv(pool, gdn_out.data(), lg.gdn.w_out, x_res.data(), true);
+                run_gdn_core(lg.gdn, slot_id);
+                dispatch_gemv(pool, gdn_out.data(), lg.gdn.w_out, xr, true);
             } else {
                 dispatch_gemv(pool, x_norm.data(), lg.attn.w_qkvg, proj_buf.data(), false);
-                run_qsa_core(lg.attn);
-                dispatch_gemv(pool, attn_out.data(), lg.attn.w_o, x_res.data(), true);
+                run_qsa_core(lg.attn, slot_id);
+                dispatch_gemv(pool, attn_out.data(), lg.attn.w_o, xr, true);
             }
 
-            rmsnorm_f32(x_res.data(), lg.post_norm_w, x_norm.data(), D, m.rms_norm_eps);
+            rmsnorm_f32(xr, lg.post_norm_w, x_norm.data(), D, m.rms_norm_eps);
             dispatch_gemv(pool, x_norm.data(), lg.mlp.w_gate_up, proj_buf.data(), false);
             run_mlp_act();
-            dispatch_gemv(pool, mlp_act.data(), lg.mlp.w_down, x_res.data(), true);
+            dispatch_gemv(pool, mlp_act.data(), lg.mlp.w_down, xr, true);
         }
-        cur_pos += 1;
+        slot_cur_pos[slot_id] += 1;
     }
 
-    uint32_t run_lm_head_and_argmax() {
-        const auto& m = file.manifest();
-        rmsnorm_f32(x_res.data(), norm_w, x_norm.data(), m.hidden_size, m.rms_norm_eps);
-        dispatch_gemv(pool, x_norm.data(), lm_head, logits.data(), false);
-
-        const uint32_t V = m.active_vocab_size;
+    uint32_t argmax_logits(const float* lg_ptr) const noexcept {
+        const uint32_t V = file.manifest().active_vocab_size;
         uint32_t best_idx = 0;
         float best_val = -std::numeric_limits<float>::infinity();
         for (uint32_t i = 0; i < V; ++i) {
-            if (logits[i] > best_val) {
-                best_val = logits[i];
+            if (lg_ptr[i] > best_val) {
+                best_val = lg_ptr[i];
                 best_idx = i;
             }
         }
@@ -3924,11 +4517,68 @@ struct CpuEngine {
         return best_idx;
     }
 
-    // Prefill batcheado en tiles de M <= kCpuPrefillTile (32): lee cada peso lineal 1 SOLA VEZ por tile!
-    bool prefill(const uint32_t* ids, size_t n) {
-        if (hibernated) return false;
+    uint32_t run_lm_head_and_argmax(uint32_t slot_id = 0) {
+        const auto& m = file.manifest();
+        rmsnorm_f32(slot_x_res[slot_id].data(), norm_w, x_norm.data(), m.hidden_size, m.rms_norm_eps);
+        dispatch_gemv(pool, x_norm.data(), lm_head, logits.data(), false);
+        return argmax_logits(logits.data());
+    }
+
+    // Forward multi-slot sobre B <= kCpuPrefillTile slots independientes (1 sola lectura de pesos por capa!)
+    void run_all_layers_multislot(const uint32_t* slot_ids, uint32_t B) {
+        const auto& m = file.manifest();
+        const uint32_t D      = m.hidden_size;
+        const uint32_t ab_dim = 2 * m.linear_num_value_heads;
+
+        for (uint32_t l = 0; l < m.num_layers; ++l) {
+            auto& lg = layers[l];
+            for (uint32_t b = 0; b < B; ++b) {
+                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D,
+                            lg.in_norm_w,
+                            x_norm_b.data() + static_cast<size_t>(b) * D,
+                            D, m.rms_norm_eps);
+            }
+
+            if (!lg.is_full_attn) {
+                uint32_t qkvz_out = 0;
+                if (lg.gdn.split_qkvz_ab) {
+                    qkvz_out = lg.gdn.w_qkvz.out_f;
+                    dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvz, proj_buf_b.data(), B, false);
+                    dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_ab,   ab_buf_b.data(),   B, false);
+                } else {
+                    qkvz_out = lg.gdn.w_qkvzba.out_f;
+                    dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvzba, proj_buf_b.data(), B, false);
+                }
+                run_gdn_core_multislot(lg.gdn, proj_buf_b.data(), qkvz_out, ab_buf_b.data(), ab_dim, gdn_out_b.data(), slot_ids, B);
+                dispatch_gemm_batch(pool, gdn_out_b.data(), x_pack_b.data(), lg.gdn.w_out, x_res_b.data(), B, true);
+            } else {
+                const uint32_t qkvg_out = lg.attn.w_qkvg.out_f;
+                dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.attn.w_qkvg, proj_buf_b.data(), B, false);
+                run_qsa_core_multislot(lg.attn, proj_buf_b.data(), qkvg_out, attn_out_b.data(), slot_ids, B);
+                dispatch_gemm_batch(pool, attn_out_b.data(), x_pack_b.data(), lg.attn.w_o, x_res_b.data(), B, true);
+            }
+
+            for (uint32_t b = 0; b < B; ++b) {
+                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D,
+                            lg.post_norm_w,
+                            x_norm_b.data() + static_cast<size_t>(b) * D,
+                            D, m.rms_norm_eps);
+            }
+            dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.mlp.w_gate_up, proj_buf_b.data(), B, false);
+            run_mlp_act_batch(proj_buf_b.data(), mlp_act_b.data(), B);
+            dispatch_gemm_batch(pool, mlp_act_b.data(), x_pack_b.data(), lg.mlp.w_down, x_res_b.data(), B, true);
+        }
+
+        for (uint32_t b = 0; b < B; ++b) {
+            slot_cur_pos[slot_ids[b]] += 1;
+        }
+    }
+
+    // Prefill batcheado en tiles de M <= kCpuPrefillTile (32) sobre slot_id
+    bool prefill_slot(uint32_t slot_id, const uint32_t* ids, size_t n) {
+        if (hibernated || slot_id >= max_slots) return false;
         if (n == 0) return true;
-        if (static_cast<uint32_t>(cur_pos) + n > max_ctx) return false;
+        if (static_cast<uint32_t>(slot_cur_pos[slot_id]) + n > static_cast<uint32_t>(slot_prefix_len[slot_id]) + slot_kv_cap) return false;
         const auto& m = file.manifest();
         const uint32_t D       = m.hidden_size;
         const uint32_t ab_dim  = 2 * m.linear_num_value_heads;
@@ -3937,8 +4587,8 @@ struct CpuEngine {
         while (offset < n) {
             const uint32_t M = static_cast<uint32_t>(std::min<size_t>(kCpuPrefillTile, n - offset));
             if (M == 1) {
-                embed_lookup(ids[offset]);
-                run_all_layers();
+                embed_lookup(ids[offset], slot_id);
+                run_all_layers(slot_id);
                 offset += 1;
                 continue;
             }
@@ -3966,12 +4616,12 @@ struct CpuEngine {
                         qkvz_out = lg.gdn.w_qkvzba.out_f;
                         dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvzba, proj_buf_b.data(), M, false);
                     }
-                    run_gdn_core_batch(lg.gdn, proj_buf_b.data(), qkvz_out, ab_buf_b.data(), ab_dim, gdn_out_b.data(), M);
+                    run_gdn_core_batch(lg.gdn, proj_buf_b.data(), qkvz_out, ab_buf_b.data(), ab_dim, gdn_out_b.data(), M, slot_id);
                     dispatch_gemm_batch(pool, gdn_out_b.data(), x_pack_b.data(), lg.gdn.w_out, x_res_b.data(), M, true);
                 } else {
                     const uint32_t qkvg_out = lg.attn.w_qkvg.out_f;
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.attn.w_qkvg, proj_buf_b.data(), M, false);
-                    run_qsa_core_batch(lg.attn, proj_buf_b.data(), qkvg_out, attn_out_b.data(), M, cur_pos);
+                    run_qsa_core_batch(lg.attn, proj_buf_b.data(), qkvg_out, attn_out_b.data(), M, slot_cur_pos[slot_id], slot_id);
                     dispatch_gemm_batch(pool, attn_out_b.data(), x_pack_b.data(), lg.attn.w_o, x_res_b.data(), M, true);
                 }
 
@@ -3986,20 +4636,113 @@ struct CpuEngine {
                 dispatch_gemm_batch(pool, mlp_act_b.data(), x_pack_b.data(), lg.mlp.w_down, x_res_b.data(), M, true);
             }
 
-            // Copiar el último token del tile a x_res para CODI/lm_head y avanzar cur_pos += M
-            std::memcpy(x_res.data(),
+            std::memcpy(slot_x_res[slot_id].data(),
                         x_res_b.data() + static_cast<size_t>(M - 1) * D,
                         static_cast<size_t>(D) * sizeof(float));
-            cur_pos += static_cast<int32_t>(M);
+            slot_cur_pos[slot_id] += static_cast<int32_t>(M);
             offset += M;
+        }
+        return true;
+    }
+
+    bool prefill(const uint32_t* ids, size_t n) {
+        return prefill_slot(0, ids, n);
+    }
+
+    bool run_codi_batch(const uint32_t* slot_ids, size_t batch_size, uint32_t num_steps, uint32_t* out_first_tokens) {
+        if (hibernated || !slot_ids || !out_first_tokens || batch_size == 0) return false;
+        for (size_t i = 0; i < batch_size; ++i) {
+            if (slot_ids[i] >= max_slots) return false;
+            if (static_cast<uint32_t>(slot_cur_pos[slot_ids[i]]) + num_steps > static_cast<uint32_t>(slot_prefix_len[slot_ids[i]]) + slot_kv_cap) return false;
+        }
+        const auto& m = file.manifest();
+        const uint32_t D = m.hidden_size;
+        const uint32_t V = m.active_vocab_size;
+
+        size_t off = 0;
+        while (off < batch_size) {
+            const uint32_t B = static_cast<uint32_t>(std::min<size_t>(kCpuPrefillTile, batch_size - off));
+            const uint32_t* sids = slot_ids + off;
+            if (B == 1) {
+                uint32_t sid = sids[0];
+                for (uint32_t s = 0; s < num_steps; ++s) {
+                    run_codi_bridge(sid);
+                    run_all_layers(sid);
+                }
+                out_first_tokens[off] = run_lm_head_and_argmax(sid);
+                off += 1;
+                continue;
+            }
+
+            for (uint32_t b = 0; b < B; ++b) {
+                std::memcpy(x_res_b.data() + static_cast<size_t>(b) * D, slot_x_res[sids[b]].data(), D * sizeof(float));
+            }
+            for (uint32_t step = 0; step < num_steps; ++step) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    run_codi_bridge_vec(x_res_b.data() + static_cast<size_t>(b) * D, codi_a.data(), codi_b.data());
+                }
+                run_all_layers_multislot(sids, B);
+            }
+            for (uint32_t b = 0; b < B; ++b) {
+                std::memcpy(slot_x_res[sids[b]].data(), x_res_b.data() + static_cast<size_t>(b) * D, D * sizeof(float));
+                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D, norm_w,
+                            x_norm_b.data() + static_cast<size_t>(b) * D, D, m.rms_norm_eps);
+            }
+            dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lm_head, logits_b.data(), B, false);
+            for (uint32_t b = 0; b < B; ++b) {
+                out_first_tokens[off + b] = argmax_logits(logits_b.data() + static_cast<size_t>(b) * V);
+            }
+            off += B;
+        }
+        return true;
+    }
+
+    bool decode_batch(const uint32_t* slot_ids, const uint32_t* in_tokens, size_t batch_size, uint32_t* out_next_tokens) {
+        if (hibernated || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return false;
+        for (size_t i = 0; i < batch_size; ++i) {
+            if (slot_ids[i] >= max_slots) return false;
+            if (static_cast<uint32_t>(slot_cur_pos[slot_ids[i]]) + 1 > static_cast<uint32_t>(slot_prefix_len[slot_ids[i]]) + slot_kv_cap) return false;
+        }
+        const auto& m = file.manifest();
+        const uint32_t D = m.hidden_size;
+        const uint32_t V = m.active_vocab_size;
+
+        size_t off = 0;
+        while (off < batch_size) {
+            const uint32_t B = static_cast<uint32_t>(std::min<size_t>(kCpuPrefillTile, batch_size - off));
+            const uint32_t* sids = slot_ids + off;
+            if (B == 1) {
+                uint32_t sid = sids[0];
+                embed_lookup(in_tokens[off], sid);
+                run_all_layers(sid);
+                out_next_tokens[off] = run_lm_head_and_argmax(sid);
+                off += 1;
+                continue;
+            }
+
+            for (uint32_t b = 0; b < B; ++b) {
+                embed_lookup_to(in_tokens[off + b], x_res_b.data() + static_cast<size_t>(b) * D);
+            }
+            run_all_layers_multislot(sids, B);
+            for (uint32_t b = 0; b < B; ++b) {
+                std::memcpy(slot_x_res[sids[b]].data(), x_res_b.data() + static_cast<size_t>(b) * D, D * sizeof(float));
+                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D, norm_w,
+                            x_norm_b.data() + static_cast<size_t>(b) * D, D, m.rms_norm_eps);
+            }
+            dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lm_head, logits_b.data(), B, false);
+            for (uint32_t b = 0; b < B; ++b) {
+                out_next_tokens[off + b] = argmax_logits(logits_b.data() + static_cast<size_t>(b) * V);
+            }
+            off += B;
         }
         return true;
     }
 
     // Rollback exacto de estado GDN para 1 capa (restaura backup y re-aplica n_acc pasos sobre verify_qkvz_b/verify_ab_b)
     void rollback_gdn_layer_state(GdnLayerCpu& gdn, uint32_t n_acc) const noexcept {
-        std::memcpy(gdn.conv_state.data(), gdn.conv_state_bak.data(), gdn.conv_state.size() * sizeof(float));
-        std::memcpy(gdn.recurrent_state.data(), gdn.recurrent_state_bak.data(), gdn.recurrent_state.size() * sizeof(float));
+        auto& gdn_st = gdn.slots[0];
+        std::memcpy(gdn_st.conv_state.data(), gdn.conv_state_bak.data(), gdn_st.conv_state.size() * sizeof(float));
+        std::memcpy(gdn_st.recurrent_state.data(), gdn.recurrent_state_bak.data(), gdn_st.recurrent_state.size() * sizeof(float));
         if (n_acc == 0) return;
 
         const auto& m = file.manifest();
@@ -4029,7 +4772,7 @@ struct CpuEngine {
             // 1. conv1d + SiLU
             for (uint32_t c = 0; c < conv_dim; ++c) {
                 const float* cw = gdn.conv_w + static_cast<size_t>(c) * K;
-                float* cs       = gdn.conv_state.data() + static_cast<size_t>(c) * state_cols;
+                float* cs       = gdn_st.conv_state.data() + static_cast<size_t>(c) * state_cols;
                 float x_cur     = qkvz_t[c];
                 float acc       = gdn.conv_b ? gdn.conv_b[c] : 0.0f;
                 for (uint32_t k = 0; k < state_cols; ++k) acc += cw[k] * cs[k];
@@ -4051,7 +4794,7 @@ struct CpuEngine {
                 const uint32_t kh_idx = h / rep;
                 const float* kh = co_local.data() + key_dim + kh_idx * Dk;
                 const float* vh = co_local.data() + 2 * key_dim + h * Dv;
-                float* S = gdn.recurrent_state.data() + static_cast<size_t>(h) * Dk * Dv;
+                float* S = gdn_st.recurrent_state.data() + static_cast<size_t>(h) * Dk * Dv;
 
                 const float beta  = sigmoid_f32(b_ptr[h]);
                 const float decay = std::exp(-std::exp(gdn.A_log[h]) * softplus_f32(a_ptr[h] + gdn.dt_bias[h]));
@@ -4110,7 +4853,7 @@ struct CpuEngine {
     bool verify_tokens(const uint32_t* draft_tokens, size_t n_draft, uint32_t* out_tokens, size_t* out_n_accepted) {
         if (hibernated || !draft_tokens || n_draft == 0 || !out_tokens || !out_n_accepted) return false;
         const uint32_t M_check = static_cast<uint32_t>(std::min<size_t>(n_draft, kMaxVerifyTokens));
-        if (static_cast<uint32_t>(cur_pos) + M_check > max_ctx) return false;
+        if (static_cast<uint32_t>(slot_cur_pos[0]) + M_check > static_cast<uint32_t>(slot_prefix_len[0]) + slot_kv_cap) return false;
         if (n_draft == 1) {
             embed_lookup(draft_tokens[0]);
             run_all_layers();
@@ -4124,7 +4867,7 @@ struct CpuEngine {
         const uint32_t D      = m.hidden_size;
         const uint32_t V      = m.active_vocab_size;
         const uint32_t ab_dim = 2 * m.linear_num_value_heads;
-        const int32_t start_pos = cur_pos;
+        const int32_t start_pos = slot_cur_pos[0];
 
         // 1. Backup paralelo de estados GDN (conv_state + S) en buffers pre-alocados
         const uint32_t n_gdn = static_cast<uint32_t>(gdn_layer_idxs.size());
@@ -4132,8 +4875,8 @@ struct CpuEngine {
             pool.dispatch(n_gdn, [&](uint32_t tid, uint32_t nt) {
                 for (uint32_t i = tid; i < n_gdn; i += nt) {
                     auto& gdn = layers[gdn_layer_idxs[i]].gdn;
-                    std::memcpy(gdn.conv_state_bak.data(), gdn.conv_state.data(), gdn.conv_state.size() * sizeof(float));
-                    std::memcpy(gdn.recurrent_state_bak.data(), gdn.recurrent_state.data(), gdn.recurrent_state.size() * sizeof(float));
+                    std::memcpy(gdn.conv_state_bak.data(), gdn.slots[0].conv_state.data(), gdn.slots[0].conv_state.size() * sizeof(float));
+                    std::memcpy(gdn.recurrent_state_bak.data(), gdn.slots[0].recurrent_state.data(), gdn.slots[0].recurrent_state.size() * sizeof(float));
                 }
             });
         }
@@ -4220,7 +4963,7 @@ struct CpuEngine {
         }
 
         // 5. Rollback exacto si n_acc < M (si n_acc == M: 0 rollback!)
-        cur_pos = start_pos + static_cast<int32_t>(n_acc);
+        slot_cur_pos[0] = start_pos + static_cast<int32_t>(n_acc);
         if (n_acc < M && n_gdn > 0) {
             pool.dispatch(n_gdn, [&](uint32_t tid, uint32_t nt) {
                 for (uint32_t i = tid; i < n_gdn; i += nt) {
@@ -4230,7 +4973,7 @@ struct CpuEngine {
         }
 
         // Sincronizar x_res y logits del último token aceptado
-        std::memcpy(x_res.data(), x_res_b.data() + static_cast<size_t>(n_acc - 1) * D, D * sizeof(float));
+        std::memcpy(slot_x_res[0].data(), x_res_b.data() + static_cast<size_t>(n_acc - 1) * D, D * sizeof(float));
         std::memcpy(logits.data(), logits_b.data() + static_cast<size_t>(n_acc - 1) * V, V * sizeof(float));
 
         *out_n_accepted = static_cast<size_t>(n_acc);
@@ -4261,11 +5004,12 @@ struct CpuEngine {
 
         auto t_tot0 = std::chrono::steady_clock::now();
         measure(out->codi_bridge_ms, [&]() { run_codi_bridge(); });
+        float* xr = slot_x_res[0].data();
 
         for (uint32_t l = 0; l < m.num_layers; ++l) {
             auto& lg = layers[l];
             measure(out->rmsnorm_ms, [&]() {
-                rmsnorm_f32(x_res.data(), lg.in_norm_w, x_norm.data(), D, m.rms_norm_eps);
+                rmsnorm_f32(xr, lg.in_norm_w, x_norm.data(), D, m.rms_norm_eps);
             });
             if (!lg.is_full_attn) {
                 if (lg.gdn.split_qkvz_ab) {
@@ -4275,23 +5019,23 @@ struct CpuEngine {
                     measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, x_norm.data(), lg.gdn.w_qkvzba, proj_buf.data(), false); });
                 }
                 measure(out->gdn_ms,     [&]() { run_gdn_core(lg.gdn); });
-                measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, gdn_out.data(), lg.gdn.w_out, x_res.data(), true); });
+                measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, gdn_out.data(), lg.gdn.w_out, xr, true); });
             } else {
                 measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, x_norm.data(), lg.attn.w_qkvg, proj_buf.data(), false); });
                 measure(out->qsa_ms,     [&]() { run_qsa_core(lg.attn); });
-                measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, attn_out.data(), lg.attn.w_o, x_res.data(), true); });
+                measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, attn_out.data(), lg.attn.w_o, xr, true); });
             }
             measure(out->rmsnorm_ms, [&]() {
-                rmsnorm_f32(x_res.data(), lg.post_norm_w, x_norm.data(), D, m.rms_norm_eps);
+                rmsnorm_f32(xr, lg.post_norm_w, x_norm.data(), D, m.rms_norm_eps);
             });
             measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, x_norm.data(), lg.mlp.w_gate_up, proj_buf.data(), false); });
             measure(out->mlp_act_ms, [&]() { run_mlp_act(); });
-            measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, mlp_act.data(), lg.mlp.w_down, x_res.data(), true); });
+            measure(out->gemv_w4_ms, [&]() { dispatch_gemv(pool, mlp_act.data(), lg.mlp.w_down, xr, true); });
         }
-        cur_pos += 1;
+        slot_cur_pos[0] += 1;
 
         measure(out->rmsnorm_ms, [&]() {
-            rmsnorm_f32(x_res.data(), norm_w, x_norm.data(), D, m.rms_norm_eps);
+            rmsnorm_f32(xr, norm_w, x_norm.data(), D, m.rms_norm_eps);
         });
         measure(out->gemv_w8_lm_ms, [&]() {
             dispatch_gemv(pool, x_norm.data(), lm_head, logits.data(), false);
@@ -4457,6 +5201,47 @@ int codi_engine_verify_tokens(codi_engine_t* eng,
                               size_t* out_n_accepted) {
     if (!eng || !draft_tokens || n_draft == 0 || !out_tokens || !out_n_accepted) return -1;
     return eng->eng->verify_tokens(draft_tokens, n_draft, out_tokens, out_n_accepted) ? 0 : -1;
+}
+
+int codi_engine_set_max_slots(codi_engine_t* eng, uint32_t max_slots) {
+    if (!eng) return -1;
+    return eng->eng->set_max_slots(max_slots) ? 0 : -1;
+}
+
+uint32_t codi_engine_get_max_slots(codi_engine_t* eng) {
+    if (!eng) return 0;
+    return eng->eng->max_slots;
+}
+
+int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot) {
+    if (!eng) return -1;
+    return eng->eng->reset_slot(slot_id, restore_prefix_snapshot != 0) ? 0 : -1;
+}
+
+int codi_engine_prefill_slot(codi_engine_t* eng,
+                             uint32_t slot_id,
+                             const uint32_t* token_ids,
+                             size_t num_tokens) {
+    if (!eng) return -1;
+    return eng->eng->prefill_slot(slot_id, token_ids, num_tokens) ? 0 : -1;
+}
+
+int codi_engine_run_codi_batch(codi_engine_t* eng,
+                               const uint32_t* slot_ids,
+                               size_t batch_size,
+                               uint32_t num_steps,
+                               uint32_t* out_first_tokens) {
+    if (!eng || !slot_ids || !out_first_tokens || batch_size == 0) return -1;
+    return eng->eng->run_codi_batch(slot_ids, batch_size, num_steps, out_first_tokens) ? 0 : -1;
+}
+
+int codi_engine_decode_batch(codi_engine_t* eng,
+                             const uint32_t* slot_ids,
+                             const uint32_t* in_tokens,
+                             size_t batch_size,
+                             uint32_t* out_next_tokens) {
+    if (!eng || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return -1;
+    return eng->eng->decode_batch(slot_ids, in_tokens, batch_size, out_next_tokens) ? 0 : -1;
 }
 
 int codi_cpu_set_threads(codi_engine_t* eng, int32_t num_threads) {

@@ -191,12 +191,38 @@ void launch_gdn_fused_batch(
     float rms_norm_eps,
     cudaStream_t stream);
 
+void launch_gdn_fused_multislot(
+    const float* d_qkvz_batch,
+    const float* d_ab_batch,
+    const float* d_conv_w,
+    const float* d_conv_b_or_null,
+    const float* d_A_log,
+    const float* d_dt_bias,
+    const float* d_norm_w,
+    float* d_conv_state_slots,
+    size_t conv_state_slot_stride,
+    float* d_conv_out_scratch_batch,
+    float* d_recurrent_state_slots,
+    size_t recurrent_state_slot_stride,
+    float* d_out_rot_batch,
+    const uint32_t* d_slot_ids,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int conv_kernel,
+    int had_out_block,
+    int batch_b,
+    float rms_norm_eps,
+    cudaStream_t stream);
+
 // 3) Super-Kernel QSA Prep + Write KV (q/k norm + mRoPE parcial + H_D + KV INT8/FP32)
 void launch_qsa_prep_write(
     const float* d_qkvg,
     const float* d_q_norm_w,
     const float* d_k_norm_w,
     const int32_t* d_cur_pos,
+    const int32_t* d_prefix_len,
     float* d_q_work,
     float* d_gate_out_or_null,
     void* d_k_cache,
@@ -213,15 +239,46 @@ void launch_qsa_prep_write(
     bool kv_int8,
     cudaStream_t stream);
 
-// 4) Super-Kernel QSA Decode Split-K + Reduce + Gate + Hadamard
+void launch_qsa_prep_write_multislot(
+    const float* d_qkvg_batch,
+    const float* d_q_norm_w,
+    const float* d_k_norm_w,
+    const int32_t* d_cur_pos_slots,
+    const int32_t* d_prefix_len_slots,
+    const uint32_t* d_slot_ids,
+    float* d_q_work_batch,
+    float* d_gate_batch_or_null,
+    void* d_k_cache_slots,
+    __half* d_k_scales_slots_or_null,
+    void* d_v_cache_slots,
+    __half* d_v_scales_slots_or_null,
+    size_t kv_slot_stride,
+    size_t scale_slot_stride,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool attn_output_gate,
+    int rotary_dim,
+    float rope_theta,
+    float rms_norm_eps,
+    int batch_b,
+    bool kv_int8,
+    cudaStream_t stream);
+
+// 4) Super-Kernel QSA Decode Split-K + Reduce + Gate + Hadamard (con Prefix KV Zero-Copy!)
 void launch_qsa_decode_and_reduce(
     const float* d_q_work,
     const float* d_gate_or_null,
+    const void* d_shared_k_cache,
+    const __half* d_shared_k_scales_or_null,
+    const void* d_shared_v_cache,
+    const __half* d_shared_v_scales_or_null,
     const void* d_k_cache,
     const __half* d_k_scales_or_null,
     const void* d_v_cache,
     const __half* d_v_scales_or_null,
     const int32_t* d_cur_pos,
+    const int32_t* d_prefix_len,
     float* d_part_o,
     float* d_part_ml,
     float* d_attn_out,
@@ -235,11 +292,16 @@ void launch_qsa_decode_and_reduce(
 void launch_qsa_prefill_batch(
     const float* d_q_work_batch,
     const float* d_gate_batch_or_null,
+    const void* d_shared_k_cache,
+    const __half* d_shared_k_scales_or_null,
+    const void* d_shared_v_cache,
+    const __half* d_shared_v_scales_or_null,
     const void* d_k_cache,
     const __half* d_k_scales_or_null,
     const void* d_v_cache,
     const __half* d_v_scales_or_null,
     const int32_t* d_pos_0,
+    const int32_t* d_prefix_len,
     float* d_part_o_batch,
     float* d_part_ml_batch,
     float* d_attn_out_batch,
@@ -248,6 +310,33 @@ void launch_qsa_prefill_batch(
     int head_dim,
     int had_o_block,
     int batch_m,
+    bool kv_int8,
+    cudaStream_t stream);
+
+void launch_qsa_decode_and_reduce_multislot(
+    const float* d_q_work_batch,
+    const float* d_gate_batch_or_null,
+    const void* d_shared_k_cache,
+    const __half* d_shared_k_scales_or_null,
+    const void* d_shared_v_cache,
+    const __half* d_shared_v_scales_or_null,
+    const void* d_k_cache_slots,
+    const __half* d_k_scales_slots_or_null,
+    const void* d_v_cache_slots,
+    const __half* d_v_scales_slots_or_null,
+    size_t kv_slot_stride,
+    size_t scale_slot_stride,
+    const int32_t* d_cur_pos_slots,
+    const int32_t* d_prefix_len_slots,
+    const uint32_t* d_slot_ids,
+    float* d_part_o_batch,
+    float* d_part_ml_batch,
+    float* d_attn_out_batch,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int had_o_block,
+    int batch_b,
     bool kv_int8,
     cudaStream_t stream);
 
@@ -279,7 +368,35 @@ void launch_codi_bridge(
     bool is_rotated,
     cudaStream_t stream);
 
+void launch_codi_bridge_batch(
+    float* d_x_res_batch,
+    const float* d_h_outer_or_null,
+    const float* d_gamma_final,
+    int hidden_size,
+    int h_outer_dim,
+    float rms_norm_eps,
+    bool is_rotated,
+    int batch_b,
+    cudaStream_t stream);
+
+void launch_gather_x_res_slots(
+    const float* d_x_res_slots,
+    const uint32_t* d_slot_ids,
+    float* d_x_res_batch,
+    int hidden_size,
+    int batch_b,
+    cudaStream_t stream);
+
+void launch_scatter_x_res_slots(
+    const float* d_x_res_batch,
+    const uint32_t* d_slot_ids,
+    float* d_x_res_slots,
+    int hidden_size,
+    int batch_b,
+    cudaStream_t stream);
+
 void launch_increment_pos(int32_t* d_cur_pos, cudaStream_t stream);
+void launch_increment_pos_multislot(int32_t* d_cur_pos_slots, const uint32_t* d_slot_ids, int batch_b, cudaStream_t stream);
 void launch_add_pos(int32_t* d_cur_pos, int32_t delta, cudaStream_t stream);
 void launch_init_pos_range(const int32_t* d_cur_pos, int32_t* d_pos_arr, int batch_m, cudaStream_t stream);
 
@@ -290,6 +407,16 @@ void launch_argmax_deterministic(
     uint32_t* d_block_idxs,
     uint32_t* d_out_token_id,
     int vocab_size,
+    cudaStream_t stream);
+
+void launch_argmax_deterministic_batch(
+    const float* d_logits_batch,
+    const uint32_t* d_act_to_orig_or_null,
+    float* d_block_vals_batch,
+    uint32_t* d_block_idxs_batch,
+    uint32_t* d_out_token_ids,
+    int vocab_size,
+    int batch_b,
     cudaStream_t stream);
 
 } // namespace codi::cuda_kernels

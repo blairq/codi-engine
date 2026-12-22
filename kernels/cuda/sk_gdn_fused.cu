@@ -335,6 +335,123 @@ __global__ void k_gdn_norm_gate_had_batch(float* __restrict__ out_buf_batch,
     out_buf_batch[out_off + tid] = s_o[tid];
 }
 
+// ---------------------------------------------------------------------------
+// Variantes Multi-Slot (1 launch para B slots independientes en paralelo!)
+// ---------------------------------------------------------------------------
+
+__global__ void k_gdn_conv1d_silu_multislot(const float* __restrict__ qkvz_batch,
+                                            const float* __restrict__ conv_w,
+                                            const float* __restrict__ conv_b,
+                                            float* __restrict__ conv_state_slots,
+                                            size_t conv_state_slot_stride,
+                                            float* __restrict__ conv_out_batch,
+                                            const uint32_t* __restrict__ d_slot_ids,
+                                            int conv_dim, int qkvz_stride, int conv_k) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    int b = blockIdx.y;
+    uint32_t sid = d_slot_ids[b];
+
+    int km1 = conv_k - 1;
+    float* st = conv_state_slots + static_cast<size_t>(sid) * conv_state_slot_stride + static_cast<size_t>(c) * km1;
+    const float* cw = conv_w + static_cast<size_t>(c) * conv_k;
+
+    float x_new = qkvz_batch[static_cast<size_t>(b) * qkvz_stride + c];
+    float acc = (conv_b != nullptr) ? conv_b[c] : 0.0f;
+    for (int j = 0; j < km1; ++j) {
+        acc = fmaf(st[j], cw[j], acc);
+    }
+    acc = fmaf(x_new, cw[km1], acc);
+
+    for (int j = 0; j < km1 - 1; ++j) {
+        st[j] = st[j + 1];
+    }
+    if (km1 > 0) st[km1 - 1] = x_new;
+
+    conv_out_batch[static_cast<size_t>(b) * conv_dim + c] = silu_f32(acc);
+}
+
+__global__ void k_gdn_delta_splitv_multislot(const float* __restrict__ conv_out_batch,
+                                             const float* __restrict__ ab_batch,
+                                             const float* __restrict__ A_log,
+                                             const float* __restrict__ dt_bias,
+                                             float* __restrict__ S_slots,
+                                             size_t recurrent_state_slot_stride,
+                                             float* __restrict__ out_raw_batch,
+                                             const uint32_t* __restrict__ d_slot_ids,
+                                             int num_k_heads, int num_v_heads,
+                                             int head_k_dim, int head_v_dim) {
+    extern __shared__ float smem[];
+    float* s_q = smem;
+    float* s_k = s_q + head_k_dim;
+    float* s_S = s_k + head_k_dim;
+
+    int hv = blockIdx.x;
+    int v_tile = blockIdx.y;
+    int b = blockIdx.z;
+    int lane = threadIdx.x; // 0..31
+    int v_idx = v_tile * 32 + lane;
+    int rep = num_v_heads / num_k_heads;
+    int hk = hv / rep;
+    uint32_t sid = d_slot_ids[b];
+
+    int key_dim = num_k_heads * head_k_dim;
+    int v_dim = num_v_heads * head_v_dim;
+    int conv_dim = 2 * key_dim + v_dim;
+
+    const float* conv_out = conv_out_batch + static_cast<size_t>(b) * conv_dim;
+    const float* ab_all = ab_batch + static_cast<size_t>(b) * (2 * num_v_heads);
+    const float* q_ptr = conv_out + hk * head_k_dim;
+    const float* k_ptr = conv_out + key_dim + hk * head_k_dim;
+    const float* v_ptr = conv_out + 2 * key_dim + hv * head_v_dim;
+
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (int i = lane; i < head_k_dim; i += 32) {
+        float qv = q_ptr[i];
+        float kv = k_ptr[i];
+        s_q[i] = qv;
+        s_k[i] = kv;
+        q_sq = fmaf(qv, qv, q_sq);
+        k_sq = fmaf(kv, kv, k_sq);
+    }
+    q_sq = warp_reduce_sum(q_sq);
+    k_sq = warp_reduce_sum(k_sq);
+    float q_scale = rsqrtf(q_sq + 1e-6f) * rsqrtf(static_cast<float>(head_k_dim));
+    float k_scale = rsqrtf(k_sq + 1e-6f);
+    for (int i = lane; i < head_k_dim; i += 32) {
+        s_q[i] *= q_scale;
+        s_k[i] *= k_scale;
+    }
+    __syncwarp();
+
+    float b_val = ab_all[hv];
+    float a_val = ab_all[num_v_heads + hv];
+    float beta = sigmoid_f32(b_val);
+    float g = -expf(A_log[hv]) * softplus_f32(a_val + dt_bias[hv]);
+    float decay = expf(g);
+
+    float* S_h = S_slots + static_cast<size_t>(sid) * recurrent_state_slot_stride +
+                 static_cast<size_t>(hv) * head_k_dim * head_v_dim;
+    float kv_mem = 0.0f;
+    for (int k_idx = 0; k_idx < head_k_dim; ++k_idx) {
+        float s_val = __ldcs(S_h + k_idx * head_v_dim + v_idx) * decay;
+        s_S[k_idx * 32 + lane] = s_val;
+        kv_mem = fmaf(s_val, s_k[k_idx], kv_mem);
+    }
+
+    float delta = (v_ptr[v_idx] - kv_mem) * beta;
+
+    float o_val = 0.0f;
+    for (int k_idx = 0; k_idx < head_k_dim; ++k_idx) {
+        float s_new = fmaf(s_k[k_idx], delta, s_S[k_idx * 32 + lane]);
+        __stcs(S_h + k_idx * head_v_dim + v_idx, s_new);
+        o_val = fmaf(s_new, s_q[k_idx], o_val);
+    }
+
+    out_raw_batch[static_cast<size_t>(b) * v_dim + hv * head_v_dim + v_idx] = o_val;
+}
+
 } // namespace
 
 void launch_gdn_fused(const float* d_qkvz, const float* d_ab,
@@ -387,6 +504,40 @@ void launch_gdn_fused_batch(const float* d_qkvz_batch, const float* d_ab_batch,
         num_k_heads, num_v_heads, head_k_dim, head_v_dim, batch_m);
 
     dim3 grid_norm(num_v_heads, batch_m);
+    size_t smem_norm = static_cast<size_t>(head_v_dim + 8) * sizeof(float);
+    k_gdn_norm_gate_had_batch<<<grid_norm, head_v_dim, smem_norm, stream>>>(
+        d_out_rot_batch, d_qkvz_batch, d_norm_w, num_v_heads, head_v_dim,
+        conv_dim, qkvz_stride, had_out_block, rms_norm_eps);
+}
+
+void launch_gdn_fused_multislot(const float* d_qkvz_batch, const float* d_ab_batch,
+                                const float* d_conv_w, const float* d_conv_b_or_null,
+                                const float* d_A_log, const float* d_dt_bias, const float* d_norm_w,
+                                float* d_conv_state_slots, size_t conv_state_slot_stride,
+                                float* d_conv_out_scratch_batch,
+                                float* d_recurrent_state_slots, size_t recurrent_state_slot_stride,
+                                float* d_out_rot_batch, const uint32_t* d_slot_ids,
+                                int num_k_heads, int num_v_heads,
+                                int head_k_dim, int head_v_dim, int conv_kernel,
+                                int had_out_block, int batch_b, float rms_norm_eps, cudaStream_t stream) {
+    int v_dim = num_v_heads * head_v_dim;
+    int conv_dim = 2 * num_k_heads * head_k_dim + v_dim;
+    int qkvz_stride = conv_dim + v_dim;
+    int threads_conv = 256;
+    dim3 grid_conv((conv_dim + threads_conv - 1) / threads_conv, batch_b);
+    k_gdn_conv1d_silu_multislot<<<grid_conv, threads_conv, 0, stream>>>(
+        d_qkvz_batch, d_conv_w, d_conv_b_or_null, d_conv_state_slots, conv_state_slot_stride,
+        d_conv_out_scratch_batch, d_slot_ids, conv_dim, qkvz_stride, conv_kernel);
+
+    int split_v = head_v_dim / 32;
+    dim3 grid_delta(num_v_heads, split_v, batch_b);
+    size_t smem_delta = static_cast<size_t>(2 * head_k_dim + head_k_dim * 32) * sizeof(float);
+    k_gdn_delta_splitv_multislot<<<grid_delta, 32, smem_delta, stream>>>(
+        d_conv_out_scratch_batch, d_ab_batch, d_A_log, d_dt_bias,
+        d_recurrent_state_slots, recurrent_state_slot_stride,
+        d_out_rot_batch, d_slot_ids, num_k_heads, num_v_heads, head_k_dim, head_v_dim);
+
+    dim3 grid_norm(num_v_heads, batch_b);
     size_t smem_norm = static_cast<size_t>(head_v_dim + 8) * sizeof(float);
     k_gdn_norm_gate_had_batch<<<grid_norm, head_v_dim, smem_norm, stream>>>(
         d_out_rot_batch, d_qkvz_batch, d_norm_w, num_v_heads, head_v_dim,

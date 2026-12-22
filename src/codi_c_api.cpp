@@ -17,6 +17,14 @@ struct CapiBridge {
     static bool profile_step(Engine& e, codi_profile_breakdown_t* out_prof);
     static bool verify_tokens(Engine& e, const uint32_t* draft, size_t n_draft,
                               uint32_t* out_tokens, size_t* out_n_accepted);
+    static bool set_max_slots(Engine& e, uint32_t max_slots);
+    static uint32_t get_max_slots(Engine& e);
+    static bool reset_slot(Engine& e, uint32_t slot_id, int restore_prefix_snapshot);
+    static bool prefill_slot(Engine& e, uint32_t slot_id, const uint32_t* token_ids, size_t num_tokens);
+    static bool run_codi_batch(Engine& e, const uint32_t* slot_ids, size_t batch_size,
+                               uint32_t num_steps, uint32_t* out_first_tokens);
+    static bool decode_batch(Engine& e, const uint32_t* slot_ids, const uint32_t* in_tokens,
+                             size_t batch_size, uint32_t* out_next_tokens);
 };
 } // namespace codi
 
@@ -139,6 +147,47 @@ int codi_engine_verify_tokens(codi_engine_t* eng,
                               size_t* out_n_accepted) {
     if (!eng || !draft_tokens || !out_tokens || !out_n_accepted) return -1;
     return codi::CapiBridge::verify_tokens(*eng->engine, draft_tokens, n_draft, out_tokens, out_n_accepted) ? 0 : -1;
+}
+
+int codi_engine_set_max_slots(codi_engine_t* eng, uint32_t max_slots) {
+    if (!eng) return -1;
+    return codi::CapiBridge::set_max_slots(*eng->engine, max_slots) ? 0 : -1;
+}
+
+uint32_t codi_engine_get_max_slots(codi_engine_t* eng) {
+    if (!eng) return 0;
+    return codi::CapiBridge::get_max_slots(*eng->engine);
+}
+
+int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot) {
+    if (!eng) return -1;
+    return codi::CapiBridge::reset_slot(*eng->engine, slot_id, restore_prefix_snapshot) ? 0 : -1;
+}
+
+int codi_engine_prefill_slot(codi_engine_t* eng,
+                             uint32_t slot_id,
+                             const uint32_t* token_ids,
+                             size_t num_tokens) {
+    if (!eng) return -1;
+    return codi::CapiBridge::prefill_slot(*eng->engine, slot_id, token_ids, num_tokens) ? 0 : -1;
+}
+
+int codi_engine_run_codi_batch(codi_engine_t* eng,
+                               const uint32_t* slot_ids,
+                               size_t batch_size,
+                               uint32_t num_steps,
+                               uint32_t* out_first_tokens) {
+    if (!eng || !slot_ids || !out_first_tokens || batch_size == 0) return -1;
+    return codi::CapiBridge::run_codi_batch(*eng->engine, slot_ids, batch_size, num_steps, out_first_tokens) ? 0 : -1;
+}
+
+int codi_engine_decode_batch(codi_engine_t* eng,
+                             const uint32_t* slot_ids,
+                             const uint32_t* in_tokens,
+                             size_t batch_size,
+                             uint32_t* out_next_tokens) {
+    if (!eng || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return -1;
+    return codi::CapiBridge::decode_batch(*eng->engine, slot_ids, in_tokens, batch_size, out_next_tokens) ? 0 : -1;
 }
 
 } // extern "C"

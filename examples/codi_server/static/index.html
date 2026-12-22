@@ -1,0 +1,1096 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CODI Engine — Consola de Operaciones</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --surface: #121821;
+    --surface-2: #18212d;
+    --border: #253244;
+    --text: #e6edf5;
+    --muted: #8b9bb0;
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.14);
+    --green: #10b981;
+    --green-dim: rgba(16, 185, 129, 0.14);
+    --red: #ef4444;
+    --red-dim: rgba(239, 68, 68, 0.15);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Top status bar */
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 18px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--mono);
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    font-size: 13px;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--green-dim);
+    color: var(--green);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+  }
+
+  .status-pill.offline {
+    background: var(--red-dim);
+    color: var(--red);
+    border-color: rgba(239, 68, 68, 0.4);
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  .meta-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .pill {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+
+  .pill strong { color: var(--text); }
+  .pill.amber strong { color: var(--amber); }
+
+  .top-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .api-key-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 3px 8px;
+  }
+
+  .api-key-wrap label {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .api-key-wrap input {
+    background: transparent;
+    border: none;
+    color: var(--amber);
+    font-family: var(--mono);
+    font-size: 12px;
+    width: 140px;
+    outline: none;
+  }
+
+  a.metrics-link {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--green);
+    text-decoration: none;
+    padding: 4px 10px;
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    border-radius: 4px;
+    background: var(--green-dim);
+  }
+  a.metrics-link:hover { filter: brightness(1.15); }
+
+  /* Main 2-column layout */
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 14px;
+    padding: 14px 18px;
+    max-width: 1540px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  @media (max-width: 980px) {
+    main { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .panel-header {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: rgba(255, 255, 255, 0.015);
+  }
+
+  .panel-title {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+
+  /* Quick examples + Burst toolbar */
+  .toolbar {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+
+  button {
+    font-family: var(--sans);
+    cursor: pointer;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    padding: 6px 10px;
+    font-size: 12px;
+    transition: border-color 0.12s, background 0.12s;
+  }
+
+  button:hover:not(:disabled) {
+    border-color: var(--amber);
+    background: #1f2a38;
+  }
+
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  button.burst-btn {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.45);
+    background: var(--amber-dim);
+  }
+
+  button.primary-btn {
+    font-family: var(--mono);
+    font-weight: 700;
+    background: var(--green);
+    color: #062118;
+    border-color: var(--green);
+    padding: 8px 16px;
+  }
+
+  /* Chat log */
+  .chat-log {
+    flex: 1;
+    min-height: 360px;
+    max-height: 58vh;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-width: 92%;
+  }
+
+  .msg.user { align-self: flex-end; }
+  .msg.assistant { align-self: flex-start; width: 100%; }
+
+  .msg-bubble {
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .msg.user .msg-bubble {
+    background: #1b2838;
+    border-color: #2f4561;
+  }
+
+  .msg-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+
+  .badge {
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .badge strong { color: var(--green); }
+  .badge.amber strong { color: var(--amber); }
+
+  /* Structured tool_call card */
+  .tool-card {
+    background: #0d151e;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-left: 3px solid var(--amber);
+    border-radius: 5px;
+    padding: 9px 11px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-top: 4px;
+  }
+
+  .tool-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--amber);
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+
+  .tool-params {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tool-param {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    padding: 3px 7px;
+    border-radius: 3px;
+    color: var(--text);
+  }
+
+  .tool-param span { color: var(--muted); }
+
+  /* Burst comparison table */
+  .burst-box {
+    border-top: 1px solid var(--border);
+    padding: 10px 14px;
+    background: #0f151d;
+    display: none;
+  }
+
+  .burst-box.visible { display: block; }
+
+  .burst-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-bottom: 8px;
+    color: var(--amber);
+  }
+
+  table.burst-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+
+  table.burst-table th, table.burst-table td {
+    text-align: left;
+    padding: 5px 7px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  table.burst-table th {
+    color: var(--muted);
+    font-weight: 600;
+  }
+
+  /* Composer */
+  .composer {
+    border-top: 1px solid var(--border);
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--surface);
+  }
+
+  .composer-row {
+    display: flex;
+    gap: 8px;
+  }
+
+  .composer textarea {
+    flex: 1;
+    resize: none;
+    height: 44px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    padding: 9px 11px;
+    font-family: var(--sans);
+    font-size: 13.5px;
+    outline: none;
+  }
+
+  .composer textarea:focus { border-color: var(--amber); }
+
+  .composer-opts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .composer-opts select, .composer-opts input[type="number"] {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 2px 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+
+  /* Side telemetry panel */
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    padding: 12px;
+  }
+
+  .kpi {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 8px 10px;
+  }
+
+  .kpi-label {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }
+
+  .kpi-value {
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .kpi-value.green { color: var(--green); }
+  .kpi-value.amber { color: var(--amber); }
+
+  .slots-bar-wrap {
+    padding: 0 12px 10px;
+  }
+
+  .slots-bar-bg {
+    height: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .slots-bar-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--green), var(--amber));
+    transition: width 0.2s ease;
+  }
+
+  /* Hidden States & CODI telemetry inspector */
+  .hs-block {
+    border-top: 1px solid var(--border);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .hs-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--amber);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  .hs-mini-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+  }
+
+  .hs-cell {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 5px 7px;
+    font-family: var(--mono);
+  }
+
+  .hs-cell .lbl { font-size: 10px; color: var(--muted); }
+  .hs-cell .val { font-size: 13px; font-weight: 700; color: var(--text); }
+  .hs-cell .val.ok { color: var(--green); }
+  .hs-cell .val.warn { color: var(--red); }
+
+  .cos-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+
+  .cos-row {
+    display: grid;
+    grid-template-columns: 54px 1fr 42px;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+  }
+
+  .cos-bar-bg {
+    height: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .cos-bar-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--amber);
+    transition: width 0.2s ease;
+  }
+
+  .spark-wrap {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 6px;
+  }
+
+  .spark-legend {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+
+  details.raw-prom {
+    border-top: 1px solid var(--border);
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+
+  details.raw-prom summary {
+    cursor: pointer;
+    color: var(--muted);
+    user-select: none;
+  }
+
+  details.raw-prom pre {
+    margin: 8px 0 0;
+    max-height: 260px;
+    overflow: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    padding: 8px;
+    border-radius: 4px;
+    color: #9dd4b8;
+    font-size: 10.5px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>CODI ENGINE // OPS</span>
+    <span id="statusPill" class="status-pill"><span class="status-dot"></span><span id="statusText">CONECTANDO</span></span>
+  </div>
+
+  <div class="meta-pills">
+    <span class="pill">BACKEND <strong id="hdrBackend">—</strong></span>
+    <span class="pill">MODELO <strong id="hdrModel">—</strong></span>
+    <span class="pill amber">SLOTS <strong id="hdrSlots">0/0</strong></span>
+  </div>
+
+  <div class="top-controls">
+    <div class="api-key-wrap">
+      <label for="apiKeyInput">API KEY</label>
+      <input id="apiKeyInput" type="password" value="codi-dev-key" autocomplete="off" />
+    </div>
+    <a class="metrics-link" href="/metrics" target="_blank">/metrics</a>
+  </div>
+</header>
+
+<main>
+  <!-- Left: Chat & Burst -->
+  <section class="panel">
+    <div class="panel-header">
+      <span class="panel-title">Consola Interactiva &amp; Continuous Batching</span>
+      <button id="clearBtn" type="button">Limpiar</button>
+    </div>
+
+    <div class="toolbar">
+      <div class="chip-row">
+        <button type="button" class="quick-btn" data-prompt="Apagá las luces del estudio 2">Apagá las luces del estudio 2</button>
+        <button type="button" class="quick-btn" data-prompt="Pasá a cámara 3 y subí el micrófono del conductor">Pasá a cámara 3 y subí el micrófono</button>
+        <button type="button" class="quick-btn" data-prompt="Explicame en 2 líneas qué hace CODI">Explicame en 2 líneas qué hace CODI</button>
+      </div>
+      <div class="chip-row">
+        <button id="burst4Btn" type="button" class="burst-btn">Ráfaga ×4 alertas</button>
+        <button id="burst8Btn" type="button" class="burst-btn">Ráfaga ×8 alertas</button>
+      </div>
+    </div>
+
+    <div id="chatLog" class="chat-log"></div>
+
+    <div id="burstBox" class="burst-box">
+      <div id="burstSummary" class="burst-summary"></div>
+      <table class="burst-table">
+        <thead>
+          <tr><th>#</th><th>Alerta</th><th>TTFT</th><th>Total</th><th>tok/s</th><th>Modo</th><th>Estado</th></tr>
+        </thead>
+        <tbody id="burstTbody"></tbody>
+      </table>
+    </div>
+
+    <div class="composer">
+      <div class="composer-row">
+        <textarea id="promptInput" placeholder="Escribí una orden de estudio o pregunta (Enter para enviar)..."></textarea>
+        <button id="sendBtn" type="button" class="primary-btn">ENVIAR</button>
+      </div>
+      <div class="composer-opts">
+        <label>Prioridad:
+          <select id="prioritySel">
+            <option value="1">Normal (P1)</option>
+            <option value="0">Crítica (P0)</option>
+          </select>
+        </label>
+        <label>max_tokens:
+          <input id="maxTokensInput" type="number" value="96" min="8" max="512" style="width:64px" />
+        </label>
+        <label><input id="streamCheck" type="checkbox" checked /> SSE Streaming</label>
+        <label><input id="telemetryCheck" type="checkbox" checked /> Inspector Hidden States</label>
+      </div>
+    </div>
+  </section>
+
+  <!-- Right: Prometheus Telemetry -->
+  <aside class="panel">
+    <div class="panel-header">
+      <span class="panel-title">Telemetría Prometheus (1s)</span>
+      <span id="uptimeLbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">0s</span>
+    </div>
+
+    <div class="metrics-grid">
+      <div class="kpi"><div class="kpi-label">Running / Waiting</div><div id="kpiRunWait" class="kpi-value green">0 / 0</div></div>
+      <div class="kpi"><div class="kpi-label">Batch Actual</div><div id="kpiBatch" class="kpi-value amber">0</div></div>
+      <div class="kpi"><div class="kpi-label">Throughput</div><div id="kpiTps" class="kpi-value green">0.0 t/s</div></div>
+      <div class="kpi"><div class="kpi-label">TTFT p50</div><div id="kpiTtft" class="kpi-value">0 ms</div></div>
+      <div class="kpi"><div class="kpi-label">Tokens Gen</div><div id="kpiGenToks" class="kpi-value">0</div></div>
+      <div class="kpi"><div class="kpi-label">Requests OK</div><div id="kpiReqsOk" class="kpi-value">0</div></div>
+      <div class="kpi"><div class="kpi-label">VRAM Pesos</div><div id="kpiWeights" class="kpi-value">—</div></div>
+      <div class="kpi"><div class="kpi-label">VRAM Estado</div><div id="kpiState" class="kpi-value">—</div></div>
+    </div>
+
+    <div class="slots-bar-wrap">
+      <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:4px;">
+        <span>OCUPACIÓN DE SLOTS</span>
+        <span id="slotsPct">0/0</span>
+      </div>
+      <div class="slots-bar-bg"><div id="slotsBarFill" class="slots-bar-fill"></div></div>
+    </div>
+
+    <div class="hs-block">
+      <div class="hs-head">
+        <span>Hidden States &amp; CODI</span>
+        <span id="hsNanBadge" style="color:var(--green)">NaN/Inf: 0</span>
+      </div>
+      <div class="hs-mini-grid">
+        <div class="hs-cell"><div class="lbl">||h||₂ (decode)</div><div id="hsL2" class="val">0.00</div></div>
+        <div class="hs-cell"><div class="lbl">max|h| (decode)</div><div id="hsMaxAbs" class="val">0.00</div></div>
+        <div class="hs-cell"><div class="lbl">logit_margin</div><div id="hsMargin" class="val ok">0.00</div></div>
+        <div class="hs-cell"><div class="lbl">entropy</div><div id="hsEntropy" class="val">0.00</div></div>
+      </div>
+
+      <div class="cos-rows">
+        <div class="cos-row"><span>CODI K1</span><div class="cos-bar-bg"><div id="cosBar1" class="cos-bar-fill"></div></div><span id="cosVal1">0.00</span></div>
+        <div class="cos-row"><span>CODI K2</span><div class="cos-bar-bg"><div id="cosBar2" class="cos-bar-fill"></div></div><span id="cosVal2">0.00</span></div>
+        <div class="cos-row"><span>CODI K3</span><div class="cos-bar-bg"><div id="cosBar3" class="cos-bar-fill"></div></div><span id="cosVal3">0.00</span></div>
+      </div>
+
+      <div class="spark-wrap">
+        <div class="spark-legend">
+          <span style="color:var(--amber)">— logit_margin</span>
+          <span style="color:var(--green)">— ||h||₂</span>
+        </div>
+        <svg id="hsSparkSvg" viewBox="0 0 280 54" width="100%" height="54" preserveAspectRatio="none">
+          <polyline id="sparkMarginLine" fill="none" stroke="#f59e0b" stroke-width="1.6" points="" />
+          <polyline id="sparkNormLine" fill="none" stroke="#10b981" stroke-width="1.4" points="" />
+        </svg>
+      </div>
+    </div>
+
+    <details id="rawPromDetails" class="raw-prom">
+      <summary>Ver texto crudo /metrics (Prometheus 0.0.4)</summary>
+      <pre id="rawPromPre">Cargando...</pre>
+    </details>
+  </aside>
+</main>
+
+<script>
+(() => {
+  const apiKeyInput = document.getElementById('apiKeyInput');
+  const savedKey = localStorage.getItem('codi_api_key');
+  if (savedKey !== null) apiKeyInput.value = savedKey;
+  apiKeyInput.addEventListener('input', () => localStorage.setItem('codi_api_key', apiKeyInput.value));
+
+  const chatLog = document.getElementById('chatLog');
+  const promptInput = document.getElementById('promptInput');
+  const sendBtn = document.getElementById('sendBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const burst4Btn = document.getElementById('burst4Btn');
+  const burst8Btn = document.getElementById('burst8Btn');
+  const burstBox = document.getElementById('burstBox');
+  const burstSummary = document.getElementById('burstSummary');
+  const burstTbody = document.getElementById('burstTbody');
+
+  function authHeaders() {
+    const k = apiKeyInput.value.trim();
+    const h = { 'Content-Type': 'application/json' };
+    if (k) h['Authorization'] = 'Bearer ' + k;
+    return h;
+  }
+
+  function fmtBytes(b) {
+    if (!b || b <= 0) return '0 B';
+    if (b >= 1e9) return (b / 1e9).toFixed(2) + ' GB';
+    if (b >= 1e6) return (b / 1e6).toFixed(0) + ' MB';
+    return (b / 1e3).toFixed(0) + ' KB';
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  function renderContent(text) {
+    const tcMatch = text.match(/<tool_call>([\s\S]*?)<\/tool_call>/);
+    if (!tcMatch) {
+      return '<div class="msg-bubble">' + escapeHtml(text) + '</div>';
+    }
+    const inner = tcMatch[1];
+    const fnMatch = inner.match(/<function=([^>\n]+)>/);
+    const fnName = fnMatch ? fnMatch[1].trim() : 'tool_call';
+    const params = [];
+    const paramRe = /<parameter=([^>\n]+)>([\s\S]*?)<\/parameter>/g;
+    let m;
+    while ((m = paramRe.exec(inner)) !== null) {
+      params.push({ k: m[1].trim(), v: m[2].trim() });
+    }
+    const before = text.slice(0, tcMatch.index).trim();
+    const after = text.slice(tcMatch.index + tcMatch[0].length).trim();
+    let html = '';
+    if (before) html += '<div class="msg-bubble">' + escapeHtml(before) + '</div>';
+    html += '<div class="tool-card"><div class="tool-card-head"><span>TOOL_CALL :: ' + escapeHtml(fnName) + '</span><span>EXEC</span></div>';
+    if (params.length) {
+      html += '<div class="tool-params">' + params.map(p =>
+        '<div class="tool-param"><span>' + escapeHtml(p.k) + '=</span>' + escapeHtml(p.v) + '</div>'
+      ).join('') + '</div>';
+    } else {
+      html += '<pre style="margin:0;color:var(--text)">' + escapeHtml(inner.trim()) + '</pre>';
+    }
+    html += '</div>';
+    if (after) html += '<div class="msg-bubble">' + escapeHtml(after) + '</div>';
+    return html;
+  }
+
+  function appendMessage(role, content, metrics) {
+    const wrap = document.createElement('div');
+    wrap.className = 'msg ' + role;
+    wrap.innerHTML = role === 'user'
+      ? '<div class="msg-bubble">' + escapeHtml(content) + '</div>'
+      : renderContent(content);
+    if (metrics) {
+      const b = document.createElement('div');
+      b.className = 'msg-badges';
+      b.innerHTML =
+        `<span class="badge">TTFT <strong>${metrics.ttft_ms}ms</strong></span>` +
+        `<span class="badge">Total <strong>${metrics.total_ms}ms</strong></span>` +
+        `<span class="badge"><strong>${metrics.decode_tps}</strong> tok/s</span>` +
+        `<span class="badge amber"><strong>${escapeHtml(metrics.batch_mode || 'single')}</strong></span>`;
+      wrap.appendChild(b);
+    }
+    chatLog.appendChild(wrap);
+    chatLog.scrollTop = chatLog.scrollHeight;
+    return wrap;
+  }
+
+  async function sendChat(text) {
+    const prompt = (text !== undefined ? text : promptInput.value).trim();
+    if (!prompt) return;
+    if (text === undefined) promptInput.value = '';
+    appendMessage('user', prompt);
+
+    const priority = parseInt(document.getElementById('prioritySel').value, 10);
+    const maxTokens = parseInt(document.getElementById('maxTokensInput').value, 10) || 96;
+    const useStream = document.getElementById('streamCheck').checked;
+    const includeTelemetry = document.getElementById('telemetryCheck').checked;
+
+    const assistantNode = appendMessage('assistant', '...');
+    sendBtn.disabled = true;
+
+    try {
+      const resp = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: prompt }],
+          max_tokens: maxTokens,
+          priority,
+          stream: useStream,
+          include_telemetry: includeTelemetry
+        })
+      });
+
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({ error: { message: resp.statusText } }));
+        assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">HTTP ' +
+          resp.status + ': ' + escapeHtml(err.error?.message || resp.statusText) + '</div>';
+        return;
+      }
+
+      if (!useStream) {
+        const data = await resp.json();
+        const content = data.choices?.[0]?.message?.content || '';
+        assistantNode.innerHTML = renderContent(content);
+        if (data.codi_metrics) {
+          const b = document.createElement('div');
+          b.className = 'msg-badges';
+          const cm = data.codi_metrics;
+          b.innerHTML =
+            `<span class="badge">TTFT <strong>${cm.ttft_ms}ms</strong></span>` +
+            `<span class="badge">Total <strong>${cm.total_ms}ms</strong></span>` +
+            `<span class="badge"><strong>${cm.decode_tps}</strong> tok/s</span>` +
+            `<span class="badge amber"><strong>${escapeHtml(cm.batch_mode)}</strong></span>`;
+          assistantNode.appendChild(b);
+        }
+        return;
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let acc = '';
+      let finalMetrics = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const payload = trimmed.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          try {
+            const evt = JSON.parse(payload);
+            const delta = evt.choices?.[0]?.delta?.content;
+            if (delta) {
+              acc += delta;
+              assistantNode.innerHTML = '<div class="msg-bubble">' + escapeHtml(acc) + '</div>';
+              chatLog.scrollTop = chatLog.scrollHeight;
+            }
+            if (evt.codi_metrics) finalMetrics = evt.codi_metrics;
+          } catch (_) {}
+        }
+      }
+
+      assistantNode.innerHTML = renderContent(acc);
+      if (finalMetrics) {
+        const b = document.createElement('div');
+        b.className = 'msg-badges';
+        b.innerHTML =
+          `<span class="badge">TTFT <strong>${finalMetrics.ttft_ms}ms</strong></span>` +
+          `<span class="badge">Total <strong>${finalMetrics.total_ms}ms</strong></span>` +
+          `<span class="badge"><strong>${finalMetrics.decode_tps}</strong> tok/s</span>` +
+          `<span class="badge amber"><strong>${escapeHtml(finalMetrics.batch_mode)}</strong></span>`;
+        assistantNode.appendChild(b);
+      }
+    } catch (e) {
+      assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">Error: ' + escapeHtml(e.message) + '</div>';
+    } finally {
+      sendBtn.disabled = false;
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+  }
+
+  const BURST_PROMPTS = [
+    'Alerta: apagá las luces del estudio 2 inmediatamente',
+    'Alerta: pasá a cámara 3 y subí el micrófono del conductor',
+    'Alerta crítica: activar gráfica de emergencia en aire',
+    'Alerta: encendé iluminación del estudio 1 para corte en vivo',
+    'Alerta: pasá a cámara 3 por cambio de plano urgente',
+    'Alerta: apagá luces de estudio 2 al finalizar bloque',
+    'Alerta crítica: activar modo emergencia en control central',
+    'Alerta: explicame en 1 línea el estado de CODI'
+  ];
+
+  async function runBurst(n) {
+    burst4Btn.disabled = true;
+    burst8Btn.disabled = true;
+    burstBox.classList.add('visible');
+    burstSummary.textContent = `Disparando ráfaga simultánea de ${n} alertas...`;
+    burstTbody.innerHTML = '';
+
+    const t0 = performance.now();
+    const tasks = Array.from({ length: n }, (_, i) => {
+      const prompt = BURST_PROMPTS[i % BURST_PROMPTS.length];
+      return fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: prompt }],
+          max_tokens: 64,
+          priority: 0,
+          stream: false
+        })
+      }).then(async r => {
+        const data = await r.json().catch(() => ({}));
+        return { idx: i + 1, prompt, ok: r.ok, status: r.status, data };
+      }).catch(err => ({ idx: i + 1, prompt, ok: false, status: 'ERR', error: err.message }));
+    });
+
+    const results = await Promise.all(tasks);
+    const wallMs = performance.now() - t0;
+    let totalToks = 0;
+    let okCount = 0;
+
+    burstTbody.innerHTML = results.map(r => {
+      if (r.ok && r.data.codi_metrics) {
+        okCount++;
+        const cm = r.data.codi_metrics;
+        const toks = r.data.usage?.completion_tokens || 0;
+        totalToks += toks;
+        return `<tr>
+          <td>#${r.idx}</td>
+          <td>${escapeHtml(r.prompt.slice(0, 40))}</td>
+          <td>${cm.ttft_ms}ms</td>
+          <td>${cm.total_ms}ms</td>
+          <td>${cm.decode_tps}</td>
+          <td>${escapeHtml(cm.batch_mode)} (b=${cm.max_batch_seen || 1})</td>
+          <td style="color:var(--green)">OK (${toks}t)</td>
+        </tr>`;
+      }
+      return `<tr>
+        <td>#${r.idx}</td>
+        <td>${escapeHtml(r.prompt.slice(0, 40))}</td>
+        <td colspan="4">${escapeHtml(r.data?.error?.message || r.error || 'Error')}</td>
+        <td style="color:var(--red)">HTTP ${r.status}</td>
+      </tr>`;
+    }).join('');
+
+    const aggTps = wallMs > 0 ? ((totalToks * 1000) / wallMs).toFixed(1) : '0.0';
+    burstSummary.textContent =
+      `Ráfaga ×${n}: ${okCount}/${n} OK | Wall: ${wallMs.toFixed(0)}ms | Tokens totales: ${totalToks} | Throughput agregado: ${aggTps} tok/s`;
+
+    burst4Btn.disabled = false;
+    burst8Btn.disabled = false;
+  }
+
+  async function pollTelemetry() {
+    const statusPill = document.getElementById('statusPill');
+    const statusText = document.getElementById('statusText');
+    try {
+      const hResp = await fetch('/health');
+      if (!hResp.ok) throw new Error('health failed');
+      const health = await hResp.json();
+      statusPill.classList.remove('offline');
+      statusText.textContent = 'ONLINE';
+      document.getElementById('hdrBackend').textContent = health.backend;
+      document.getElementById('hdrModel').textContent = health.model;
+
+      const sResp = await fetch('/api/stats', { headers: authHeaders() });
+      if (sResp.ok) {
+        const st = await sResp.json();
+        const m = st.metrics;
+        const hw = st.hardware;
+        document.getElementById('hdrSlots').textContent = `${m.state_slots_used}/${m.state_slots_max}`;
+        document.getElementById('uptimeLbl').textContent = `${m.uptime_seconds}s`;
+        document.getElementById('kpiRunWait').textContent = `${m.num_requests_running} / ${m.num_requests_waiting}`;
+        document.getElementById('kpiBatch').textContent = String(m.batch_size_current);
+        document.getElementById('kpiTps').textContent = `${m.tokens_per_second_current} t/s`;
+        document.getElementById('kpiTtft').textContent = `${m.ttft_p50_ms} ms`;
+        document.getElementById('kpiGenToks').textContent = String(m.generation_tokens_total);
+        document.getElementById('kpiReqsOk').textContent = String(m.requests_total.ok || 0);
+        document.getElementById('kpiWeights').textContent = fmtBytes(hw.vram_weights_bytes);
+        document.getElementById('kpiState').textContent = fmtBytes(hw.vram_state_bytes);
+        const pct = m.state_slots_max > 0 ? Math.min(100, (m.state_slots_used / m.state_slots_max) * 100) : 0;
+        document.getElementById('slotsPct').textContent = `${m.state_slots_used}/${m.state_slots_max}`;
+        document.getElementById('slotsBarFill').style.width = pct + '%';
+
+        if (m.telemetry) {
+          const tel = m.telemetry;
+          const l2 = tel.hidden_l2_norm?.decode ?? tel.hidden_l2_norm?.codi ?? 0;
+          const maxA = tel.hidden_max_abs?.decode ?? tel.hidden_max_abs?.codi ?? 0;
+          document.getElementById('hsL2').textContent = Number(l2).toFixed(2);
+          document.getElementById('hsMaxAbs').textContent = Number(maxA).toFixed(2);
+          document.getElementById('hsMargin').textContent = Number(tel.logit_margin_last || 0).toFixed(2);
+          document.getElementById('hsEntropy').textContent = Number(tel.logit_entropy || 0).toFixed(2);
+          const anom = tel.numerical_anomalies_total || {};
+          const totAnom = (anom.nan || 0) + (anom.inf || 0) + (anom.overflow || 0);
+          const nanEl = document.getElementById('hsNanBadge');
+          nanEl.textContent = `NaN/Inf: ${totAnom}`;
+          nanEl.style.color = totAnom > 0 ? 'var(--red)' : 'var(--green)';
+
+          const cos = tel.latent_cosine_similarity || {};
+          for (const k of ['1', '2', '3']) {
+            const v = Math.max(0, Math.min(1, Number(cos[k] || 0)));
+            document.getElementById('cosBar' + k).style.width = (v * 100).toFixed(1) + '%';
+            document.getElementById('cosVal' + k).textContent = v.toFixed(2);
+          }
+        }
+      }
+
+      const tResp = await fetch('/api/telemetry?limit=40', { headers: authHeaders() });
+      if (tResp.ok) {
+        const tData = await tResp.json();
+        const evs = tData.events || [];
+        if (evs.length >= 2) {
+          const w = 280, h = 50, pad = 3;
+          const margins = evs.map(e => Number(e.logit_margin || 0));
+          const norms = evs.map(e => Number(e.hidden_l2_norm || 0));
+          const maxM = Math.max(1, ...margins);
+          const maxN = Math.max(1, ...norms);
+          const toPts = (arr, maxV) => arr.map((v, i) => {
+            const x = ((i / (arr.length - 1)) * (w - pad * 2) + pad).toFixed(1);
+            const y = (h - pad - (v / maxV) * (h - pad * 2)).toFixed(1);
+            return `${x},${y}`;
+          }).join(' ');
+          document.getElementById('sparkMarginLine').setAttribute('points', toPts(margins, maxM));
+          document.getElementById('sparkNormLine').setAttribute('points', toPts(norms, maxN));
+        }
+      }
+
+      if (document.getElementById('rawPromDetails').open) {
+        const pResp = await fetch('/metrics');
+        if (pResp.ok) {
+          document.getElementById('rawPromPre').textContent = await pResp.text();
+        }
+      }
+    } catch (_) {
+      statusPill.classList.add('offline');
+      statusText.textContent = 'OFFLINE';
+    }
+  }
+
+  sendBtn.addEventListener('click', () => sendChat());
+  clearBtn.addEventListener('click', () => { chatLog.innerHTML = ''; burstBox.classList.remove('visible'); });
+  promptInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+  });
+  document.querySelectorAll('.quick-btn').forEach(btn => {
+    btn.addEventListener('click', () => sendChat(btn.dataset.prompt));
+  });
+  burst4Btn.addEventListener('click', () => runBurst(4));
+  burst8Btn.addEventListener('click', () => runBurst(8));
+  document.getElementById('rawPromDetails').addEventListener('toggle', () => pollTelemetry());
+
+  pollTelemetry();
+  setInterval(pollTelemetry, 1000);
+})();
+</script>
+</body>
+</html>

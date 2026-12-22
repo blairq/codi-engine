@@ -10,11 +10,12 @@ namespace {
 //   2) Des-rotar: Y = H_outer @ (X @ H_inner)   (note H_outer NO transpuesta)
 //   3) Escalar:   V = Y * gamma_final
 //   4) Re-rotar:  Z = (H_outer^T @ V) @ H_inner (note H_outer TRANSPUESTA)
-__global__ void k_codi_bridge(float* __restrict__ x_res,
+__global__ void k_codi_bridge(float* __restrict__ x_res_base,
                               const float* __restrict__ h_outer,
                               const float* __restrict__ gamma_final,
                               int hidden_size, int h_outer_dim,
                               float eps, bool is_rotated) {
+    float* x_res = x_res_base + static_cast<size_t>(blockIdx.x) * hidden_size;
     extern __shared__ float smem[];
     // smem: s_a[hidden_size], s_b[hidden_size], s_red[8]
     float* s_a = smem;
@@ -155,6 +156,37 @@ __global__ void k_increment_pos(int32_t* d_cur_pos) {
     }
 }
 
+__global__ void k_increment_pos_multislot(int32_t* d_cur_pos_slots, const uint32_t* d_slot_ids, int batch_b) {
+    int i = threadIdx.x;
+    if (i < batch_b) {
+        d_cur_pos_slots[d_slot_ids[i]] += 1;
+    }
+}
+
+__global__ void k_gather_x_res_slots(const float* __restrict__ d_x_res_slots,
+                                     const uint32_t* __restrict__ d_slot_ids,
+                                     float* __restrict__ d_x_res_batch,
+                                     int hidden_size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden_size) return;
+    int b = blockIdx.y;
+    uint32_t sid = d_slot_ids[b];
+    d_x_res_batch[static_cast<size_t>(b) * hidden_size + i] =
+        d_x_res_slots[static_cast<size_t>(sid) * hidden_size + i];
+}
+
+__global__ void k_scatter_x_res_slots(const float* __restrict__ d_x_res_batch,
+                                      const uint32_t* __restrict__ d_slot_ids,
+                                      float* __restrict__ d_x_res_slots,
+                                      int hidden_size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden_size) return;
+    int b = blockIdx.y;
+    uint32_t sid = d_slot_ids[b];
+    d_x_res_slots[static_cast<size_t>(sid) * hidden_size + i] =
+        d_x_res_batch[static_cast<size_t>(b) * hidden_size + i];
+}
+
 __global__ void k_add_pos(int32_t* d_cur_pos, int32_t delta) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         (*d_cur_pos) += delta;
@@ -178,8 +210,32 @@ void launch_codi_bridge(float* d_x_res, const float* d_h_outer_or_null, const fl
         d_x_res, d_h_outer_or_null, d_gamma_final, hidden_size, h_outer_dim, rms_norm_eps, is_rotated);
 }
 
+void launch_codi_bridge_batch(float* d_x_res_batch, const float* d_h_outer_or_null, const float* d_gamma_final,
+                              int hidden_size, int h_outer_dim,
+                              float rms_norm_eps, bool is_rotated, int batch_b, cudaStream_t stream) {
+    size_t smem_bytes = static_cast<size_t>(2 * hidden_size + 8) * sizeof(float);
+    k_codi_bridge<<<batch_b, 256, smem_bytes, stream>>>(
+        d_x_res_batch, d_h_outer_or_null, d_gamma_final, hidden_size, h_outer_dim, rms_norm_eps, is_rotated);
+}
+
+void launch_gather_x_res_slots(const float* d_x_res_slots, const uint32_t* d_slot_ids,
+                               float* d_x_res_batch, int hidden_size, int batch_b, cudaStream_t stream) {
+    dim3 grid((hidden_size + 255) / 256, batch_b);
+    k_gather_x_res_slots<<<grid, 256, 0, stream>>>(d_x_res_slots, d_slot_ids, d_x_res_batch, hidden_size);
+}
+
+void launch_scatter_x_res_slots(const float* d_x_res_batch, const uint32_t* d_slot_ids,
+                                float* d_x_res_slots, int hidden_size, int batch_b, cudaStream_t stream) {
+    dim3 grid((hidden_size + 255) / 256, batch_b);
+    k_scatter_x_res_slots<<<grid, 256, 0, stream>>>(d_x_res_batch, d_slot_ids, d_x_res_slots, hidden_size);
+}
+
 void launch_increment_pos(int32_t* d_cur_pos, cudaStream_t stream) {
     k_increment_pos<<<1, 1, 0, stream>>>(d_cur_pos);
+}
+
+void launch_increment_pos_multislot(int32_t* d_cur_pos_slots, const uint32_t* d_slot_ids, int batch_b, cudaStream_t stream) {
+    k_increment_pos_multislot<<<1, 32, 0, stream>>>(d_cur_pos_slots, d_slot_ids, batch_b);
 }
 
 void launch_add_pos(int32_t* d_cur_pos, int32_t delta, cudaStream_t stream) {

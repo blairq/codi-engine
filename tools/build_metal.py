@@ -162,7 +162,16 @@ def main() -> int:
 
     print("@@TP pasos=shaders,dylib", flush=True)
     print('@@TP fase=shaders tope=120 detalle="Compilando codi_kernels.metal -> codi_kernels.metallib"', flush=True)
-    compile_metallib(args.out_dir, verbose=args.verbose)
+    try:
+        compile_metallib(args.out_dir, verbose=args.verbose)
+    except RuntimeError as e:
+        print(
+            f"[AVISO] No se pudo compilar .metallib AOT ({e}). "
+            f"Continuando con libcodi_metal.dylib (usará compilación JIT runtime desde {METAL_SRC.name}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        print('@@TP hecho=2 total=2 unidad=pasos detalle="Fallback JIT (sin .metallib AOT)"', flush=True)
 
     print('@@TP fase=dylib tope=120 detalle="Compilando build-metal/libcodi_metal.dylib (-O3 -fobjc-arc)"', flush=True)
     out_lib = compile_dylib(args.out_dir, verbose=args.verbose)

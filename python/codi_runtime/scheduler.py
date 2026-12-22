@@ -1,0 +1,505 @@
+"""Continuous Batching Scheduler for codi_runtime (multi-slot + SSE streaming)."""
+from __future__ import annotations
+
+import heapq
+import itertools
+import queue
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Iterator
+
+from .engine import CodiRuntime
+from .metrics import PrometheusMetrics, StepTelemetryEvent
+
+
+@dataclass
+class GenerationResult:
+    request_id: str
+    text: str
+    token_ids: list[int]
+    prompt_tokens: int
+    completion_tokens: int
+    finish_reason: str
+    ttft_ms: float
+    total_ms: float
+    decode_tps: float
+    batch_mode: str
+    slot_id: int
+    max_batch_seen: int = 1
+    telemetry: list[dict[str, Any]] = field(default_factory=list)
+
+    def metrics_dict(self) -> dict[str, object]:
+        return {
+            "ttft_ms": round(self.ttft_ms, 2),
+            "total_ms": round(self.total_ms, 2),
+            "decode_tps": round(self.decode_tps, 2),
+            "batch_mode": self.batch_mode,
+            "slot_id": self.slot_id,
+            "max_batch_seen": self.max_batch_seen,
+        }
+
+
+@dataclass
+class StreamChunk:
+    token_id: int | None = None
+    text_delta: str = ""
+    done: bool = False
+    result: GenerationResult | None = None
+    error: str | None = None
+
+
+@dataclass
+class GenerationRequest:
+    messages: list[dict[str, str]] | None = None
+    prompt: str | None = None
+    prompt_ids: list[int] | None = None
+    max_tokens: int = 128
+    priority: int = 1  # 0 = high (critical alert), 1 = normal
+    stream: bool = False
+    use_prefix_snapshot: bool = True
+    include_telemetry: bool = False
+    request_id: str = field(default_factory=lambda: f"chatcmpl-{uuid.uuid4().hex[:16]}")
+
+    # Runtime state managed by the scheduler
+    token_queue: queue.Queue[StreamChunk] = field(default_factory=queue.Queue)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    result: GenerationResult | None = None
+    error: Exception | None = None
+    created_at: float = field(default_factory=time.perf_counter)
+    telemetry_events: list[StepTelemetryEvent] = field(default_factory=list)
+
+
+@dataclass
+class _ActiveSlot:
+    slot_id: int
+    request: GenerationRequest
+    prompt_tokens: int
+    gen_ids: list[int] = field(default_factory=list)
+    cur_tok: int = 0
+    emitted_text: str = ""
+    started_at: float = 0.0
+    first_token_at: float = 0.0
+    last_token_at: float = 0.0
+    used_trie: bool = False
+    max_batch_seen: int = 1
+
+
+class ContinuousBatchScheduler:
+    """Background continuous-batching scheduler serving concurrent requests over `max_slots`."""
+
+    def __init__(
+        self,
+        runtime: CodiRuntime,
+        metrics: PrometheusMetrics | None = None,
+        *,
+        trie_max_draft: int = 6,
+    ):
+        self.runtime = runtime
+        self.metrics = metrics or PrometheusMetrics()
+        self.trie_max_draft = int(trie_max_draft)
+
+        self.metrics.set_model_memory(
+            weights_bytes=int(runtime.info.vram_weights_bytes),
+            state_bytes=int(runtime.info.vram_state_bytes),
+            slots_max=runtime.max_slots,
+        )
+
+        self._cond = threading.Condition()
+        self._waiting: list[tuple[int, int, GenerationRequest]] = []
+        self._seq = itertools.count()
+        self._stop_flag = False
+        self._thread: threading.Thread | None = None
+        self._telemetry_lock = threading.Lock()
+        self._telemetry_ring: deque[StepTelemetryEvent] = deque(maxlen=200)
+
+    def get_recent_telemetry(self, limit: int = 100) -> list[dict[str, Any]]:
+        n = max(1, min(200, int(limit)))
+        with self._telemetry_lock:
+            items = list(self._telemetry_ring)[-n:]
+        return [ev.to_dict() for ev in items]
+
+    def _record_telemetry(self, slot: _ActiveSlot, event: StepTelemetryEvent) -> None:
+        with self._telemetry_lock:
+            self._telemetry_ring.append(event)
+        self.metrics.observe_telemetry(event)
+        self.runtime.emit_telemetry(event)
+        if slot.request.include_telemetry:
+            slot.request.telemetry_events.append(event)
+
+    def start(self) -> None:
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_flag = False
+            self._thread = threading.Thread(target=self._loop, name="codi-scheduler", daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._stop_flag = True
+            self._cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
+
+    def submit(self, request: GenerationRequest) -> GenerationRequest:
+        if self._thread is None or not self._thread.is_alive():
+            self.start()
+        with self._cond:
+            heapq.heappush(self._waiting, (int(request.priority), next(self._seq), request))
+            self._cond.notify()
+        return request
+
+    def generate(
+        self,
+        *,
+        messages: list[dict[str, str]] | None = None,
+        prompt: str | None = None,
+        max_tokens: int = 128,
+        priority: int = 1,
+        use_prefix_snapshot: bool = True,
+        include_telemetry: bool = False,
+    ) -> GenerationResult:
+        req = GenerationRequest(
+            messages=messages,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            priority=priority,
+            stream=False,
+            use_prefix_snapshot=use_prefix_snapshot,
+            include_telemetry=include_telemetry,
+        )
+        self.submit(req)
+        req.done_event.wait()
+        if req.error is not None:
+            raise req.error
+        assert req.result is not None
+        return req.result
+
+    def stream(
+        self,
+        *,
+        messages: list[dict[str, str]] | None = None,
+        prompt: str | None = None,
+        max_tokens: int = 128,
+        priority: int = 1,
+        use_prefix_snapshot: bool = True,
+        include_telemetry: bool = False,
+    ) -> Iterator[StreamChunk]:
+        req = GenerationRequest(
+            messages=messages,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            priority=priority,
+            stream=True,
+            use_prefix_snapshot=use_prefix_snapshot,
+            include_telemetry=include_telemetry,
+        )
+        self.submit(req)
+        while True:
+            chunk = req.token_queue.get()
+            yield chunk
+            if chunk.done:
+                break
+
+    # ------------------------------------------------------------------
+    # Internal scheduler loop
+    # ------------------------------------------------------------------
+    def _prepare_prompt(self, req: GenerationRequest) -> tuple[list[int], bool, str]:
+        if req.prompt_ids is not None:
+            return list(req.prompt_ids), req.use_prefix_snapshot, ""
+        if req.messages is not None:
+            text, restore_prefix = self.runtime.format_chat_prompt(
+                req.messages,
+                use_prefix_snapshot=req.use_prefix_snapshot,
+            )
+            hint = " ".join(m.get("content", "") for m in req.messages if m.get("role") == "user")
+        else:
+            raw = req.prompt or ""
+            text, restore_prefix = self.runtime.format_chat_prompt(
+                [{"role": "user", "content": raw}],
+                use_prefix_snapshot=req.use_prefix_snapshot,
+            )
+            hint = raw
+        ids = self.runtime.encode(text)
+        return ids, restore_prefix, hint
+
+    def _emit_token(self, slot: _ActiveSlot, tok_id: int) -> None:
+        slot.gen_ids.append(tok_id)
+        full_text = self.runtime.decode(slot.gen_ids, skip_special_tokens=True)
+        # Avoid flushing incomplete trailing UTF-8 replacement chars mid-stream
+        safe_text = full_text[:-1] if full_text.endswith("\ufffd") else full_text
+        if len(safe_text) > len(slot.emitted_text):
+            delta = safe_text[len(slot.emitted_text) :]
+            slot.emitted_text = safe_text
+        else:
+            delta = ""
+        slot.request.token_queue.put(StreamChunk(token_id=tok_id, text_delta=delta, done=False))
+
+    def _finish_slot(self, slot: _ActiveSlot, finish_reason: str) -> None:
+        now = time.perf_counter()
+        final_text = self.runtime.decode(slot.gen_ids, skip_special_tokens=True)
+        if len(final_text) > len(slot.emitted_text):
+            tail = final_text[len(slot.emitted_text) :]
+            slot.emitted_text = final_text
+            slot.request.token_queue.put(StreamChunk(token_id=None, text_delta=tail, done=False))
+
+        ttft_s = max(0.0, slot.first_token_at - slot.request.created_at) if slot.first_token_at else 0.0
+        total_s = max(1e-6, now - slot.request.created_at)
+        dec_s = max(1e-6, now - slot.first_token_at) if slot.first_token_at else total_s
+        n_dec = max(1, len(slot.gen_ids) - 1) if len(slot.gen_ids) > 1 else len(slot.gen_ids)
+        decode_tps = n_dec / dec_s if n_dec > 0 else 0.0
+
+        if slot.max_batch_seen > 1:
+            batch_mode = "continuous_batch"
+        elif slot.used_trie:
+            batch_mode = "single_trie"
+        else:
+            batch_mode = "single"
+
+        res = GenerationResult(
+            request_id=slot.request.request_id,
+            text=final_text.strip(),
+            token_ids=list(slot.gen_ids),
+            prompt_tokens=slot.prompt_tokens,
+            completion_tokens=len(slot.gen_ids),
+            finish_reason=finish_reason,
+            ttft_ms=ttft_s * 1000.0,
+            total_ms=total_s * 1000.0,
+            decode_tps=decode_tps,
+            batch_mode=batch_mode,
+            slot_id=slot.slot_id,
+            max_batch_seen=slot.max_batch_seen,
+            telemetry=[ev.to_dict() for ev in slot.request.telemetry_events] if slot.request.include_telemetry else [],
+        )
+        slot.request.result = res
+        self.metrics.observe_e2e(total_s)
+        self.metrics.inc_request("ok")
+        slot.request.token_queue.put(StreamChunk(done=True, result=res))
+        slot.request.done_event.set()
+
+    def _fail_request(self, req: GenerationRequest, exc: Exception) -> None:
+        req.error = exc
+        self.metrics.inc_request("error")
+        req.token_queue.put(StreamChunk(done=True, error=str(exc)))
+        req.done_event.set()
+
+    def _loop(self) -> None:
+        max_slots = self.runtime.max_slots
+        free_slots: list[int] = list(range(max_slots))
+        active: dict[int, _ActiveSlot] = {}
+        eos_ids = self.runtime.eos_ids
+
+        while True:
+            # 1. Wait for work if idle
+            with self._cond:
+                while not active and not self._waiting and not self._stop_flag:
+                    self.metrics.set_queue_state(
+                        running=0,
+                        waiting=0,
+                        batch_size=0,
+                        slots_used=0,
+                        slots_max=max_slots,
+                    )
+                    self._cond.wait(timeout=0.5)
+                if self._stop_flag and not active and not self._waiting:
+                    break
+
+                # Admit as many waiting requests as free slots allow
+                to_admit: list[tuple[int, GenerationRequest]] = []
+                while free_slots and self._waiting:
+                    _, _, req = heapq.heappop(self._waiting)
+                    sid = free_slots.pop(0)
+                    to_admit.append((sid, req))
+                waiting_count = len(self._waiting)
+
+            # 2. Prefill newly admitted slots + batched CODI step
+            admitted_slots: list[_ActiveSlot] = []
+            for sid, req in to_admit:
+                try:
+                    prompt_ids, restore_prefix, hint = self._prepare_prompt(req)
+                    self.metrics.add_prompt_tokens(len(prompt_ids))
+                    self.runtime.set_mock_prompt_hint(sid, hint)
+                    self.runtime.reset_slot(sid, restore_prefix=restore_prefix)
+                    self.runtime.prefill_slot(sid, prompt_ids)
+                    admitted_slots.append(
+                        _ActiveSlot(
+                            slot_id=sid,
+                            request=req,
+                            prompt_tokens=len(prompt_ids),
+                            started_at=time.perf_counter(),
+                            max_batch_seen=max(1, len(active) + len(to_admit)),
+                        )
+                    )
+                except Exception as exc:
+                    free_slots.append(sid)
+                    free_slots.sort()
+                    self._fail_request(req, exc)
+
+            if admitted_slots:
+                try:
+                    slot_ids = [s.slot_id for s in admitted_slots]
+                    first_tokens = self.runtime.run_codi_batch(slot_ids)
+                    now = time.perf_counter()
+                    self.metrics.add_generation_tokens(len(first_tokens))
+                    for slot, first_tok in zip(admitted_slots, first_tokens):
+                        slot.first_token_at = now
+                        slot.last_token_at = now
+                        self.metrics.observe_ttft(now - slot.request.created_at)
+                        want_tel = slot.request.include_telemetry or self.runtime.has_telemetry_callbacks()
+                        if want_tel:
+                            tok_txt = "" if first_tok in eos_ids else self.runtime.decode([first_tok], skip_special_tokens=True)
+                            for k_step in range(4):
+                                ev = self.runtime.sample_step_telemetry(
+                                    request_id=slot.request.request_id,
+                                    slot_id=slot.slot_id,
+                                    stage="codi",
+                                    step_index=k_step,
+                                    token_id=first_tok if k_step == 3 else None,
+                                    token_text=tok_txt if k_step == 3 else "",
+                                )
+                                self._record_telemetry(slot, ev)
+                        if first_tok in eos_ids:
+                            self._finish_slot(slot, "stop")
+                            free_slots.append(slot.slot_id)
+                            free_slots.sort()
+                        else:
+                            slot.cur_tok = first_tok
+                            self._emit_token(slot, first_tok)
+                            if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
+                                self._finish_slot(slot, "length")
+                                free_slots.append(slot.slot_id)
+                                free_slots.sort()
+                            else:
+                                active[slot.slot_id] = slot
+                except Exception as exc:
+                    for slot in admitted_slots:
+                        free_slots.append(slot.slot_id)
+                        self._fail_request(slot.request, exc)
+                    free_slots.sort()
+
+            if not active:
+                continue
+
+            # Update max_batch_seen across active slots
+            cur_batch = len(active)
+            for s in active.values():
+                if cur_batch > s.max_batch_seen:
+                    s.max_batch_seen = cur_batch
+
+            with self._cond:
+                waiting_count = len(self._waiting)
+
+            self.metrics.set_queue_state(
+                running=cur_batch,
+                waiting=waiting_count,
+                batch_size=cur_batch,
+                slots_used=cur_batch,
+                slots_max=max_slots,
+            )
+
+            # 3. Single-slot Trie speculative decode fast path
+            if (
+                cur_batch == 1
+                and self.runtime.trie is not None
+                and self.runtime.has_verify_tokens
+                and 0 in active
+            ):
+                slot = active[0]
+                draft = self.runtime.trie.propose(slot.gen_ids, max_draft=self.trie_max_draft)
+                if draft:
+                    try:
+                        t_step = time.perf_counter()
+                        accepted = self.runtime.verify_tokens([slot.cur_tok] + draft)
+                        now = time.perf_counter()
+                        slot.used_trie = True
+                        self.metrics.add_trie_step(len(accepted))
+                        self.metrics.add_generation_tokens(len(accepted))
+                        itl = (now - slot.last_token_at) / max(1, len(accepted))
+                        self.metrics.observe_itl(itl)
+                        slot.last_token_at = now
+                        done_reason: str | None = None
+                        for tok in accepted:
+                            if tok in eos_ids:
+                                done_reason = "stop"
+                                break
+                            slot.cur_tok = tok
+                            self._emit_token(slot, tok)
+                            if slot.request.include_telemetry or self.runtime.has_telemetry_callbacks():
+                                tok_txt = self.runtime.decode([tok], skip_special_tokens=True)
+                                ev = self.runtime.sample_step_telemetry(
+                                    request_id=slot.request.request_id,
+                                    slot_id=slot.slot_id,
+                                    stage="decode",
+                                    step_index=len(slot.gen_ids) - 1,
+                                    token_id=tok,
+                                    token_text=tok_txt,
+                                )
+                                self._record_telemetry(slot, ev)
+                            if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
+                                done_reason = "length"
+                                break
+                        if done_reason is not None:
+                            del active[0]
+                            self._finish_slot(slot, done_reason)
+                            free_slots.append(0)
+                            free_slots.sort()
+                        continue
+                    except Exception as exc:
+                        del active[0]
+                        free_slots.append(0)
+                        free_slots.sort()
+                        self._fail_request(slot.request, exc)
+                        continue
+
+            # 4. General Continuous Batching decode step (1..max_slots in 1 native call)
+            ordered_slots = [active[sid] for sid in sorted(active.keys())]
+            slot_ids = [s.slot_id for s in ordered_slots]
+            in_tokens = [s.cur_tok for s in ordered_slots]
+            try:
+                next_tokens = self.runtime.decode_batch(slot_ids, in_tokens)
+                now = time.perf_counter()
+                self.metrics.add_generation_tokens(len(next_tokens))
+                for slot, nxt in zip(ordered_slots, next_tokens):
+                    self.metrics.observe_itl(now - slot.last_token_at)
+                    slot.last_token_at = now
+                    if nxt in eos_ids:
+                        del active[slot.slot_id]
+                        self._finish_slot(slot, "stop")
+                        free_slots.append(slot.slot_id)
+                    else:
+                        slot.cur_tok = nxt
+                        self._emit_token(slot, nxt)
+                        if slot.request.include_telemetry or self.runtime.has_telemetry_callbacks():
+                            tok_txt = self.runtime.decode([nxt], skip_special_tokens=True)
+                            ev = self.runtime.sample_step_telemetry(
+                                request_id=slot.request.request_id,
+                                slot_id=slot.slot_id,
+                                stage="decode",
+                                step_index=len(slot.gen_ids) - 1,
+                                token_id=nxt,
+                                token_text=tok_txt,
+                            )
+                            self._record_telemetry(slot, ev)
+                        if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
+                            del active[slot.slot_id]
+                            self._finish_slot(slot, "length")
+                            free_slots.append(slot.slot_id)
+                free_slots.sort()
+            except Exception as exc:
+                for slot in ordered_slots:
+                    active.pop(slot.slot_id, None)
+                    free_slots.append(slot.slot_id)
+                    self._fail_request(slot.request, exc)
+                free_slots.sort()
+
+        self.metrics.set_queue_state(
+            running=0,
+            waiting=0,
+            batch_size=0,
+            slots_used=0,
+            slots_max=max_slots,
+        )

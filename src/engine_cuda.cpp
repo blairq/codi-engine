@@ -61,6 +61,8 @@ struct GdnLayerGpu {
     // Copia maestra de solo lectura del snapshot de prefijo (si existe)
     float* snap_conv_state = nullptr;
     float* snap_recurrent_state = nullptr;
+    size_t conv_state_elems = 0;
+    size_t recurrent_state_elems = 0;
     size_t conv_state_bytes = 0;
     size_t recurrent_state_bytes = 0;
 };
@@ -71,11 +73,15 @@ struct AttnLayerGpu {
     float* q_norm_w = nullptr;
     float* k_norm_w = nullptr;
 
-    // KV-cache de trabajo [max_ctx, Hkv, D] (INT8 o FP32) + escalas [max_ctx, Hkv]
+    // KV-cache de trabajo [max_slots, max_ctx, Hkv, D] (INT8 o FP32) + escalas [max_slots, max_ctx, Hkv]
     void* k_cache = nullptr;
     void* v_cache = nullptr;
     __half* k_scales = nullptr;
     __half* v_scales = nullptr;
+    size_t kv_slot_elems = 0;
+    size_t kv_slot_bytes = 0;
+    size_t scale_slot_elems = 0;
+    size_t scale_slot_bytes = 0;
 
     // Copia maestra del snapshot de prefijo (primeros prefix_num_tokens)
     void* snap_k_cache = nullptr;
@@ -118,7 +124,8 @@ struct CodiGpuWorkspace {
     float* logits = nullptr;          // [V_act]
     float* argmax_vals = nullptr;     // [64]
     uint32_t* argmax_idxs = nullptr;  // [64]
-    int32_t* d_cur_pos = nullptr;     // [1] en GPU (permite CUDA Graph persistente!)
+    int32_t* d_cur_pos = nullptr;     // [max_slots] en GPU (permite CUDA Graph persistente!)
+    int32_t* d_slot_prefix_len = nullptr; // [max_slots] en GPU (0 o prefix_num_tokens para Prefix KV Zero-Copy!)
     uint32_t* d_in_token = nullptr;   // [1] en GPU
     uint32_t* d_out_token = nullptr;  // [1] en GPU
 
@@ -137,9 +144,10 @@ struct CodiGpuWorkspace {
     float* mlp_act_b = nullptr;       // [M, inter]
     float* logits_b = nullptr;        // [M, V_act] para verify_tokens
     uint32_t* d_in_tokens_b = nullptr;// [M]
+    uint32_t* d_slot_ids_b = nullptr; // [M] para decode_batch / run_codi_batch
     int32_t* d_pos_b = nullptr;       // [M]
     int32_t* d_pos_bak = nullptr;     // [1] backup de d_cur_pos para verify_tokens
-    uint32_t* d_verify_preds = nullptr;// [M] predicciones argmax en verify_tokens
+    uint32_t* d_verify_preds = nullptr;// [M] predicciones argmax en verify_tokens / batch
 };
 
 } // namespace
@@ -151,6 +159,7 @@ struct Engine::Impl {
     cudaStream_t stream = nullptr;
 
     std::vector<void*> gpu_allocs;
+    std::vector<void*> slot_allocs;
     std::vector<LayerGpu> layers;
     GpuTensor embed_tokens;
     GpuTensor lm_head;
@@ -166,6 +175,9 @@ struct Engine::Impl {
     bool has_pruned_lm_head = false;
     bool has_prefix_snapshot = false;
     uint32_t max_ctx = 4096;
+    uint32_t slot_kv_cap = 2048;
+    uint32_t max_slots = 1;
+    static constexpr uint32_t kMaxSupportedSlots = 32;
     uint32_t had_down_block = 0;
     uint32_t had_o_block = 0;
     uint32_t had_out_block = 0;
@@ -174,6 +186,7 @@ struct Engine::Impl {
 
     uint64_t vram_weights_bytes = 0;
     uint64_t vram_state_bytes = 0;
+    uint64_t vram_slot_bytes = 0;
     std::atomic<bool> processing{false};
     bool hibernated = false;
 
@@ -187,6 +200,9 @@ struct Engine::Impl {
 
     cudaGraph_t verify_graphs[cuda_kernels::kPrefillTile + 1]{};
     cudaGraphExec_t verify_graph_execs[cuda_kernels::kPrefillTile + 1]{};
+
+    cudaGraph_t decode_batch_graphs[cuda_kernels::kPrefillTile + 1]{};
+    cudaGraphExec_t decode_batch_graph_execs[cuda_kernels::kPrefillTile + 1]{};
 
     ~Impl() {
         release_gpu_resources();
@@ -204,6 +220,42 @@ struct Engine::Impl {
         if (is_state) vram_state_bytes += bytes;
         else          vram_weights_bytes += bytes;
         return ptr;
+    }
+
+    void* gpu_slot_alloc(size_t bytes, std::string* err_out) {
+        if (bytes == 0) return nullptr;
+        void* ptr = nullptr;
+        cudaError_t e = cudaMalloc(&ptr, bytes);
+        if (e != cudaSuccess) {
+            if (err_out) *err_out = std::string("cudaMalloc (slot) failed: ") + cudaGetErrorString(e);
+            return nullptr;
+        }
+        slot_allocs.push_back(ptr);
+        vram_slot_bytes += bytes;
+        vram_state_bytes += bytes;
+        return ptr;
+    }
+
+    void release_slot_allocs() {
+        destroy_graphs();
+        if (stream) cudaStreamSynchronize(stream);
+        for (void* p : slot_allocs) {
+            cudaFree(p);
+        }
+        slot_allocs.clear();
+        vram_state_bytes -= vram_slot_bytes;
+        vram_slot_bytes = 0;
+        ws.x_res = nullptr;
+        ws.d_cur_pos = nullptr;
+        ws.d_slot_prefix_len = nullptr;
+        for (auto& lg : layers) {
+            lg.gdn.conv_state = nullptr;
+            lg.gdn.recurrent_state = nullptr;
+            lg.attn.k_cache = nullptr;
+            lg.attn.v_cache = nullptr;
+            lg.attn.k_scales = nullptr;
+            lg.attn.v_scales = nullptr;
+        }
     }
 
     void* upload_bytes(const void* src, size_t bytes, bool is_state, std::string* err_out) {
@@ -290,12 +342,14 @@ struct Engine::Impl {
         for (int m = 0; m <= cuda_kernels::kPrefillTile; ++m) {
             if (verify_graph_execs[m]) { cudaGraphExecDestroy(verify_graph_execs[m]); verify_graph_execs[m] = nullptr; }
             if (verify_graphs[m]) { cudaGraphDestroy(verify_graphs[m]); verify_graphs[m] = nullptr; }
+            if (decode_batch_graph_execs[m]) { cudaGraphExecDestroy(decode_batch_graph_execs[m]); decode_batch_graph_execs[m] = nullptr; }
+            if (decode_batch_graphs[m]) { cudaGraphDestroy(decode_batch_graphs[m]); decode_batch_graphs[m] = nullptr; }
         }
     }
 
     void release_gpu_resources() {
         cudaSetDevice(device_index);
-        destroy_graphs();
+        release_slot_allocs();
         if (stream) {
             cudaStreamSynchronize(stream);
             cudaStreamDestroy(stream);
@@ -309,6 +363,7 @@ struct Engine::Impl {
         ws = CodiGpuWorkspace{};
         vram_weights_bytes = 0;
         vram_state_bytes = 0;
+        vram_slot_bytes = 0;
     }
 
     bool init_gpu(std::string* err_out) {
@@ -323,6 +378,8 @@ struct Engine::Impl {
 
         max_ctx = std::max<uint32_t>(cfg.max_context, m.prefix_num_tokens + 1024);
         if (max_ctx > 32768) max_ctx = 32768;
+        // Prefix KV Zero-Copy: si existe snapshot de prefijo, cada slot solo aloja un sufijo privado de 2048 tokens!
+        slot_kv_cap = (has_prefix_snapshot && m.prefix_num_tokens > 0) ? 2048u : max_ctx;
         rotary_dim = static_cast<uint32_t>(static_cast<float>(m.head_dim) * m.partial_rotary_factor + 0.5f);
 
         if (file.has_hadamard()) {
@@ -396,19 +453,18 @@ struct Engine::Impl {
                 lg.gdn.norm_w = upload_f32_opt(pfx + "gdn.norm.weight", true, err_out);
                 if (!lg.gdn.norm_w) return false;
 
-                lg.gdn.conv_state_bytes = static_cast<size_t>(conv_dim) * (m.linear_conv_kernel_dim - 1) * sizeof(float);
-                lg.gdn.recurrent_state_bytes = static_cast<size_t>(m.linear_num_value_heads) *
-                                               m.linear_key_head_dim * m.linear_value_head_dim * sizeof(float);
-                lg.gdn.conv_state = static_cast<float*>(gpu_alloc(lg.gdn.conv_state_bytes, true, err_out));
-                lg.gdn.recurrent_state = static_cast<float*>(gpu_alloc(lg.gdn.recurrent_state_bytes, true, err_out));
+                lg.gdn.conv_state_elems = static_cast<size_t>(conv_dim) * (m.linear_conv_kernel_dim - 1);
+                lg.gdn.recurrent_state_elems = static_cast<size_t>(m.linear_num_value_heads) *
+                                               m.linear_key_head_dim * m.linear_value_head_dim;
+                lg.gdn.conv_state_bytes = lg.gdn.conv_state_elems * sizeof(float);
+                lg.gdn.recurrent_state_bytes = lg.gdn.recurrent_state_elems * sizeof(float);
                 lg.gdn.bak_conv_state = static_cast<float*>(gpu_alloc(lg.gdn.conv_state_bytes, true, err_out));
                 lg.gdn.bak_recurrent_state = static_cast<float*>(gpu_alloc(lg.gdn.recurrent_state_bytes, true, err_out));
                 lg.gdn.bak_qkvz = static_cast<float*>(gpu_alloc(
                     static_cast<size_t>(cuda_kernels::kPrefillTile) * lg.gdn.w_qkvz.out_f * sizeof(float), true, err_out));
                 lg.gdn.bak_ab = static_cast<float*>(gpu_alloc(
                     static_cast<size_t>(cuda_kernels::kPrefillTile) * lg.gdn.w_ab.out_f * sizeof(float), true, err_out));
-                if (!lg.gdn.conv_state || !lg.gdn.recurrent_state ||
-                    !lg.gdn.bak_conv_state || !lg.gdn.bak_recurrent_state ||
+                if (!lg.gdn.bak_conv_state || !lg.gdn.bak_recurrent_state ||
                     !lg.gdn.bak_qkvz || !lg.gdn.bak_ab) return false;
 
                 if (has_prefix_snapshot) {
@@ -428,16 +484,11 @@ struct Engine::Impl {
                 if (!lg.attn.q_norm_w || !lg.attn.k_norm_w) return false;
 
                 size_t elem_sz = m.kv_int8_hadamard ? sizeof(int8_t) : sizeof(float);
-                size_t kv_bytes = static_cast<size_t>(max_ctx) * m.num_key_value_heads * m.head_dim * elem_sz;
-                lg.attn.k_cache = gpu_alloc(kv_bytes, true, err_out);
-                lg.attn.v_cache = gpu_alloc(kv_bytes, true, err_out);
-                if (!lg.attn.k_cache || !lg.attn.v_cache) return false;
-
+                lg.attn.kv_slot_elems = static_cast<size_t>(slot_kv_cap) * m.num_key_value_heads * m.head_dim;
+                lg.attn.kv_slot_bytes = lg.attn.kv_slot_elems * elem_sz;
                 if (m.kv_int8_hadamard) {
-                    size_t sc_bytes = static_cast<size_t>(max_ctx) * m.num_key_value_heads * sizeof(__half);
-                    lg.attn.k_scales = static_cast<__half*>(gpu_alloc(sc_bytes, true, err_out));
-                    lg.attn.v_scales = static_cast<__half*>(gpu_alloc(sc_bytes, true, err_out));
-                    if (!lg.attn.k_scales || !lg.attn.v_scales) return false;
+                    lg.attn.scale_slot_elems = static_cast<size_t>(slot_kv_cap) * m.num_key_value_heads;
+                    lg.attn.scale_slot_bytes = lg.attn.scale_slot_elems * sizeof(__half);
                 }
 
                 if (has_prefix_snapshot) {
@@ -468,7 +519,6 @@ struct Engine::Impl {
 
         // Alojar CodiGpuWorkspace
         uint32_t max_proj = std::max({conv_dim + val_dim, q_proj_out + 2 * kv_dim, 2 * m.intermediate_size});
-        ws.x_res = static_cast<float*>(gpu_alloc(m.hidden_size * sizeof(float), true, err_out));
         ws.x_norm = static_cast<float*>(gpu_alloc(m.hidden_size * sizeof(float), true, err_out));
         ws.x_norm_h2 = static_cast<__half2*>(gpu_alloc((m.hidden_size / 2) * sizeof(__half2), true, err_out));
         ws.proj_buf = static_cast<float*>(gpu_alloc(max_proj * sizeof(float), true, err_out));
@@ -482,13 +532,12 @@ struct Engine::Impl {
         ws.attn_out = static_cast<float*>(gpu_alloc(q_dim * sizeof(float), true, err_out));
         ws.mlp_act = static_cast<float*>(gpu_alloc(m.intermediate_size * sizeof(float), true, err_out));
         ws.logits = static_cast<float*>(gpu_alloc(m.active_vocab_size * sizeof(float), true, err_out));
-        ws.argmax_vals = static_cast<float*>(gpu_alloc(64 * sizeof(float), true, err_out));
-        ws.argmax_idxs = static_cast<uint32_t*>(gpu_alloc(64 * sizeof(uint32_t), true, err_out));
-        ws.d_cur_pos = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t), true, err_out));
+        constexpr size_t kB = cuda_kernels::kPrefillTile;
+        ws.argmax_vals = static_cast<float*>(gpu_alloc(kB * 64 * sizeof(float), true, err_out));
+        ws.argmax_idxs = static_cast<uint32_t*>(gpu_alloc(kB * 64 * sizeof(uint32_t), true, err_out));
         ws.d_in_token = static_cast<uint32_t*>(gpu_alloc(sizeof(uint32_t), true, err_out));
         ws.d_out_token = static_cast<uint32_t*>(gpu_alloc(sizeof(uint32_t), true, err_out));
 
-        constexpr size_t kB = cuda_kernels::kPrefillTile;
         ws.x_res_b = static_cast<float*>(gpu_alloc(kB * m.hidden_size * sizeof(float), true, err_out));
         ws.x_norm_b = static_cast<float*>(gpu_alloc(kB * m.hidden_size * sizeof(float), true, err_out));
         ws.proj_buf_b = static_cast<float*>(gpu_alloc(kB * max_proj * sizeof(float), true, err_out));
@@ -503,60 +552,114 @@ struct Engine::Impl {
         ws.mlp_act_b = static_cast<float*>(gpu_alloc(kB * m.intermediate_size * sizeof(float), true, err_out));
         ws.logits_b = static_cast<float*>(gpu_alloc(kB * m.active_vocab_size * sizeof(float), true, err_out));
         ws.d_in_tokens_b = static_cast<uint32_t*>(gpu_alloc(kB * sizeof(uint32_t), true, err_out));
+        ws.d_slot_ids_b = static_cast<uint32_t*>(gpu_alloc(kB * sizeof(uint32_t), true, err_out));
         ws.d_pos_b = static_cast<int32_t*>(gpu_alloc(kB * sizeof(int32_t), true, err_out));
         ws.d_pos_bak = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t), true, err_out));
         ws.d_verify_preds = static_cast<uint32_t*>(gpu_alloc(kB * sizeof(uint32_t), true, err_out));
         if (!ws.d_verify_preds) return false;
 
         hibernated = false;
-        return reset_session(false, err_out);
+        return allocate_slot_states(max_slots, err_out);
     }
 
-    bool reset_session(bool restore_prefix, std::string* err_out = nullptr) {
+    bool allocate_slot_states(uint32_t n_slots, std::string* err_out = nullptr) {
+        if (n_slots < 1 || n_slots > kMaxSupportedSlots) return false;
+        CUDA_CHECK(cudaSetDevice(device_index));
+        release_slot_allocs();
+
+        const auto& m = file.manifest();
+        ws.x_res = static_cast<float*>(gpu_slot_alloc(static_cast<size_t>(n_slots) * m.hidden_size * sizeof(float), err_out));
+        ws.d_cur_pos = static_cast<int32_t*>(gpu_slot_alloc(static_cast<size_t>(n_slots) * sizeof(int32_t), err_out));
+        ws.d_slot_prefix_len = static_cast<int32_t*>(gpu_slot_alloc(static_cast<size_t>(n_slots) * sizeof(int32_t), err_out));
+        if (!ws.x_res || !ws.d_cur_pos || !ws.d_slot_prefix_len) return false;
+
+        for (auto& lg : layers) {
+            if (!lg.is_full_attn) {
+                lg.gdn.conv_state = static_cast<float*>(gpu_slot_alloc(static_cast<size_t>(n_slots) * lg.gdn.conv_state_bytes, err_out));
+                lg.gdn.recurrent_state = static_cast<float*>(gpu_slot_alloc(static_cast<size_t>(n_slots) * lg.gdn.recurrent_state_bytes, err_out));
+                if (!lg.gdn.conv_state || !lg.gdn.recurrent_state) return false;
+            } else {
+                lg.attn.k_cache = gpu_slot_alloc(static_cast<size_t>(n_slots) * lg.attn.kv_slot_bytes, err_out);
+                lg.attn.v_cache = gpu_slot_alloc(static_cast<size_t>(n_slots) * lg.attn.kv_slot_bytes, err_out);
+                if (!lg.attn.k_cache || !lg.attn.v_cache) return false;
+                if (m.kv_int8_hadamard) {
+                    lg.attn.k_scales = static_cast<__half*>(gpu_slot_alloc(static_cast<size_t>(n_slots) * lg.attn.scale_slot_bytes, err_out));
+                    lg.attn.v_scales = static_cast<__half*>(gpu_slot_alloc(static_cast<size_t>(n_slots) * lg.attn.scale_slot_bytes, err_out));
+                    if (!lg.attn.k_scales || !lg.attn.v_scales) return false;
+                }
+            }
+        }
+        max_slots = n_slots;
+        for (uint32_t s = 0; s < max_slots; ++s) {
+            if (!reset_slot(s, false, err_out)) return false;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
+    bool set_max_slots(uint32_t n_slots) {
+        if (hibernated || n_slots < 1 || n_slots > kMaxSupportedSlots) return false;
+        if (n_slots == max_slots && !slot_allocs.empty()) return true;
+        return allocate_slot_states(n_slots);
+    }
+
+    bool reset_slot(uint32_t slot_id, bool restore_prefix, std::string* err_out = nullptr) {
+        if (hibernated || slot_id >= max_slots) return false;
         CUDA_CHECK(cudaSetDevice(device_index));
         const auto& m = file.manifest();
         int32_t start_pos = 0;
+        int32_t pfx_len = 0;
 
         if (restore_prefix && has_prefix_snapshot && m.prefix_num_tokens > 0) {
             start_pos = static_cast<int32_t>(m.prefix_num_tokens);
+            pfx_len = static_cast<int32_t>(m.prefix_num_tokens);
+            // Prefix KV Zero-Copy: solo copia los 24 estados GDN (~48 MB); el KV del prefijo es 100% compartido read-only!
             for (auto& lg : layers) {
                 if (!lg.is_full_attn) {
                     if (lg.gdn.snap_conv_state && lg.gdn.snap_recurrent_state) {
-                        CUDA_CHECK(cudaMemcpyAsync(lg.gdn.conv_state, lg.gdn.snap_conv_state, lg.gdn.conv_state_bytes, cudaMemcpyDeviceToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(lg.gdn.recurrent_state, lg.gdn.snap_recurrent_state, lg.gdn.recurrent_state_bytes, cudaMemcpyDeviceToDevice, stream));
-                    }
-                } else {
-                    if (lg.attn.snap_k_cache && lg.attn.snap_v_cache) {
-                        CUDA_CHECK(cudaMemcpyAsync(lg.attn.k_cache, lg.attn.snap_k_cache, lg.attn.snap_kv_bytes, cudaMemcpyDeviceToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(lg.attn.v_cache, lg.attn.snap_v_cache, lg.attn.snap_kv_bytes, cudaMemcpyDeviceToDevice, stream));
-                    }
-                    if (m.kv_int8_hadamard && lg.attn.snap_k_scales && lg.attn.snap_v_scales) {
-                        CUDA_CHECK(cudaMemcpyAsync(lg.attn.k_scales, lg.attn.snap_k_scales, lg.attn.snap_scale_bytes, cudaMemcpyDeviceToDevice, stream));
-                        CUDA_CHECK(cudaMemcpyAsync(lg.attn.v_scales, lg.attn.snap_v_scales, lg.attn.snap_scale_bytes, cudaMemcpyDeviceToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            lg.gdn.conv_state + static_cast<size_t>(slot_id) * lg.gdn.conv_state_elems,
+                            lg.gdn.snap_conv_state, lg.gdn.conv_state_bytes, cudaMemcpyDeviceToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            lg.gdn.recurrent_state + static_cast<size_t>(slot_id) * lg.gdn.recurrent_state_elems,
+                            lg.gdn.snap_recurrent_state, lg.gdn.recurrent_state_bytes, cudaMemcpyDeviceToDevice, stream));
                     }
                 }
             }
         } else {
             for (auto& lg : layers) {
                 if (!lg.is_full_attn) {
-                    CUDA_CHECK(cudaMemsetAsync(lg.gdn.conv_state, 0, lg.gdn.conv_state_bytes, stream));
-                    CUDA_CHECK(cudaMemsetAsync(lg.gdn.recurrent_state, 0, lg.gdn.recurrent_state_bytes, stream));
+                    CUDA_CHECK(cudaMemsetAsync(
+                        lg.gdn.conv_state + static_cast<size_t>(slot_id) * lg.gdn.conv_state_elems,
+                        0, lg.gdn.conv_state_bytes, stream));
+                    CUDA_CHECK(cudaMemsetAsync(
+                        lg.gdn.recurrent_state + static_cast<size_t>(slot_id) * lg.gdn.recurrent_state_elems,
+                        0, lg.gdn.recurrent_state_bytes, stream));
                 }
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(ws.d_cur_pos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(ws.d_cur_pos + slot_id, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(ws.d_slot_prefix_len + slot_id, &pfx_len, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         return true;
     }
 
-    // Emite las N capas completas sobre ws.x_res en `stream` (100% capturable en CUDA Graph)
-    void enqueue_all_layers() {
+    bool reset_session(bool restore_prefix, std::string* err_out = nullptr) {
+        return reset_slot(0, restore_prefix, err_out);
+    }
+
+    // Emite las N capas completas sobre ws.x_res[slot_id] en `stream` (100% capturable en CUDA Graph)
+    void enqueue_all_layers_slot(uint32_t slot_id) {
         const auto& m = file.manifest();
         const int D = static_cast<int>(m.hidden_size);
+        float* x_res_s = ws.x_res + static_cast<size_t>(slot_id) * D;
+        int32_t* d_pos_s = ws.d_cur_pos + slot_id;
         for (uint32_t l = 0; l < m.num_layers; ++l) {
             auto& lg = layers[l];
-            cuda_kernels::launch_rmsnorm(ws.x_res, lg.in_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
+            cuda_kernels::launch_rmsnorm(x_res_s, lg.in_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
 
             if (!lg.is_full_attn) {
+                float* conv_s = lg.gdn.conv_state + static_cast<size_t>(slot_id) * lg.gdn.conv_state_elems;
+                float* rec_s  = lg.gdn.recurrent_state + static_cast<size_t>(slot_id) * lg.gdn.recurrent_state_elems;
                 cuda_kernels::launch_gemv(
                     ws.x_norm, ws.x_norm_h2, lg.gdn.w_qkvz.data, lg.gdn.w_qkvz.scales, lg.gdn.w_qkvz.bias,
                     ws.proj_buf, static_cast<int>(lg.gdn.w_qkvz.out_f), D, lg.gdn.w_qkvz.dtype, false, stream);
@@ -566,7 +669,7 @@ struct Engine::Impl {
                 cuda_kernels::launch_gdn_fused(
                     ws.proj_buf, ws.ab_buf, lg.gdn.conv_w, lg.gdn.conv_b,
                     lg.gdn.A_log, lg.gdn.dt_bias, lg.gdn.norm_w,
-                    lg.gdn.conv_state, ws.conv_scratch, lg.gdn.recurrent_state, ws.gdn_out,
+                    conv_s, ws.conv_scratch, rec_s, ws.gdn_out,
                     static_cast<int>(m.linear_num_key_heads), static_cast<int>(m.linear_num_value_heads),
                     static_cast<int>(m.linear_key_head_dim), static_cast<int>(m.linear_value_head_dim),
                     static_cast<int>(m.linear_conv_kernel_dim),
@@ -574,32 +677,37 @@ struct Engine::Impl {
                     m.rms_norm_eps, stream);
                 cuda_kernels::launch_gemv(
                     ws.gdn_out, nullptr, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
-                    ws.x_res, D, static_cast<int>(lg.gdn.w_out.in_f), lg.gdn.w_out.dtype, true, stream);
+                    x_res_s, D, static_cast<int>(lg.gdn.w_out.in_f), lg.gdn.w_out.dtype, true, stream);
             } else {
+                void* kc_s = static_cast<uint8_t*>(lg.attn.k_cache) + static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                void* vc_s = static_cast<uint8_t*>(lg.attn.v_cache) + static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                __half* ks_s = lg.attn.k_scales ? (lg.attn.k_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems) : nullptr;
+                __half* vs_s = lg.attn.v_scales ? (lg.attn.v_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems) : nullptr;
                 cuda_kernels::launch_gemv(
                     ws.x_norm, ws.x_norm_h2, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
                     ws.proj_buf, static_cast<int>(lg.attn.w_qkvg.out_f), D, lg.attn.w_qkvg.dtype, false, stream);
                 cuda_kernels::launch_qsa_prep_write(
-                    ws.proj_buf, lg.attn.q_norm_w, lg.attn.k_norm_w, ws.d_cur_pos,
+                    ws.proj_buf, lg.attn.q_norm_w, lg.attn.k_norm_w, d_pos_s, ws.d_slot_prefix_len + slot_id,
                     ws.q_work, m.attn_output_gate ? ws.gate_buf : nullptr,
-                    lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
+                    kc_s, ks_s, vc_s, vs_s,
                     static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
                     static_cast<int>(m.head_dim), m.attn_output_gate, static_cast<int>(rotary_dim),
                     m.rope_theta, m.rms_norm_eps, m.kv_int8_hadamard, stream);
                 cuda_kernels::launch_qsa_decode_and_reduce(
                     ws.q_work, m.attn_output_gate ? ws.gate_buf : nullptr,
-                    lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
-                    ws.d_cur_pos, ws.attn_part_o, ws.attn_part_ml, ws.attn_out,
+                    lg.attn.snap_k_cache, lg.attn.snap_k_scales, lg.attn.snap_v_cache, lg.attn.snap_v_scales,
+                    kc_s, ks_s, vc_s, vs_s,
+                    d_pos_s, ws.d_slot_prefix_len + slot_id, ws.attn_part_o, ws.attn_part_ml, ws.attn_out,
                     static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
                     static_cast<int>(m.head_dim),
                     is_rotated ? static_cast<int>(had_o_block) : 0,
                     m.kv_int8_hadamard, stream);
                 cuda_kernels::launch_gemv(
                     ws.attn_out, nullptr, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
-                    ws.x_res, D, static_cast<int>(lg.attn.w_o.in_f), lg.attn.w_o.dtype, true, stream);
+                    x_res_s, D, static_cast<int>(lg.attn.w_o.in_f), lg.attn.w_o.dtype, true, stream);
             }
 
-            cuda_kernels::launch_rmsnorm(ws.x_res, lg.post_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
+            cuda_kernels::launch_rmsnorm(x_res_s, lg.post_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
             cuda_kernels::launch_gemv(
                 ws.x_norm, ws.x_norm_h2, lg.mlp.w_gate_up.data, lg.mlp.w_gate_up.scales, lg.mlp.w_gate_up.bias,
                 ws.proj_buf, static_cast<int>(lg.mlp.w_gate_up.out_f), D, lg.mlp.w_gate_up.dtype, false, stream);
@@ -608,9 +716,13 @@ struct Engine::Impl {
                 is_rotated ? static_cast<int>(had_down_block) : 0, stream);
             cuda_kernels::launch_gemv(
                 ws.mlp_act, nullptr, lg.mlp.w_down.data, lg.mlp.w_down.scales, lg.mlp.w_down.bias,
-                ws.x_res, D, static_cast<int>(lg.mlp.w_down.in_f), lg.mlp.w_down.dtype, true, stream);
+                x_res_s, D, static_cast<int>(lg.mlp.w_down.in_f), lg.mlp.w_down.dtype, true, stream);
         }
-        cuda_kernels::launch_increment_pos(ws.d_cur_pos, stream);
+        cuda_kernels::launch_increment_pos(d_pos_s, stream);
+    }
+
+    void enqueue_all_layers() {
+        enqueue_all_layers_slot(0);
     }
 
     void enqueue_lm_head_and_argmax() {
@@ -664,13 +776,15 @@ struct Engine::Impl {
     // Prefill batcheado en chunks de M <= kPrefillTile (16): lee cada peso lineal 1 SOLA VEZ por chunk!
     // Ejecuta 1 chunk de 2 <= M <= kPrefillTile tokens ya copiados en ws.d_in_tokens_b (100% capturable en CUDA Graph!).
     // Si save_gdn_inputs == true, guarda qkvz/ab de cada capa GDN en bak_qkvz/bak_ab para rollback sin GEMMs (<0.4 ms!).
-    void enqueue_layers_chunk_device(int M, bool save_gdn_inputs = false) {
+    void enqueue_layers_chunk_device_slot(uint32_t slot_id, int M, bool save_gdn_inputs = false) {
         const auto& m = file.manifest();
         const int D = static_cast<int>(m.hidden_size);
         const int q_dim = static_cast<int>(m.num_attention_heads * m.head_dim);
         const int ab_dim = static_cast<int>(2 * m.linear_num_value_heads);
+        float* x_res_s = ws.x_res + static_cast<size_t>(slot_id) * D;
+        int32_t* d_pos_s = ws.d_cur_pos + slot_id;
 
-        cuda_kernels::launch_init_pos_range(ws.d_cur_pos, ws.d_pos_b, M, stream);
+        cuda_kernels::launch_init_pos_range(d_pos_s, ws.d_pos_b, M, stream);
         cuda_kernels::launch_embed_lookup_batch(
             embed_tokens.data, embed_tokens.scales, embed_tokens.dtype,
             ws.d_in_tokens_b, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
@@ -681,6 +795,8 @@ struct Engine::Impl {
             cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, lg.in_norm_w, ws.x_norm_b, D, M, m.rms_norm_eps, stream);
 
             if (!lg.is_full_attn) {
+                float* conv_s = lg.gdn.conv_state + static_cast<size_t>(slot_id) * lg.gdn.conv_state_elems;
+                float* rec_s  = lg.gdn.recurrent_state + static_cast<size_t>(slot_id) * lg.gdn.recurrent_state_elems;
                 const int qkvz_out = static_cast<int>(lg.gdn.w_qkvz.out_f);
                 float* qkvz_dst = save_gdn_inputs ? lg.gdn.bak_qkvz : ws.proj_buf_b;
                 float* ab_dst   = save_gdn_inputs ? lg.gdn.bak_ab   : ws.ab_buf_b;
@@ -693,7 +809,7 @@ struct Engine::Impl {
                 cuda_kernels::launch_gdn_fused_batch(
                     qkvz_dst, ab_dst,
                     lg.gdn.conv_w, lg.gdn.conv_b, lg.gdn.A_log, lg.gdn.dt_bias, lg.gdn.norm_w,
-                    lg.gdn.conv_state, ws.conv_scratch_b, lg.gdn.recurrent_state, ws.gdn_out_b,
+                    conv_s, ws.conv_scratch_b, rec_s, ws.gdn_out_b,
                     static_cast<int>(m.linear_num_key_heads), static_cast<int>(m.linear_num_value_heads),
                     static_cast<int>(m.linear_key_head_dim), static_cast<int>(m.linear_value_head_dim),
                     static_cast<int>(m.linear_conv_kernel_dim),
@@ -703,6 +819,10 @@ struct Engine::Impl {
                     ws.gdn_out_b, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
                     ws.x_res_b, D, static_cast<int>(lg.gdn.w_out.in_f), M, lg.gdn.w_out.dtype, true, stream);
             } else {
+                void* kc_s = static_cast<uint8_t*>(lg.attn.k_cache) + static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                void* vc_s = static_cast<uint8_t*>(lg.attn.v_cache) + static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                __half* ks_s = lg.attn.k_scales ? (lg.attn.k_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems) : nullptr;
+                __half* vs_s = lg.attn.v_scales ? (lg.attn.v_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems) : nullptr;
                 const int qkvg_out = static_cast<int>(lg.attn.w_qkvg.out_f);
                 cuda_kernels::launch_gemm_batch(
                     ws.x_norm_b, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
@@ -710,18 +830,19 @@ struct Engine::Impl {
                 for (int t = 0; t < M; ++t) {
                     cuda_kernels::launch_qsa_prep_write(
                         ws.proj_buf_b + static_cast<size_t>(t) * qkvg_out,
-                        lg.attn.q_norm_w, lg.attn.k_norm_w, ws.d_pos_b + t,
+                        lg.attn.q_norm_w, lg.attn.k_norm_w, ws.d_pos_b + t, ws.d_slot_prefix_len + slot_id,
                         ws.q_work_b + static_cast<size_t>(t) * q_dim,
                         m.attn_output_gate ? (ws.gate_buf_b + static_cast<size_t>(t) * q_dim) : nullptr,
-                        lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
+                        kc_s, ks_s, vc_s, vs_s,
                         static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
                         static_cast<int>(m.head_dim), m.attn_output_gate, static_cast<int>(rotary_dim),
                         m.rope_theta, m.rms_norm_eps, m.kv_int8_hadamard, stream);
                 }
                 cuda_kernels::launch_qsa_prefill_batch(
                     ws.q_work_b, m.attn_output_gate ? ws.gate_buf_b : nullptr,
-                    lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
-                    ws.d_cur_pos, ws.attn_part_o_b, ws.attn_part_ml_b, ws.attn_out_b,
+                    lg.attn.snap_k_cache, lg.attn.snap_k_scales, lg.attn.snap_v_cache, lg.attn.snap_v_scales,
+                    kc_s, ks_s, vc_s, vs_s,
+                    d_pos_s, ws.d_slot_prefix_len + slot_id, ws.attn_part_o_b, ws.attn_part_ml_b, ws.attn_out_b,
                     static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
                     static_cast<int>(m.head_dim),
                     is_rotated ? static_cast<int>(had_o_block) : 0,
@@ -744,12 +865,16 @@ struct Engine::Impl {
         }
 
         cudaMemcpyAsync(
-            ws.x_res, ws.x_res_b + static_cast<size_t>(M - 1) * D,
+            x_res_s, ws.x_res_b + static_cast<size_t>(M - 1) * D,
             static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-        cuda_kernels::launch_add_pos(ws.d_cur_pos, M, stream);
+        cuda_kernels::launch_add_pos(d_pos_s, M, stream);
     }
 
-    void enqueue_layers_chunk(const uint32_t* ids, int M, bool save_gdn_inputs = false) {
+    void enqueue_layers_chunk_device(int M, bool save_gdn_inputs = false) {
+        enqueue_layers_chunk_device_slot(0, M, save_gdn_inputs);
+    }
+
+    void enqueue_layers_chunk_slot(uint32_t slot_id, const uint32_t* ids, int M, bool save_gdn_inputs = false) {
         const auto& m = file.manifest();
         const int D = static_cast<int>(m.hidden_size);
         if (M == 1) {
@@ -758,12 +883,110 @@ struct Engine::Impl {
             cuda_kernels::launch_embed_lookup(
                 embed_tokens.data, embed_tokens.scales, embed_tokens.dtype,
                 ws.d_in_token, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
-                ws.x_res, D, stream);
-            enqueue_all_layers();
+                ws.x_res + static_cast<size_t>(slot_id) * D, D, stream);
+            enqueue_all_layers_slot(slot_id);
             return;
         }
         cudaMemcpyAsync(ws.d_in_tokens_b, ids, static_cast<size_t>(M) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-        enqueue_layers_chunk_device(M, save_gdn_inputs);
+        enqueue_layers_chunk_device_slot(slot_id, M, save_gdn_inputs);
+    }
+
+    // Forward multi-slot sobre B <= kPrefillTile slots independientes (1 sola lectura de pesos por capa!).
+    // Requiere ws.d_slot_ids_b[0..B-1] y ws.x_res_b[0..B-1] ya poblados. 100% capturable en CUDA Graph!
+    void enqueue_all_layers_multislot(int B) {
+        const auto& m = file.manifest();
+        const int D = static_cast<int>(m.hidden_size);
+        const int ab_dim = static_cast<int>(2 * m.linear_num_value_heads);
+
+        for (uint32_t l = 0; l < m.num_layers; ++l) {
+            auto& lg = layers[l];
+            cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, lg.in_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
+
+            if (!lg.is_full_attn) {
+                cuda_kernels::launch_gemm_batch(
+                    ws.x_norm_b, lg.gdn.w_qkvz.data, lg.gdn.w_qkvz.scales, lg.gdn.w_qkvz.bias,
+                    ws.proj_buf_b, static_cast<int>(lg.gdn.w_qkvz.out_f), D, B, lg.gdn.w_qkvz.dtype, false, stream);
+                cuda_kernels::launch_gemm_batch(
+                    ws.x_norm_b, lg.gdn.w_ab.data, lg.gdn.w_ab.scales, lg.gdn.w_ab.bias,
+                    ws.ab_buf_b, ab_dim, D, B, lg.gdn.w_ab.dtype, false, stream);
+                cuda_kernels::launch_gdn_fused_multislot(
+                    ws.proj_buf_b, ws.ab_buf_b,
+                    lg.gdn.conv_w, lg.gdn.conv_b, lg.gdn.A_log, lg.gdn.dt_bias, lg.gdn.norm_w,
+                    lg.gdn.conv_state, lg.gdn.conv_state_elems, ws.conv_scratch_b,
+                    lg.gdn.recurrent_state, lg.gdn.recurrent_state_elems,
+                    ws.gdn_out_b, ws.d_slot_ids_b,
+                    static_cast<int>(m.linear_num_key_heads), static_cast<int>(m.linear_num_value_heads),
+                    static_cast<int>(m.linear_key_head_dim), static_cast<int>(m.linear_value_head_dim),
+                    static_cast<int>(m.linear_conv_kernel_dim),
+                    is_rotated ? static_cast<int>(had_out_block) : 0,
+                    B, m.rms_norm_eps, stream);
+                cuda_kernels::launch_gemm_batch(
+                    ws.gdn_out_b, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
+                    ws.x_res_b, D, static_cast<int>(lg.gdn.w_out.in_f), B, lg.gdn.w_out.dtype, true, stream);
+            } else {
+                cuda_kernels::launch_gemm_batch(
+                    ws.x_norm_b, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
+                    ws.proj_buf_b, static_cast<int>(lg.attn.w_qkvg.out_f), D, B, lg.attn.w_qkvg.dtype, false, stream);
+                cuda_kernels::launch_qsa_prep_write_multislot(
+                    ws.proj_buf_b, lg.attn.q_norm_w, lg.attn.k_norm_w, ws.d_cur_pos, ws.d_slot_prefix_len, ws.d_slot_ids_b,
+                    ws.q_work_b, m.attn_output_gate ? ws.gate_buf_b : nullptr,
+                    lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
+                    lg.attn.kv_slot_elems, lg.attn.scale_slot_elems,
+                    static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
+                    static_cast<int>(m.head_dim), m.attn_output_gate, static_cast<int>(rotary_dim),
+                    m.rope_theta, m.rms_norm_eps, B, m.kv_int8_hadamard, stream);
+                cuda_kernels::launch_qsa_decode_and_reduce_multislot(
+                    ws.q_work_b, m.attn_output_gate ? ws.gate_buf_b : nullptr,
+                    lg.attn.snap_k_cache, lg.attn.snap_k_scales, lg.attn.snap_v_cache, lg.attn.snap_v_scales,
+                    lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
+                    lg.attn.kv_slot_elems, lg.attn.scale_slot_elems,
+                    ws.d_cur_pos, ws.d_slot_prefix_len, ws.d_slot_ids_b,
+                    ws.attn_part_o_b, ws.attn_part_ml_b, ws.attn_out_b,
+                    static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
+                    static_cast<int>(m.head_dim),
+                    is_rotated ? static_cast<int>(had_o_block) : 0,
+                    B, m.kv_int8_hadamard, stream);
+                cuda_kernels::launch_gemm_batch(
+                    ws.attn_out_b, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
+                    ws.x_res_b, D, static_cast<int>(lg.attn.w_o.in_f), B, lg.attn.w_o.dtype, true, stream);
+            }
+
+            cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, lg.post_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
+            cuda_kernels::launch_gemm_batch(
+                ws.x_norm_b, lg.mlp.w_gate_up.data, lg.mlp.w_gate_up.scales, lg.mlp.w_gate_up.bias,
+                ws.proj_buf_b, static_cast<int>(lg.mlp.w_gate_up.out_f), D, B, lg.mlp.w_gate_up.dtype, false, stream);
+            cuda_kernels::launch_mlp_swiglu_had_batch(
+                ws.proj_buf_b, ws.mlp_act_b, static_cast<int>(m.intermediate_size),
+                is_rotated ? static_cast<int>(had_down_block) : 0, B, stream);
+            cuda_kernels::launch_gemm_batch(
+                ws.mlp_act_b, lg.mlp.w_down.data, lg.mlp.w_down.scales, lg.mlp.w_down.bias,
+                ws.x_res_b, D, static_cast<int>(lg.mlp.w_down.in_f), B, lg.mlp.w_down.dtype, true, stream);
+        }
+        cuda_kernels::launch_increment_pos_multislot(ws.d_cur_pos, ws.d_slot_ids_b, B, stream);
+    }
+
+    bool ensure_decode_batch_graph(int B) {
+        if (decode_batch_graph_execs[B]) return true;
+        const auto& m = file.manifest();
+        const int D = static_cast<int>(m.hidden_size);
+        const int V = static_cast<int>(m.active_vocab_size);
+
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) return false;
+        cuda_kernels::launch_embed_lookup_batch(
+            embed_tokens.data, embed_tokens.scales, embed_tokens.dtype,
+            ws.d_in_tokens_b, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
+            ws.x_res_b, D, B, stream);
+        enqueue_all_layers_multislot(B);
+        cuda_kernels::launch_scatter_x_res_slots(ws.x_res_b, ws.d_slot_ids_b, ws.x_res, D, B, stream);
+        cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, d_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
+        cuda_kernels::launch_gemm_batch(
+            ws.x_norm_b, lm_head.data, lm_head.scales, lm_head.bias,
+            ws.logits_b, V, D, B, lm_head.dtype, false, stream);
+        cuda_kernels::launch_argmax_deterministic_batch(
+            ws.logits_b, d_act_to_orig, ws.argmax_vals, ws.argmax_idxs, ws.d_verify_preds, V, B, stream);
+        if (cudaStreamEndCapture(stream, &decode_batch_graphs[B]) != cudaSuccess) return false;
+        if (cudaGraphInstantiate(&decode_batch_graph_execs[B], decode_batch_graphs[B], nullptr, nullptr, 0) != cudaSuccess) return false;
+        return true;
     }
 
     bool ensure_verify_graph(int M) {
@@ -797,18 +1020,83 @@ struct Engine::Impl {
         return true;
     }
 
-    bool prefill_tokens(const uint32_t* ids, size_t n) {
-        if (hibernated) return false;
+    bool prefill_slot(uint32_t slot_id, const uint32_t* ids, size_t n) {
+        if (hibernated || slot_id >= max_slots) return false;
         if (n == 0) return true;
         cudaSetDevice(device_index);
 
         size_t offset = 0;
         while (offset < n) {
             int M = static_cast<int>(std::min<size_t>(cuda_kernels::kPrefillTile, n - offset));
-            enqueue_layers_chunk(ids + offset, M);
+            enqueue_layers_chunk_slot(slot_id, ids + offset, M);
             offset += static_cast<size_t>(M);
         }
         return cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    bool prefill_tokens(const uint32_t* ids, size_t n) {
+        return prefill_slot(0, ids, n);
+    }
+
+    bool run_codi_batch(const uint32_t* slot_ids, size_t batch_size, uint32_t num_steps, uint32_t* out_first_tokens) {
+        if (hibernated || !slot_ids || !out_first_tokens || batch_size == 0) return false;
+        for (size_t i = 0; i < batch_size; ++i) {
+            if (slot_ids[i] >= max_slots) return false;
+        }
+        cudaSetDevice(device_index);
+        const auto& m = file.manifest();
+        const int D = static_cast<int>(m.hidden_size);
+        const int V = static_cast<int>(m.active_vocab_size);
+
+        size_t off = 0;
+        while (off < batch_size) {
+            int B = static_cast<int>(std::min<size_t>(cuda_kernels::kPrefillTile, batch_size - off));
+            if (cudaMemcpyAsync(ws.d_slot_ids_b, slot_ids + off, static_cast<size_t>(B) * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+            cuda_kernels::launch_gather_x_res_slots(ws.x_res, ws.d_slot_ids_b, ws.x_res_b, D, B, stream);
+            for (uint32_t step = 0; step < num_steps; ++step) {
+                cuda_kernels::launch_codi_bridge_batch(
+                    ws.x_res_b, d_h_outer, is_rotated ? d_gamma_final : d_norm_w,
+                    D, static_cast<int>(h_outer_dim), m.rms_norm_eps, is_rotated, B, stream);
+                enqueue_all_layers_multislot(B);
+            }
+            cuda_kernels::launch_scatter_x_res_slots(ws.x_res_b, ws.d_slot_ids_b, ws.x_res, D, B, stream);
+            cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, d_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
+            cuda_kernels::launch_gemm_batch(
+                ws.x_norm_b, lm_head.data, lm_head.scales, lm_head.bias,
+                ws.logits_b, V, D, B, lm_head.dtype, false, stream);
+            cuda_kernels::launch_argmax_deterministic_batch(
+                ws.logits_b, d_act_to_orig, ws.argmax_vals, ws.argmax_idxs, ws.d_verify_preds, V, B, stream);
+            if (cudaMemcpyAsync(out_first_tokens + off, ws.d_verify_preds, static_cast<size_t>(B) * sizeof(uint32_t),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            off += static_cast<size_t>(B);
+        }
+        return true;
+    }
+
+    bool decode_batch(const uint32_t* slot_ids, const uint32_t* in_tokens, size_t batch_size, uint32_t* out_next_tokens) {
+        if (hibernated || !slot_ids || !in_tokens || !out_next_tokens || batch_size == 0) return false;
+        for (size_t i = 0; i < batch_size; ++i) {
+            if (slot_ids[i] >= max_slots) return false;
+        }
+        cudaSetDevice(device_index);
+
+        size_t off = 0;
+        while (off < batch_size) {
+            int B = static_cast<int>(std::min<size_t>(cuda_kernels::kPrefillTile, batch_size - off));
+            if (!ensure_decode_batch_graph(B)) return false;
+            if (cudaMemcpyAsync(ws.d_slot_ids_b, slot_ids + off, static_cast<size_t>(B) * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(ws.d_in_tokens_b, in_tokens + off, static_cast<size_t>(B) * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+            if (cudaGraphLaunch(decode_batch_graph_execs[B], stream) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(out_next_tokens + off, ws.d_verify_preds, static_cast<size_t>(B) * sizeof(uint32_t),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            off += static_cast<size_t>(B);
+        }
+        return true;
     }
 
     bool verify_tokens_speculative(const uint32_t* draft_tokens, size_t n_draft,
@@ -991,15 +1279,17 @@ struct Engine::Impl {
                 });
                 measure(out->qsa_ms, [&]() {
                     cuda_kernels::launch_qsa_prep_write(ws.proj_buf, lg.attn.q_norm_w, lg.attn.k_norm_w, ws.d_cur_pos,
-                        ws.q_work, m.attn_output_gate ? ws.gate_buf : nullptr, lg.attn.k_cache, lg.attn.k_scales,
-                        lg.attn.v_cache, lg.attn.v_scales, static_cast<int>(m.num_attention_heads),
+                        ws.d_slot_prefix_len, ws.q_work, m.attn_output_gate ? ws.gate_buf : nullptr, lg.attn.k_cache,
+                        lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales, static_cast<int>(m.num_attention_heads),
                         static_cast<int>(m.num_key_value_heads), static_cast<int>(m.head_dim), m.attn_output_gate,
                         static_cast<int>(rotary_dim), m.rope_theta, m.rms_norm_eps, m.kv_int8_hadamard, stream);
                     cuda_kernels::launch_qsa_decode_and_reduce(ws.q_work, m.attn_output_gate ? ws.gate_buf : nullptr,
+                        lg.attn.snap_k_cache, lg.attn.snap_k_scales, lg.attn.snap_v_cache, lg.attn.snap_v_scales,
                         lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales, ws.d_cur_pos,
-                        ws.attn_part_o, ws.attn_part_ml, ws.attn_out, static_cast<int>(m.num_attention_heads),
-                        static_cast<int>(m.num_key_value_heads), static_cast<int>(m.head_dim),
-                        is_rotated ? static_cast<int>(had_o_block) : 0, m.kv_int8_hadamard, stream);
+                        ws.d_slot_prefix_len, ws.attn_part_o, ws.attn_part_ml, ws.attn_out,
+                        static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
+                        static_cast<int>(m.head_dim), is_rotated ? static_cast<int>(had_o_block) : 0,
+                        m.kv_int8_hadamard, stream);
                 });
                 measure(gemv_bucket(lg.attn.w_o.dtype), [&]() {
                     cuda_kernels::launch_gemv(ws.attn_out, nullptr, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
@@ -1156,6 +1446,14 @@ struct CapiBridge {
     static bool profile_step(Engine& e, codi_profile_breakdown_t* out_prof);
     static bool verify_tokens(Engine& e, const uint32_t* draft, size_t n_draft,
                               uint32_t* out_tokens, size_t* out_n_accepted);
+    static bool set_max_slots(Engine& e, uint32_t max_slots);
+    static uint32_t get_max_slots(Engine& e);
+    static bool reset_slot(Engine& e, uint32_t slot_id, int restore_prefix_snapshot);
+    static bool prefill_slot(Engine& e, uint32_t slot_id, const uint32_t* token_ids, size_t num_tokens);
+    static bool run_codi_batch(Engine& e, const uint32_t* slot_ids, size_t batch_size,
+                               uint32_t num_steps, uint32_t* out_first_tokens);
+    static bool decode_batch(Engine& e, const uint32_t* slot_ids, const uint32_t* in_tokens,
+                             size_t batch_size, uint32_t* out_next_tokens);
 };
 
 bool CapiBridge::run_codi_graph(Engine& e, uint32_t k, uint32_t* out_tok) {
@@ -1202,5 +1500,25 @@ bool CapiBridge::profile_step(Engine& e, codi_profile_breakdown_t* out_prof) {
 bool CapiBridge::verify_tokens(Engine& e, const uint32_t* draft, size_t n_draft,
                                uint32_t* out_tokens, size_t* out_n_accepted) {
     return e.impl_->verify_tokens_speculative(draft, n_draft, out_tokens, out_n_accepted);
+}
+bool CapiBridge::set_max_slots(Engine& e, uint32_t max_slots) {
+    return e.impl_->set_max_slots(max_slots);
+}
+uint32_t CapiBridge::get_max_slots(Engine& e) {
+    return e.impl_->max_slots;
+}
+bool CapiBridge::reset_slot(Engine& e, uint32_t slot_id, int restore_prefix_snapshot) {
+    return e.impl_->reset_slot(slot_id, restore_prefix_snapshot != 0);
+}
+bool CapiBridge::prefill_slot(Engine& e, uint32_t slot_id, const uint32_t* token_ids, size_t num_tokens) {
+    return e.impl_->prefill_slot(slot_id, token_ids, num_tokens);
+}
+bool CapiBridge::run_codi_batch(Engine& e, const uint32_t* slot_ids, size_t batch_size,
+                                uint32_t num_steps, uint32_t* out_first_tokens) {
+    return e.impl_->run_codi_batch(slot_ids, batch_size, num_steps, out_first_tokens);
+}
+bool CapiBridge::decode_batch(Engine& e, const uint32_t* slot_ids, const uint32_t* in_tokens,
+                              size_t batch_size, uint32_t* out_next_tokens) {
+    return e.impl_->decode_batch(slot_ids, in_tokens, batch_size, out_next_tokens);
 }
 } // namespace codi
