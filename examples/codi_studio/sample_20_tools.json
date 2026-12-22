@@ -1,0 +1,558 @@
+{
+  "name": "20-Tool Domain-Agnostic Reference Tree",
+  "description": "20 domain-agnostic tools across 3 domain branches (audio [6], calendar [7], devops [7]) plus Level 1 escalate [1] and prose as class 0 (0 LoRA).",
+  "tools_schema": [
+    {
+      "type": "function",
+      "function": {
+        "name": "audio_set_volume",
+        "description": "Set the volume percentage of a specific audio channel.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": ["master", "music", "voice", "alerts"],
+              "description": "Target audio channel name."
+            },
+            "level": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Volume percentage from 0 to 100."
+            },
+            "fade_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5000,
+              "description": "Optional fade transition duration in milliseconds."
+            }
+          },
+          "required": ["channel", "level"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "audio_mute",
+        "description": "Mute an audio output channel immediately.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": ["master", "music", "voice", "alerts"],
+              "description": "Audio channel to mute."
+            }
+          },
+          "required": ["channel"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "audio_unmute",
+        "description": "Restore audio output on a previously muted channel.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": ["master", "music", "voice", "alerts"],
+              "description": "Audio channel to unmute."
+            }
+          },
+          "required": ["channel"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "audio_set_eq",
+        "description": "Apply an equalizer preset or band gain adjustment to an audio channel.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": ["master", "music", "voice", "alerts"],
+              "description": "Target audio channel."
+            },
+            "preset": {
+              "type": "string",
+              "enum": ["flat", "voice_clarity", "bass_boost", "night_mode"],
+              "description": "Equalizer preset profile."
+            },
+            "gain_db": {
+              "type": "number",
+              "minimum": -12,
+              "maximum": 12,
+              "description": "Optional overall gain trim in dB."
+            }
+          },
+          "required": ["channel", "preset"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "audio_route_output",
+        "description": "Route an audio channel to a physical or virtual output device.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": ["master", "music", "voice", "alerts"],
+              "description": "Audio channel to route."
+            },
+            "device": {
+              "type": "string",
+              "enum": ["speakers", "headphones", "hdmi", "usb_dac"],
+              "description": "Destination audio output device."
+            }
+          },
+          "required": ["channel", "device"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "audio_get_status",
+        "description": "Query current volume level, mute state, EQ preset, and output device for an audio channel.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "enum": ["master", "music", "voice", "alerts", "all"],
+              "description": "Audio channel to inspect, or all channels."
+            }
+          },
+          "required": ["channel"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calendar_create_event",
+        "description": "Schedule a new calendar event with title, date, and start time.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "description": "Short descriptive title of the calendar event."
+            },
+            "date": {
+              "type": "string",
+              "description": "Event date in YYYY-MM-DD format."
+            },
+            "time": {
+              "type": "string",
+              "description": "Start time in HH:MM 24-hour format."
+            },
+            "duration_min": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 480,
+              "description": "Duration in minutes (default 30)."
+            }
+          },
+          "required": ["title", "date", "time"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calendar_list_events",
+        "description": "List scheduled calendar events within a date range.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "start_date": {
+              "type": "string",
+              "description": "Start date in YYYY-MM-DD format."
+            },
+            "end_date": {
+              "type": "string",
+              "description": "Optional end date in YYYY-MM-DD format."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "description": "Maximum number of events to return."
+            }
+          },
+          "required": ["start_date"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calendar_update_event",
+        "description": "Modify the date, time, or title of an existing calendar event.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "event_id": {
+              "type": "string",
+              "description": "Unique identifier of the calendar event."
+            },
+            "new_date": {
+              "type": "string",
+              "description": "Updated date in YYYY-MM-DD format."
+            },
+            "new_time": {
+              "type": "string",
+              "description": "Updated start time in HH:MM format."
+            },
+            "new_title": {
+              "type": "string",
+              "description": "Updated event title."
+            }
+          },
+          "required": ["event_id"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calendar_cancel_event",
+        "description": "Cancel an existing calendar event and optionally notify attendees.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "event_id": {
+              "type": "string",
+              "description": "Unique identifier of the event to cancel."
+            },
+            "notify_attendees": {
+              "type": "boolean",
+              "description": "Whether to send cancellation notices to invitees."
+            }
+          },
+          "required": ["event_id"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calendar_find_free_slot",
+        "description": "Find available time slots on a given date for a requested meeting duration.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "date": {
+              "type": "string",
+              "description": "Target date in YYYY-MM-DD format."
+            },
+            "duration_min": {
+              "type": "integer",
+              "minimum": 15,
+              "maximum": 240,
+              "description": "Required free block duration in minutes."
+            },
+            "window": {
+              "type": "string",
+              "enum": ["morning", "afternoon", "any"],
+              "description": "Preferred part of the day."
+            }
+          },
+          "required": ["date", "duration_min"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calendar_set_reminder",
+        "description": "Attach a notification reminder ahead of a calendar event.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "event_id": {
+              "type": "string",
+              "description": "Calendar event identifier."
+            },
+            "minutes_before": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1440,
+              "description": "Lead time in minutes before event start."
+            }
+          },
+          "required": ["event_id", "minutes_before"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calendar_rsvp_event",
+        "description": "Respond to a calendar invitation with accept, tentative, or decline.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "event_id": {
+              "type": "string",
+              "description": "Calendar event identifier."
+            },
+            "response": {
+              "type": "string",
+              "enum": ["accept", "tentative", "decline"],
+              "description": "Attendance response status."
+            }
+          },
+          "required": ["event_id", "response"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "devops_deploy_service",
+        "description": "Deploy a service version to a target environment.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string",
+              "description": "Microservice or application name."
+            },
+            "environment": {
+              "type": "string",
+              "enum": ["dev", "staging", "production"],
+              "description": "Target deployment environment."
+            },
+            "version": {
+              "type": "string",
+              "description": "Release tag or container image version."
+            }
+          },
+          "required": ["service", "environment", "version"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "devops_rollback_release",
+        "description": "Roll back a service deployment in an environment to a previous stable revision.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string",
+              "description": "Service name to roll back."
+            },
+            "environment": {
+              "type": "string",
+              "enum": ["dev", "staging", "production"],
+              "description": "Target environment."
+            },
+            "revision": {
+              "type": "string",
+              "description": "Optional target revision tag (defaults to previous healthy revision)."
+            }
+          },
+          "required": ["service", "environment"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "devops_get_logs",
+        "description": "Fetch recent runtime logs for a deployed service filtered by severity.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string",
+              "description": "Service name."
+            },
+            "environment": {
+              "type": "string",
+              "enum": ["dev", "staging", "production"],
+              "description": "Deployment environment."
+            },
+            "level": {
+              "type": "string",
+              "enum": ["debug", "info", "warn", "error"],
+              "description": "Minimum log severity level."
+            },
+            "tail_lines": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 1000,
+              "description": "Number of most recent log lines to retrieve."
+            }
+          },
+          "required": ["service", "environment"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "devops_scale_replicas",
+        "description": "Scale the number of running replicas for a service in a target environment.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string",
+              "description": "Service name."
+            },
+            "environment": {
+              "type": "string",
+              "enum": ["dev", "staging", "production"],
+              "description": "Target environment."
+            },
+            "replicas": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64,
+              "description": "Desired replica count."
+            }
+          },
+          "required": ["service", "environment", "replicas"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "devops_check_health",
+        "description": "Run a live readiness and latency health check on a deployed service.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string",
+              "description": "Service name to probe."
+            },
+            "environment": {
+              "type": "string",
+              "enum": ["dev", "staging", "production"],
+              "description": "Target environment."
+            }
+          },
+          "required": ["service", "environment"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "devops_create_branch",
+        "description": "Create a new Git branch in a repository from a specified base ref.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "description": "Repository name or slug."
+            },
+            "branch_name": {
+              "type": "string",
+              "description": "New Git branch name."
+            },
+            "base_ref": {
+              "type": "string",
+              "description": "Base branch or commit ref (default main)."
+            }
+          },
+          "required": ["repo", "branch_name"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "devops_list_prs",
+        "description": "List pull requests in a Git repository filtered by state.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "description": "Repository name or slug."
+            },
+            "state": {
+              "type": "string",
+              "enum": ["open", "closed", "merged", "all"],
+              "description": "Pull request state filter."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "description": "Maximum number of pull requests to return."
+            }
+          },
+          "required": ["repo"]
+        }
+      }
+    }
+  ],
+  "tree_spec": {
+    "branches": {
+      "audio": {
+        "parent": "",
+        "description": "Audio channel volume, mute, EQ, routing, and device status",
+        "tools": [
+          "audio_set_volume",
+          "audio_mute",
+          "audio_unmute",
+          "audio_set_eq",
+          "audio_route_output",
+          "audio_get_status"
+        ]
+      },
+      "calendar": {
+        "parent": "",
+        "description": "Calendar events, availability lookup, reminders, and RSVPs",
+        "tools": [
+          "calendar_create_event",
+          "calendar_list_events",
+          "calendar_update_event",
+          "calendar_cancel_event",
+          "calendar_find_free_slot",
+          "calendar_set_reminder",
+          "calendar_rsvp_event"
+        ]
+      },
+      "devops": {
+        "parent": "",
+        "description": "Service deployments, rollbacks, logs, scaling, health checks, and Git PRs",
+        "tools": [
+          "devops_deploy_service",
+          "devops_rollback_release",
+          "devops_get_logs",
+          "devops_scale_replicas",
+          "devops_check_health",
+          "devops_create_branch",
+          "devops_list_prs"
+        ]
+      },
+      "escalate": {
+        "parent": "",
+        "description": "Escalate complex, multi-step, or out-of-scope requests",
+        "tools": ["escalate"]
+      }
+    }
+  }
+}

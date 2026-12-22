@@ -1,0 +1,2491 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>codi-studio — Tool Tree Workbench</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --surface: #111720;
+    --surface-2: #17202c;
+    --surface-3: #1d2836;
+    --border: #243142;
+    --border-strong: #33455c;
+    --text: #e8eef5;
+    --text-2: #b6c3d4;
+    --muted: #7f91a8;
+    --amber: #f59e0b;
+    --amber-hover: #fbbf24;
+    --amber-dim: rgba(245, 158, 11, 0.14);
+    --amber-border: rgba(245, 158, 11, 0.38);
+    --green: #10b981;
+    --green-dim: rgba(16, 185, 129, 0.13);
+    --green-border: rgba(16, 185, 129, 0.36);
+    --red: #ef4444;
+    --red-dim: rgba(239, 68, 68, 0.14);
+    --red-border: rgba(239, 68, 68, 0.38);
+    --cyan: #38bdf8;
+    --cyan-dim: rgba(56, 189, 248, 0.13);
+    --cyan-border: rgba(56, 189, 248, 0.35);
+    --sans: "Inter", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --radius: 6px;
+    --radius-sm: 4px;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  * { box-sizing: border-box; }
+  *::selection { background: rgba(245, 158, 11, 0.28); color: #fff; }
+  html, body { height: 100%; margin: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    caret-color: var(--amber);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: var(--bg); }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: #465d7a; }
+
+  :focus-visible {
+    outline: 2px solid var(--amber);
+    outline-offset: 2px;
+  }
+
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* ---------- Top Bar ---------- */
+  .topbar {
+    height: 52px;
+    flex-shrink: 0;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-family: var(--mono);
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .brand svg { color: var(--amber); flex-shrink: 0; }
+
+  .workspace-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .hw-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .hw-pill strong { color: var(--text); font-weight: 600; }
+
+  .server-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .server-pill:hover { border-color: var(--border-strong); color: var(--text); }
+  .server-pill.online {
+    background: var(--green-dim);
+    border-color: var(--green-border);
+    color: var(--green);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .server-pill.online .dot {
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+  }
+
+  .lang-toggle {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+  .lang-toggle button {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
+    cursor: pointer;
+    transition: background 120ms, color 120ms;
+  }
+  .lang-toggle button.active {
+    background: var(--amber-dim);
+    color: var(--amber);
+  }
+
+  /* ---------- Main Shell ---------- */
+  .shell {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Left Vertical 7-Step Rail */
+  .rail {
+    width: 248px;
+    flex-shrink: 0;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    padding: 16px 12px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .step-nav {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    padding: 10px 10px;
+    color: var(--text-2);
+    cursor: pointer;
+    transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .step-nav:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .step-nav.active {
+    background: var(--surface-2);
+    border-color: var(--amber-border);
+    color: var(--text);
+  }
+
+  .step-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    flex-shrink: 0;
+    background: var(--bg);
+  }
+  .step-nav.active .step-icon {
+    border-color: var(--amber);
+    color: var(--amber);
+    background: var(--amber-dim);
+  }
+  .step-nav.done .step-icon {
+    border-color: var(--green);
+    color: var(--green);
+    background: var(--green-dim);
+  }
+
+  .step-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+  .step-title {
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .step-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .step-nav.done .step-sub { color: var(--green); }
+  .step-nav.active .step-sub { color: var(--amber); }
+
+  .rail-footer {
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .rail-note {
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.4;
+    padding: 0 4px;
+  }
+
+  /* Main Stage */
+  .stage {
+    flex: 1;
+    overflow-y: auto;
+    padding: 26px 32px 48px;
+    min-width: 0;
+  }
+
+  .stage-inner {
+    max-width: 1160px;
+    margin: 0 auto;
+  }
+
+  .step-panel { display: none; }
+  .step-panel.active {
+    display: block;
+    animation: fadeSlide 180ms var(--ease);
+  }
+  @keyframes fadeSlide {
+    from { opacity: 0.65; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .step-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    margin-bottom: 22px;
+    border-bottom: 1px solid var(--border);
+  }
+  .step-header h1 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    color: var(--text);
+  }
+  .step-header p {
+    margin: 0;
+    max-width: 70ch;
+    color: var(--text-2);
+    font-size: 13.5px;
+  }
+
+  .section-block {
+    margin-bottom: 26px;
+  }
+  .section-heading {
+    margin: 0 0 12px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .panel-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+  }
+
+  /* ---------- Controls & Buttons ---------- */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 600;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
+    cursor: pointer;
+    transition: background 120ms, border-color 120ms, color 120ms;
+    white-space: nowrap;
+    text-decoration: none;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-3); border-color: #49607d; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--amber);
+    border-color: var(--amber);
+    color: #0b0f14;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--amber-hover);
+    border-color: var(--amber-hover);
+  }
+  .btn-success {
+    background: var(--green-dim);
+    border-color: var(--green-border);
+    color: var(--green);
+  }
+  .btn-success:hover:not(:disabled) { background: rgba(16, 185, 129, 0.22); }
+  .btn-danger {
+    background: var(--red-dim);
+    border-color: var(--red-border);
+    color: var(--red);
+  }
+  .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.22); }
+  .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .field-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 14px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .field label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-2);
+  }
+  .field input[type="text"],
+  .field input[type="number"],
+  .field input[type="password"],
+  .field select,
+  .field textarea {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    padding: 8px 10px;
+    transition: border-color 120ms;
+  }
+  .field textarea { font-family: var(--mono); font-size: 12px; resize: vertical; }
+  .field input.mono, .field select.mono { font-family: var(--mono); font-size: 12.5px; }
+  .field input:focus, .field select:focus, .field textarea:focus {
+    outline: none;
+    border-color: var(--amber);
+  }
+
+  .checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    color: var(--text-2);
+    user-select: none;
+  }
+  .checkbox-row input[type="checkbox"] {
+    accent-color: var(--amber);
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+
+  /* ---------- Hardware & Model Selector ---------- */
+  .hw-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .hw-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .hw-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .hw-val { font-family: var(--mono); font-size: 13.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hw-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  .backend-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 3px;
+    font-family: var(--mono);
+    font-size: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--muted);
+  }
+  .chip.ok { border-color: var(--green-border); background: var(--green-dim); color: var(--green); }
+  .chip.warn { border-color: var(--amber-border); background: var(--amber-dim); color: var(--amber); }
+  .chip.err { border-color: var(--red-border); background: var(--red-dim); color: var(--red); }
+  .chip.info { border-color: var(--cyan-border); background: var(--cyan-dim); color: var(--cyan); }
+
+  .model-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .model-opt {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), background 140ms var(--ease);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    color: var(--text);
+  }
+  .model-opt:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  .model-opt.selected { border-color: var(--amber); background: var(--surface-2); }
+  .model-opt-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .model-name { font-family: var(--mono); font-size: 14px; font-weight: 700; }
+  .model-specs { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); }
+  .model-note { font-size: 12px; color: var(--muted); }
+
+  /* ---------- Step 2: SVG Tree + CRUD Editor ---------- */
+  .tree-svg-wrap {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+    overflow-x: auto;
+  }
+  .tree-svg-wrap svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+
+  .crud-grid {
+    display: grid;
+    grid-template-columns: 220px 240px 1fr;
+    gap: 14px;
+    min-height: 360px;
+  }
+  .crud-col {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .crud-col-head {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    background: var(--surface-2);
+  }
+  .crud-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .crud-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-2);
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+  }
+  .crud-item:hover { background: var(--surface-2); color: var(--text); }
+  .crud-item.active { background: var(--amber-dim); border-color: var(--amber-border); color: var(--amber); }
+
+  .crud-editor {
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .param-row {
+    display: grid;
+    grid-template-columns: 130px 110px 76px 1fr 30px;
+    gap: 6px;
+    align-items: center;
+  }
+  .param-row input, .param-row select {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    padding: 5px 7px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+
+  /* CSV Dropzone */
+  .csv-drawer {
+    display: none;
+    margin-bottom: 16px;
+    background: var(--surface);
+    border: 1px dashed var(--amber-border);
+    border-radius: var(--radius);
+    padding: 16px;
+  }
+  .csv-drawer.open { display: block; }
+
+  /* ---------- Tables & Charts ---------- */
+  .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .data-table th {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border-strong);
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .data-table td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-2);
+    vertical-align: middle;
+  }
+  .data-table tr:last-child td { border-bottom: none; }
+
+  .bar-chart { display: flex; flex-direction: column; gap: 10px; }
+  .bar-row {
+    display: grid;
+    grid-template-columns: 110px 1fr 165px;
+    align-items: center;
+    gap: 12px;
+  }
+  .bar-track {
+    height: 18px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    overflow: hidden;
+    display: flex;
+  }
+  .bar-seg-train { background: var(--amber); height: 100%; }
+  .bar-seg-eval { background: var(--cyan); height: 100%; }
+  .bar-seg-missing { background: var(--green); height: 100%; }
+
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+  }
+  .kpi-cell {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+  .kpi-label { font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+  .kpi-val { font-family: var(--mono); font-size: 20px; font-weight: 700; color: var(--text); }
+  .kpi-val.ok { color: var(--green); }
+  .kpi-val.warn { color: var(--amber); }
+  .kpi-val.err { color: var(--red); }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+  }
+
+  .mode-tabs {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 3px;
+    gap: 3px;
+  }
+  .mode-tabs button {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+  .mode-tabs button.active {
+    background: var(--surface-3);
+    color: var(--text);
+  }
+
+  .code-preview {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-2);
+    max-height: 260px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .empty-state {
+    padding: 24px;
+    text-align: center;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+    font-size: 13px;
+  }
+
+  /* ---------- Bottom Collapsible Live Console Drawer ---------- */
+  .console-drawer {
+    flex-shrink: 0;
+    background: var(--surface);
+    border-top: 1px solid var(--border-strong);
+    display: flex;
+    flex-direction: column;
+    transition: height 180ms var(--ease);
+  }
+  .console-drawer.collapsed { height: 42px; }
+  .console-drawer.expanded { height: 240px; }
+
+  .console-bar {
+    height: 42px;
+    flex-shrink: 0;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .console-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  .progress-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    max-width: 440px;
+  }
+  .progress-track {
+    flex: 1;
+    height: 7px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--amber);
+    transition: width 160ms var(--ease);
+  }
+  .progress-fill.done { background: var(--green); }
+  .progress-fill.error { background: var(--red); }
+
+  .console-body {
+    flex: 1;
+    background: #070a0e;
+    border-top: 1px solid var(--border);
+    padding: 10px 16px;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: #c7d4e5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .console-drawer.collapsed .console-body { display: none; }
+
+  .toast {
+    position: fixed;
+    top: 64px;
+    right: 20px;
+    z-index: 999;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    font-size: 13px;
+    display: none;
+    max-width: 380px;
+  }
+  .toast.show { display: block; }
+  .toast.ok { border-color: var(--green-border); }
+  .toast.err { border-color: var(--red-border); }
+
+  @media (max-width: 1024px) {
+    .rail { width: 68px; padding: 12px 6px; }
+    .step-meta, .rail-footer { display: none; }
+    .step-nav { justify-content: center; padding: 10px 0; }
+    .hw-strip, .model-grid, .two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .crud-grid { grid-template-columns: 1fr; }
+    .stage { padding: 18px; }
+  }
+  @media (max-width: 680px) {
+    .hw-strip, .model-grid, .two-col { grid-template-columns: 1fr; }
+    .workspace-chip, .hw-pill { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="5" r="2.5"></circle>
+        <circle cx="5" cy="19" r="2.5"></circle>
+        <circle cx="12" cy="19" r="2.5"></circle>
+        <circle cx="19" cy="19" r="2.5"></circle>
+        <path d="M12 7.5V16.5M12 12L5 16.5M12 12L19 16.5"></path>
+      </svg>
+      <span>codi-studio</span>
+    </div>
+    <div class="workspace-chip" id="top-workdir" title="Active workspace">—</div>
+  </div>
+  <div class="topbar-right">
+    <div class="hw-pill" id="top-hw-badge">Detecting hardware…</div>
+    <button type="button" class="server-pill" id="top-server-pill" onclick="goStep(6)">
+      <span class="dot"></span>
+      <span id="top-server-label">codi-server: offline</span>
+    </button>
+    <div class="lang-toggle" role="group" aria-label="Language">
+      <button type="button" id="lang-es" class="active" onclick="setLang('es')">ES</button>
+      <button type="button" id="lang-en" onclick="setLang('en')">EN</button>
+    </div>
+  </div>
+</header>
+
+<div class="shell">
+  <aside class="rail" id="stepper-rail"></aside>
+
+  <main class="stage">
+    <div class="stage-inner">
+
+      <!-- ==================== STEP 1: BASE MODEL & HARDWARE ==================== -->
+      <section class="step-panel active" id="step-1">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s1_title">Modelo Base Congelado & Hardware</h1>
+            <p data-i18n="s1_desc">Prepara una única vez el modelo base cuantizado (.bacodi) con vocabulario activo 0-OOV y rotación Hadamard, o vincula un archivo .bacodi ya compilado en disco.</p>
+          </div>
+          <button type="button" class="btn" onclick="refreshAll()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+            <span data-i18n="refresh">Actualizar</span>
+          </button>
+        </div>
+
+        <div class="section-block">
+          <div class="hw-strip" id="hw-strip">
+            <div class="hw-cell"><span class="hw-label">GPU / Accelerator</span><span class="hw-val" id="hw-gpu">—</span><span class="hw-sub" id="hw-gpu-sub">—</span></div>
+            <div class="hw-cell"><span class="hw-label">CPU & RAM</span><span class="hw-val" id="hw-cpu">—</span><span class="hw-sub" id="hw-ram">—</span></div>
+            <div class="hw-cell"><span class="hw-label" data-i18n="disk_free">Disco Libre</span><span class="hw-val" id="hw-disk">—</span><span class="hw-sub" id="hw-rec">—</span></div>
+            <div class="hw-cell"><span class="hw-label" data-i18n="native_backends">Backends Nativos</span><div class="backend-chips" id="hw-backends"></div></div>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <h2 class="section-heading" data-i18n="s1_select_model">Seleccionar familia Qwen3.5 base</h2>
+          <div class="model-grid" id="model-grid"></div>
+        </div>
+
+        <div class="two-col section-block">
+          <div class="panel-box">
+            <h2 class="section-heading" data-i18n="s1_build_new">Descargar y cuantizar nuevo .bacodi</h2>
+            <div class="field-grid" style="margin-bottom:14px;">
+              <div class="field">
+                <label data-i18n="profile">Perfil cuantización</label>
+                <select id="s1-profile" class="mono">
+                  <option value="w4_lm8_g32">w4_lm8_g32 (recomendado · ~2.16 GiB en 4B)</option>
+                  <option value="e8_mlp_w3_gdn">e8_mlp_w3_gdn (compacto · 3-bit GDN)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label data-i18n="device">Dispositivo</label>
+                <select id="s1-device" class="mono">
+                  <option value="cuda:0">cuda:0</option>
+                  <option value="cpu">cpu</option>
+                  <option value="mps">mps</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Vocab max (0-OOV)</label>
+                <input type="number" id="s1-vocab" class="mono" value="49152" min="8192" max="151936" step="1024" />
+              </div>
+              <div class="field">
+                <label>CODI steps (K)</label>
+                <input type="number" id="s1-codi-k" class="mono" value="4" min="1" max="8" />
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary" onclick="runPrepareBase(false)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span data-i18n="s1_btn_prepare">Preparar Base (.bacodi)</span>
+            </button>
+          </div>
+
+          <div class="panel-box">
+            <h2 class="section-heading" data-i18n="s1_use_local">Usar archivo .bacodi local existente</h2>
+            <p style="margin:0 0 12px;font-size:12.5px;color:var(--muted);" data-i18n="s1_local_help">Si ya preparaste un modelo base previamente, pega su ruta absoluta para validarlo al instante con inspect_bacodi sin recomputar.</p>
+            <div class="field" style="margin-bottom:12px;">
+              <label data-i18n="bacodi_path">Ruta al archivo .bacodi</label>
+              <input type="text" id="s1-local-path" class="mono" placeholder="/ruta/a/base-w4_lm8_g32.bacodi" />
+            </div>
+            <button type="button" class="btn" onclick="validateLocalBacodi()" data-i18n="s1_btn_validate">Validar y vincular .bacodi</button>
+            <div id="s1-active-info" style="margin-top:14px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 2: TOOLS & TREE ==================== -->
+      <section class="step-panel" id="step-2">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s2_title">Catálogo de Herramientas & Árbol</h1>
+            <p data-i18n="s2_desc">Define las ramas (.toolpack) y sus herramientas OpenAI JSON Schema. La conversación general (prose) queda siempre en clase 0 sobre la base congelada sin LoRA.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" onclick="loadSample20()">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span data-i18n="s2_load_sample">Cargar ejemplo (20 tools)</span>
+            </button>
+            <button type="button" class="btn" onclick="toggleCsvDrawer()" data-i18n="s2_import_csv">Importar CSV</button>
+            <a class="btn" href="/api/tools/export-csv" download="codi_tools.csv" data-i18n="s2_export_csv">Exportar CSV</a>
+            <button type="button" class="btn btn-success" onclick="saveToolsTree()" data-i18n="save">Guardar</button>
+          </div>
+        </div>
+
+        <div class="csv-drawer" id="csv-drawer">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <strong data-i18n="s2_csv_title">Importar herramientas desde CSV</strong>
+            <button type="button" class="btn btn-sm" onclick="toggleCsvDrawer()">✕</button>
+          </div>
+          <p style="margin:0 0 10px;font-size:12px;color:var(--muted);" class="mono">branch,tool_name,tool_description,param_name,param_type,required,param_description</p>
+          <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+            <input type="file" id="csv-file-input" accept=".csv,text/csv" onchange="handleCsvFile(event)" />
+          </div>
+          <div class="field" style="margin-bottom:10px;">
+            <textarea id="csv-paste" rows="5" placeholder="audio,audio_set_volume,Set volume...,channel,string,true,Target channel"></textarea>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" onclick="importCsvText()" data-i18n="s2_btn_apply_csv">Procesar e importar CSV</button>
+        </div>
+
+        <div class="section-block">
+          <h2 class="section-heading">
+            <span data-i18n="s2_svg_title">Topología del Tool Tree en vivo</span>
+            <span class="mono" style="font-size:12px;color:var(--muted);" id="s2-counts">0 branches · 0 tools</span>
+          </h2>
+          <div class="tree-svg-wrap" id="tree-svg-wrap"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="crud-grid">
+            <div class="crud-col">
+              <div class="crud-col-head">
+                <span data-i18n="branches">Ramas</span>
+                <button type="button" class="btn btn-sm" onclick="addBranch()">+ <span data-i18n="add">Añadir</span></button>
+              </div>
+              <div class="crud-list" id="crud-branches"></div>
+            </div>
+            <div class="crud-col">
+              <div class="crud-col-head">
+                <span data-i18n="tools">Herramientas</span>
+                <button type="button" class="btn btn-sm" onclick="addTool()">+ <span data-i18n="add">Añadir</span></button>
+              </div>
+              <div class="crud-list" id="crud-tools"></div>
+            </div>
+            <div class="crud-col">
+              <div class="crud-col-head">
+                <span id="crud-editor-title" data-i18n="tool_editor">Editor de herramienta</span>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-del-tool" onclick="deleteSelectedTool()" style="display:none;" data-i18n="delete">Eliminar</button>
+              </div>
+              <div class="crud-editor" id="crud-editor">
+                <div class="empty-state" data-i18n="s2_empty_editor">Selecciona una herramienta o carga el ejemplo de 20 tools para editar.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 3: CORPUS & SPLIT ==================== -->
+      <section class="step-panel" id="step-3">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s3_title">Generación de Corpus & Partición (0 Leakage)</h1>
+            <p data-i18n="s3_desc">Sintetiza ejemplos ChatML con llamadas exactas, aclaraciones por parámetros faltantes, escalados y prosa; luego particiona por rama garantizando 0 fuga entre train y eval.</p>
+          </div>
+        </div>
+
+        <div class="panel-box section-block">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:16px;">
+            <div class="mode-tabs">
+              <button type="button" id="c-mode-offline" class="active" onclick="setCorpusMode('offline')" data-i18n="s3_offline">Offline Template (0 API, &lt; 3s)</button>
+              <button type="button" id="c-mode-llm" onclick="setCorpusMode('llm')" data-i18n="s3_llm">Teacher LLM / codi-server</button>
+            </div>
+            <button type="button" class="btn btn-primary" onclick="runGenCorpus()">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+              <span data-i18n="s3_btn_run">Generar y Particionar Corpus</span>
+            </button>
+          </div>
+
+          <div id="c-llm-fields" class="field-grid" style="display:none;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border);">
+            <div class="field">
+              <label>API Base URL (OpenAI-compatible)</label>
+              <input type="text" id="c-api-base" class="mono" value="http://127.0.0.1:8080/v1" />
+            </div>
+            <div class="field">
+              <label>Teacher Model ID</label>
+              <input type="text" id="c-model" class="mono" value="gpt-4o-mini" />
+            </div>
+            <div class="field">
+              <label>API Key (oculta en logs)</label>
+              <input type="password" id="c-api-key" class="mono" placeholder="sk-... / codi-dev-key" />
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label data-i18n="language">Idioma del corpus</label>
+              <select id="c-lang" class="mono">
+                <option value="en">en (English)</option>
+                <option value="es">es (Español)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label data-i18n="per_tool">Ejemplos por herramienta</label>
+              <input type="number" id="c-per-tool" class="mono" value="30" min="5" max="200" />
+            </div>
+            <div class="field">
+              <label data-i18n="missing_per_tool">Aclaraciones por tool</label>
+              <input type="number" id="c-missing" class="mono" value="5" min="0" max="40" />
+            </div>
+            <div class="field">
+              <label data-i18n="escalate_count">Ejemplos escalate</label>
+              <input type="number" id="c-escalate" class="mono" value="40" min="0" max="300" />
+            </div>
+            <div class="field">
+              <label data-i18n="prose_count">Ejemplos prosa (clase 0)</label>
+              <input type="number" id="c-prose" class="mono" value="120" min="20" max="1000" />
+            </div>
+            <div class="field">
+              <label>Eval ratio</label>
+              <input type="number" id="c-eval-ratio" class="mono" value="0.20" min="0.05" max="0.40" step="0.05" />
+            </div>
+            <div class="field">
+              <label>Jaccard dedup</label>
+              <input type="number" id="c-dedup" class="mono" value="0.85" min="0" max="1" step="0.05" />
+            </div>
+            <div class="field">
+              <label>Missing-param fn</label>
+              <input type="text" id="c-missing-fn" class="mono" value="ask_clarification" />
+            </div>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <h2 class="section-heading">
+            <span data-i18n="s3_dist_title">Distribución por rama</span>
+            <span id="s3-leak-badge"></span>
+          </h2>
+          <div class="panel-box" id="s3-chart-box">
+            <div class="empty-state" data-i18n="s3_empty">Aún no se generó el corpus. Pulsa "Generar y Particionar Corpus".</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 4: NATIVE CDNV AUDIT ==================== -->
+      <section class="step-panel" id="step-4">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s4_title">Auditoría CDNV Nativa en codi-engine</h1>
+            <p data-i18n="s4_desc">Mide la separabilidad direccional (CDNV) directamente sobre los latentes post-CODI del .bacodi cuantizado (0 pesos PyTorch) antes de gastar minutos de GPU entrenando.</p>
+          </div>
+          <button type="button" class="btn btn-primary" onclick="runCdnv()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <span data-i18n="s4_btn_run">Ejecutar Auditoría CDNV</span>
+          </button>
+        </div>
+
+        <div class="panel-box section-block">
+          <div class="field-grid">
+            <div class="field">
+              <label data-i18n="label_field">Nivel de auditoría</label>
+              <select id="cdnv-label-field" class="mono">
+                <option value="branch">branch (ramas raíz + prose)</option>
+                <option value="tool">tool (herramientas dentro de una rama)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Engine backend</label>
+              <select id="cdnv-backend" class="mono">
+                <option value="auto">auto (codi-engine nativo)</option>
+                <option value="cuda">cuda</option>
+                <option value="cpu">cpu</option>
+                <option value="vulkan">vulkan</option>
+                <option value="metal">metal</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Warn threshold</label>
+              <input type="number" id="cdnv-warn" class="mono" value="0.08" step="0.01" min="0.01" max="0.5" />
+            </div>
+            <div class="field">
+              <label>High collision threshold</label>
+              <input type="number" id="cdnv-high" class="mono" value="0.15" step="0.01" min="0.05" max="1.0" />
+            </div>
+          </div>
+        </div>
+
+        <div id="cdnv-results" class="section-block">
+          <div class="empty-state" data-i18n="s4_empty">Ejecuta la auditoría CDNV para inspeccionar colisiones entre pares (&lt; 0.08 verde · 0.08–0.15 ámbar · &gt; 0.15 rojo).</div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 5: TRAIN LAYERS & ROUTER ==================== -->
+      <section class="step-panel" id="step-5">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s5_title">Entrenar Capas (.toolpack) & Router</h1>
+            <p data-i18n="s5_desc">Entrena de forma secuencial los adaptadores LoRA modulares por rama con prefill + CODI congelados, y calibra el router conjunto sobre router_cal.jsonl.</p>
+          </div>
+          <button type="button" class="btn btn-primary" onclick="runTrainTree()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span data-i18n="s5_btn_run">Entrenar Seleccionadas</span>
+          </button>
+        </div>
+
+        <div class="panel-box section-block">
+          <div style="margin-bottom:14px;">
+            <div style="font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:8px;" data-i18n="s5_branches">Ramas a entrenar</div>
+            <div id="s5-branch-checks" class="toolbar"></div>
+          </div>
+          <div class="field-grid" style="margin-bottom:14px;">
+            <div class="field">
+              <label>Toolpack profile</label>
+              <select id="t-profile" class="mono">
+                <option value="toolpack_lite">toolpack_lite (rápido / compacto)</option>
+                <option value="toolpack_std" selected>toolpack_std (recomendado · ~14.8 MiB)</option>
+                <option value="toolpack_rich">toolpack_rich (alta capacidad)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>LoRA rank (r)</label>
+              <select id="t-rank" class="mono">
+                <option value="8">8</option>
+                <option value="16" selected>16</option>
+                <option value="32">32</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Epochs</label>
+              <input type="number" id="t-epochs" class="mono" value="4" min="1" max="20" step="1" />
+            </div>
+            <div class="field">
+              <label>Learning rate</label>
+              <input type="text" id="t-lr" class="mono" value="3e-4" />
+            </div>
+            <div class="field">
+              <label data-i18n="device">Dispositivo</label>
+              <select id="t-device" class="mono">
+                <option value="cuda:0">cuda:0</option>
+                <option value="mps">mps</option>
+                <option value="cpu">cpu</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="t-router" checked />
+              <span data-i18n="s5_cal_router">Calibrar router conjunto al finalizar (codi_train.py router)</span>
+            </label>
+            <span class="chip info" id="s5-eta-hint">ETA: —</span>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <h2 class="section-heading" data-i18n="s5_inventory">Paquetes .toolpack generados</h2>
+          <div class="panel-box" id="s5-toolpacks-box">
+            <div class="empty-state" data-i18n="s5_empty">Aún no hay archivos .toolpack en el workspace.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 6: EVAL & TEST SERVER ==================== -->
+      <section class="step-panel" id="step-6">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s6_title">Evaluación Hold-Out & Servidor de Prueba</h1>
+            <p data-i18n="s6_desc">Mide precisión real en eval_holdout.jsonl a través de codi-engine y levanta codi-server con Hot-Plug en vivo para probar tus ramas en el navegador.</p>
+          </div>
+        </div>
+
+        <div class="two-col section-block">
+          <div class="panel-box">
+            <h2 class="section-heading" data-i18n="s6_eval_title">Evaluación en eval_holdout.jsonl</h2>
+            <div class="field-grid" style="margin-bottom:12px;">
+              <div class="field">
+                <label>Backend</label>
+                <select id="e-backend" class="mono">
+                  <option value="auto">auto</option>
+                  <option value="cuda">cuda</option>
+                  <option value="cpu">cpu</option>
+                  <option value="vulkan">vulkan</option>
+                  <option value="metal">metal</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Device index</label>
+                <input type="number" id="e-device" class="mono" value="0" min="0" max="8" />
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary" onclick="runEval()" data-i18n="s6_btn_eval">Ejecutar Evaluación</button>
+            <div id="s6-eval-results" style="margin-top:16px;">
+              <div class="empty-state" data-i18n="s6_eval_empty">Sin resultados de evaluación aún.</div>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <h2 class="section-heading">
+              <span data-i18n="s6_srv_title">Servidor de Prueba (codi-server)</span>
+              <span class="chip" id="s6-srv-chip">OFFLINE</span>
+            </h2>
+            <div class="field-grid" style="margin-bottom:12px;">
+              <div class="field">
+                <label data-i18n="port">Puerto</label>
+                <input type="number" id="srv-port" class="mono" value="8080" min="1024" max="65535" />
+              </div>
+              <div class="field">
+                <label>API Key</label>
+                <input type="text" id="srv-key" class="mono" value="codi-dev-key" />
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
+              <label class="checkbox-row">
+                <input type="checkbox" id="srv-no-prose" />
+                <span data-i18n="s6_no_prose">Modo solo tools (--no-prose: bloquea prosa en clase 0)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="srv-mock" />
+                <span data-i18n="s6_mock">Forzar modo --mock (sin cargar pesos .bacodi)</span>
+              </label>
+            </div>
+            <div class="toolbar" style="margin-bottom:14px;">
+              <button type="button" class="btn btn-success" id="btn-srv-start" onclick="startTestServer()" data-i18n="s6_btn_start">Iniciar servidor</button>
+              <button type="button" class="btn btn-danger" id="btn-srv-stop" onclick="stopTestServer()" disabled data-i18n="s6_btn_stop">Detener</button>
+              <a class="btn btn-primary" id="btn-srv-open" href="http://127.0.0.1:8080/" target="_blank" rel="noopener" style="display:none;">
+                <span data-i18n="s6_open_ui">Abrir Web UI de prueba</span> ↗
+              </a>
+            </div>
+            <div class="code-preview" id="s6-srv-logs" style="max-height:160px;">codi-server idle.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== STEP 7: PUBLISH TO HF HUB ==================== -->
+      <section class="step-panel" id="step-7">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s7_title">Manifiesto & Publicación en Hugging Face Hub</h1>
+            <p data-i18n="s7_desc">Empaqueta el .bacodi base, todos los .toolpack y el router en un único repositorio de Hugging Face con codi-manifest.json y etiquetas Git por rama.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn" onclick="runManifest()" data-i18n="s7_btn_manifest">Generar Manifiesto</button>
+            <button type="button" class="btn btn-primary" onclick="runPublishHf()" data-i18n="s7_btn_publish">Publicar en HF Hub</button>
+          </div>
+        </div>
+
+        <div class="panel-box section-block">
+          <div class="field-grid" style="margin-bottom:14px;">
+            <div class="field">
+              <label>Repo ID (org/repo)</label>
+              <input type="text" id="hf-repo" class="mono" value="org/qwen3.5-4b-20tools-codi" />
+            </div>
+            <div class="field">
+              <label data-i18n="version">Versión (Git tag)</label>
+              <input type="text" id="hf-version" class="mono" value="v1.0.0" />
+            </div>
+            <div class="field">
+              <label>HF Token (solo env HF_TOKEN, nunca en logs)</label>
+              <input type="password" id="hf-token" class="mono" placeholder="hf_..." autocomplete="off" />
+            </div>
+            <div class="field">
+              <label data-i18n="description">Descripción corta</label>
+              <input type="text" id="hf-desc" value="20-tool modular Tool Tree for codi-engine" />
+            </div>
+          </div>
+          <div class="toolbar" style="gap:18px;">
+            <label class="checkbox-row"><input type="checkbox" id="hf-private" checked /><span data-i18n="s7_private">Repositorio privado</span></label>
+            <label class="checkbox-row"><input type="checkbox" id="hf-tag-tp" checked /><span data-i18n="s7_tag_tp">Crear tags por rama (tp/&lt;branch&gt;-v1)</span></label>
+            <label class="checkbox-row"><input type="checkbox" id="hf-dry-run" /><span data-i18n="s7_dry_run">Dry-run (previsualizar sin subir)</span></label>
+          </div>
+        </div>
+
+        <div class="two-col section-block">
+          <div class="panel-box">
+            <h2 class="section-heading">
+              <span>README.md (Model Card)</span>
+              <button type="button" class="btn btn-sm" onclick="saveReadme()" data-i18n="save">Guardar</button>
+            </h2>
+            <div class="field">
+              <textarea id="hf-readme" rows="12" placeholder="Generate manifest to preview or edit your generic Model Card README.md..."></textarea>
+            </div>
+          </div>
+          <div class="panel-box">
+            <h2 class="section-heading">codi-manifest.json</h2>
+            <div class="code-preview" id="hf-manifest-preview" style="max-height:280px;">—</div>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </main>
+</div>
+
+<!-- ==================== BOTTOM LIVE CONSOLE DRAWER ==================== -->
+<section class="console-drawer collapsed" id="console-drawer">
+  <div class="console-bar" onclick="toggleConsole()">
+    <div class="console-bar-left">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      <span class="mono" style="font-size:12px;font-weight:600;" id="console-job-title">Console · Idle</span>
+      <span class="chip" id="console-phase-chip">idle</span>
+      <div class="progress-wrap">
+        <div class="progress-track"><div class="progress-fill" id="console-progress-fill"></div></div>
+        <span class="mono" style="font-size:11.5px;color:var(--text-2);min-width:110px;" id="console-progress-text">0%</span>
+      </div>
+    </div>
+    <div class="toolbar" onclick="event.stopPropagation()">
+      <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-job" onclick="cancelActiveJob()" style="display:none;" data-i18n="cancel">Cancelar</button>
+      <button type="button" class="btn btn-sm" onclick="clearConsole()" data-i18n="clear">Limpiar</button>
+      <button type="button" class="btn btn-sm" id="btn-toggle-console" onclick="toggleConsole()">▲</button>
+    </div>
+  </div>
+  <div class="console-body" id="console-body"></div>
+</section>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const I18N = {
+  es: {
+    steps: [
+      { title: "Modelo Base", sub: "Hardware & .bacodi" },
+      { title: "Tools & Árbol", sub: "Schema & CSV" },
+      { title: "Corpus & Split", sub: "0 leakage" },
+      { title: "Auditoría CDNV", sub: "Nativa codi-engine" },
+      { title: "Entrenar Capas", sub: ".toolpack & Router" },
+      { title: "Evaluar & Probar", sub: "Hold-out & Server" },
+      { title: "Publicar HF Hub", sub: "Manifest & Tags" }
+    ],
+    refresh: "Actualizar", save: "Guardar", add: "Añadir", delete: "Eliminar",
+    cancel: "Cancelar", clear: "Limpiar", branches: "Ramas", tools: "Herramientas",
+    tool_editor: "Editor de herramienta", disk_free: "Disco Libre", native_backends: "Backends Nativos",
+    profile: "Perfil cuantización", device: "Dispositivo", bacodi_path: "Ruta al archivo .bacodi",
+    language: "Idioma del corpus", per_tool: "Ejemplos por herramienta", missing_per_tool: "Aclaraciones por tool",
+    escalate_count: "Ejemplos escalate", prose_count: "Ejemplos prosa (clase 0)",
+    label_field: "Nivel de auditoría", port: "Puerto", version: "Versión (Git tag)", description: "Descripción corta",
+    s1_title: "Modelo Base Congelado & Hardware",
+    s1_desc: "Prepara una única vez el modelo base cuantizado (.bacodi) con vocabulario activo 0-OOV y rotación Hadamard, o vincula un archivo .bacodi ya compilado en disco.",
+    s1_select_model: "Seleccionar familia Qwen3.5 base",
+    s1_build_new: "Descargar y cuantizar nuevo .bacodi",
+    s1_btn_prepare: "Preparar Base (.bacodi)",
+    s1_use_local: "Usar archivo .bacodi local existente",
+    s1_local_help: "Si ya preparaste un modelo base previamente, pega su ruta absoluta para validarlo al instante con inspect_bacodi sin recomputar.",
+    s1_btn_validate: "Validar y vincular .bacodi",
+    s2_title: "Catálogo de Herramientas & Árbol",
+    s2_desc: "Define las ramas (.toolpack) y sus herramientas OpenAI JSON Schema. La conversación general (prose) queda siempre en clase 0 sobre la base congelada sin LoRA.",
+    s2_load_sample: "Cargar ejemplo (20 tools)",
+    s2_import_csv: "Importar CSV", s2_export_csv: "Exportar CSV",
+    s2_csv_title: "Importar herramientas desde CSV", s2_btn_apply_csv: "Procesar e importar CSV",
+    s2_svg_title: "Topología del Tool Tree en vivo",
+    s2_empty_editor: "Selecciona una herramienta o carga el ejemplo de 20 tools para editar.",
+    s3_title: "Generación de Corpus & Partición (0 Leakage)",
+    s3_desc: "Sintetiza ejemplos ChatML con llamadas exactas, aclaraciones por parámetros faltantes, escalados y prosa; luego particiona por rama garantizando 0 fuga entre train y eval.",
+    s3_offline: "Offline Template (0 API, < 3s)", s3_llm: "Teacher LLM / codi-server",
+    s3_btn_run: "Generar y Particionar Corpus", s3_dist_title: "Distribución por rama",
+    s3_empty: "Aún no se generó el corpus. Pulsa \"Generar y Particionar Corpus\".",
+    s4_title: "Auditoría CDNV Nativa en codi-engine",
+    s4_desc: "Mide la separabilidad direccional (CDNV) directamente sobre los latentes post-CODI del .bacodi cuantizado (0 pesos PyTorch) antes de gastar minutos de GPU entrenando.",
+    s4_btn_run: "Ejecutar Auditoría CDNV",
+    s4_empty: "Ejecuta la auditoría CDNV para inspeccionar colisiones entre pares (< 0.08 verde · 0.08–0.15 ámbar · > 0.15 rojo).",
+    s5_title: "Entrenar Capas (.toolpack) & Router",
+    s5_desc: "Entrena de forma secuencial los adaptadores LoRA modulares por rama con prefill + CODI congelados, y calibra el router conjunto sobre router_cal.jsonl.",
+    s5_btn_run: "Entrenar Seleccionadas", s5_branches: "Ramas a entrenar",
+    s5_cal_router: "Calibrar router conjunto al finalizar (codi_train.py router)",
+    s5_inventory: "Paquetes .toolpack generados", s5_empty: "Aún no hay archivos .toolpack en el workspace.",
+    s6_title: "Evaluación Hold-Out & Servidor de Prueba",
+    s6_desc: "Mide precisión real en eval_holdout.jsonl a través de codi-engine y levanta codi-server con Hot-Plug en vivo para probar tus ramas en el navegador.",
+    s6_eval_title: "Evaluación en eval_holdout.jsonl", s6_btn_eval: "Ejecutar Evaluación",
+    s6_eval_empty: "Sin resultados de evaluación aún.",
+    s6_srv_title: "Servidor de Prueba (codi-server)",
+    s6_no_prose: "Modo solo tools (--no-prose: bloquea prosa en clase 0)",
+    s6_mock: "Forzar modo --mock (sin cargar pesos .bacodi)",
+    s6_btn_start: "Iniciar servidor", s6_btn_stop: "Detener", s6_open_ui: "Abrir Web UI de prueba",
+    s7_title: "Manifiesto & Publicación en Hugging Face Hub",
+    s7_desc: "Empaqueta el .bacodi base, todos los .toolpack y el router en un único repositorio de Hugging Face con codi-manifest.json y etiquetas Git por rama.",
+    s7_btn_manifest: "Generar Manifiesto", s7_btn_publish: "Publicar en HF Hub",
+    s7_private: "Repositorio privado", s7_tag_tp: "Crear tags por rama (tp/<branch>-v1)",
+    s7_dry_run: "Dry-run (previsualizar sin subir)"
+  },
+  en: {
+    steps: [
+      { title: "Base Model", sub: "Hardware & .bacodi" },
+      { title: "Tools & Tree", sub: "Schema & CSV" },
+      { title: "Corpus & Split", sub: "0 leakage" },
+      { title: "CDNV Audit", sub: "Native codi-engine" },
+      { title: "Train Layers", sub: ".toolpack & Router" },
+      { title: "Eval & Server", sub: "Hold-out & Server" },
+      { title: "Publish HF Hub", sub: "Manifest & Tags" }
+    ],
+    refresh: "Refresh", save: "Save", add: "Add", delete: "Delete",
+    cancel: "Cancel", clear: "Clear", branches: "Branches", tools: "Tools",
+    tool_editor: "Tool Editor", disk_free: "Free Disk", native_backends: "Native Backends",
+    profile: "Quantization profile", device: "Device", bacodi_path: "Path to .bacodi file",
+    language: "Corpus language", per_tool: "Examples per tool", missing_per_tool: "Clarifications per tool",
+    escalate_count: "Escalate examples", prose_count: "Prose examples (class 0)",
+    label_field: "Audit granularity", port: "Port", version: "Version (Git tag)", description: "Short description",
+    s1_title: "Frozen Base Model & Hardware",
+    s1_desc: "Prepare the quantized frozen base model (.bacodi) once with a 0-OOV active vocabulary and Hadamard rotation, or attach an existing local .bacodi file.",
+    s1_select_model: "Select Qwen3.5 base family",
+    s1_build_new: "Download & quantize new .bacodi",
+    s1_btn_prepare: "Prepare Base (.bacodi)",
+    s1_use_local: "Use existing local .bacodi",
+    s1_local_help: "If you already built a frozen base model, paste its absolute path to validate instantly with inspect_bacodi.",
+    s1_btn_validate: "Validate & attach .bacodi",
+    s2_title: "Tools Catalog & Tool Tree",
+    s2_desc: "Define modular branches (.toolpack) and their OpenAI JSON Schema tools. General conversation (prose) always stays class 0 on the frozen base with 0 LoRA.",
+    s2_load_sample: "Load Sample (20 tools)",
+    s2_import_csv: "Import CSV", s2_export_csv: "Export CSV",
+    s2_csv_title: "Import tools from CSV", s2_btn_apply_csv: "Parse & Import CSV",
+    s2_svg_title: "Live Tool Tree Topology",
+    s2_empty_editor: "Select a tool or load the 20-tool sample to start editing.",
+    s3_title: "Corpus Generation & Partition (0 Leakage)",
+    s3_desc: "Synthesize ChatML examples with exact calls, missing-parameter clarifications, escalations, and prose; then partition per branch with 0 train/eval leakage.",
+    s3_offline: "Offline Template (0 API, < 3s)", s3_llm: "Teacher LLM / codi-server",
+    s3_btn_run: "Generate & Split Corpus", s3_dist_title: "Branch distribution",
+    s3_empty: "No corpus generated yet. Click \"Generate & Split Corpus\".",
+    s4_title: "Native CDNV Audit on codi-engine",
+    s4_desc: "Measure directional separability (CDNV) directly on quantized .bacodi post-CODI latents (0 PyTorch weights) before spending GPU training minutes.",
+    s4_btn_run: "Run CDNV Audit",
+    s4_empty: "Run the CDNV audit to inspect pair collisions (< 0.08 green · 0.08–0.15 amber · > 0.15 red).",
+    s5_title: "Train Layers (.toolpack) & Router",
+    s5_desc: "Sequentially train modular per-branch LoRA adapters with frozen prefill + CODI, then calibrate the joint root router on router_cal.jsonl.",
+    s5_btn_run: "Train Selected", s5_branches: "Branches to train",
+    s5_cal_router: "Calibrate joint router after training (codi_train.py router)",
+    s5_inventory: "Generated .toolpack artifacts", s5_empty: "No .toolpack files in workspace yet.",
+    s6_title: "Hold-Out Evaluation & Test Server",
+    s6_desc: "Measure real accuracy on eval_holdout.jsonl through codi-engine and launch codi-server with live Hot-Plug checkboxes to test in your browser.",
+    s6_eval_title: "Evaluation on eval_holdout.jsonl", s6_btn_eval: "Run Evaluation",
+    s6_eval_empty: "No evaluation results yet.",
+    s6_srv_title: "Test Server (codi-server)",
+    s6_no_prose: "Tool-only mode (--no-prose: mask class 0 prose)",
+    s6_mock: "Force --mock mode (no .bacodi weights required)",
+    s6_btn_start: "Start server", s6_btn_stop: "Stop", s6_open_ui: "Open Test Web UI",
+    s7_title: "Manifest & Publish to Hugging Face Hub",
+    s7_desc: "Package the base .bacodi, all .toolpack branches, and optional router into a single Hugging Face repo with codi-manifest.json and per-branch Git tags.",
+    s7_btn_manifest: "Generate Manifest", s7_btn_publish: "Publish to HF Hub",
+    s7_private: "Private repository", s7_tag_tp: "Create per-branch tags (tp/<branch>-v1)",
+    s7_dry_run: "Dry-run (preview without uploading)"
+  }
+};
+
+const MODELS = [
+  { id: "Qwen/Qwen3.5-0.8B", short: "0.8B", vram: "≥ 4 GB VRAM", bacodi: "~0.55 GiB", note_es: "Ultra rápido · CPU / edge", note_en: "Ultra fast · CPU / edge" },
+  { id: "Qwen/Qwen3.5-2B",   short: "2B",   vram: "≥ 8 GB VRAM", bacodi: "~1.20 GiB", note_es: "Equilibrado · GPUs 8 GB", note_en: "Balanced · 8 GB GPUs" },
+  { id: "Qwen/Qwen3.5-4B",   short: "4B",   vram: "≥ 12 GB VRAM", bacodi: "~2.16 GiB", note_es: "Estándar producción · 242 tok/s", note_en: "Production standard · 242 tok/s" },
+  { id: "Qwen/Qwen3.5-9B",   short: "9B",   vram: "≥ 24 GB VRAM", bacodi: "~4.80 GiB", note_es: "Máxima capacidad · 24 GB+", note_en: "Max capability · 24 GB+" }
+];
+
+let state = {
+  lang: "es",
+  step: 1,
+  hw: null,
+  ws: null,
+  selectedModel: "Qwen/Qwen3.5-4B",
+  corpusMode: "offline",
+  toolsSchema: [],
+  treeSpec: { branches: {} },
+  selBranch: null,
+  selTool: null,
+  activeJobId: null,
+  sse: null
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+}
+
+function showToast(msg, kind = "ok") {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast show " + kind;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 3600);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const ct = res.headers.get("content-type") || "";
+  const data = ct.includes("application/json") ? await res.json() : await res.text();
+  if (!res.ok) throw new Error((data && data.error) ? data.error : `HTTP ${res.status}`);
+  return data;
+}
+
+function setLang(lang) {
+  state.lang = lang;
+  document.documentElement.lang = lang;
+  document.getElementById("lang-es").classList.toggle("active", lang === "es");
+  document.getElementById("lang-en").classList.toggle("active", lang === "en");
+  const dict = I18N[lang];
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const k = el.getAttribute("data-i18n");
+    if (dict[k]) el.textContent = dict[k];
+  });
+  renderStepper();
+  renderModelGrid();
+  if (state.ws) renderWorkspace();
+}
+
+function goStep(n) {
+  state.step = n;
+  document.querySelectorAll(".step-panel").forEach((el, i) => {
+    el.classList.toggle("active", i + 1 === n);
+  });
+  renderStepper();
+}
+
+function renderStepper() {
+  const rail = document.getElementById("stepper-rail");
+  const steps = I18N[state.lang].steps;
+  const st = (state.ws && state.ws.step_status) || {};
+  const counts = {
+    1: state.ws && state.ws.base && state.ws.base.active ? `${state.ws.base.active.size_gib || "?"} GiB` : null,
+    2: state.ws && state.ws.specs && state.ws.specs.tool_count ? `${state.ws.specs.tool_count} tools · ${state.ws.specs.branch_count} br` : null,
+    3: state.ws && state.ws.corpus && state.ws.corpus.split_summary ? `${state.ws.corpus.split_summary.counts.train_input} rows` : null,
+    4: state.ws && state.ws.cdnv && state.ws.cdnv.summary ? `max ${state.ws.cdnv.summary.max_cdnv_dir}` : null,
+    5: state.ws && state.ws.toolpacks && state.ws.toolpacks.length ? `${state.ws.toolpacks.length} packs` : null,
+    6: state.ws && state.ws.test_server && state.ws.test_server.running ? `port ${state.ws.test_server.port}` : null,
+    7: state.ws && state.ws.manifest && state.ws.manifest.json ? "manifest OK" : null
+  };
+
+  rail.innerHTML = steps.map((s, idx) => {
+    const n = idx + 1;
+    const isDone = !!st[String(n)];
+    const isActive = state.step === n;
+    const icon = isDone
+      ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg>`
+      : `${n}`;
+    return `
+      <button type="button" class="step-nav ${isActive ? "active" : ""} ${isDone ? "done" : ""}" onclick="goStep(${n})">
+        <span class="step-icon">${icon}</span>
+        <span class="step-meta">
+          <span class="step-title">${esc(s.title)}</span>
+          <span class="step-sub">${esc(counts[n] || s.sub)}</span>
+        </span>
+      </button>
+    `;
+  }).join("") + `
+    <div class="rail-footer">
+      <div class="rail-note">0 LoRA on class 0 (<span class="mono">prose</span>). Pre-GPU CDNV audit runs natively on <span class="mono">.bacodi</span>.</div>
+    </div>
+  `;
+}
+
+function renderHardware() {
+  const hw = state.hw;
+  if (!hw) return;
+  const gpu = hw.gpus && hw.gpus[0];
+  document.getElementById("hw-gpu").textContent = gpu ? gpu.name : (hw.mps ? "Apple Silicon (MPS)" : "CPU-only");
+  document.getElementById("hw-gpu-sub").textContent = gpu ? `${gpu.vram_total_gb} GB VRAM (${gpu.vram_free_gb} GB free)` : (hw.mps ? "Unified Memory" : "No NVIDIA GPU detected");
+  document.getElementById("hw-cpu").textContent = `${hw.cpu.cores} cores`;
+  document.getElementById("hw-ram").textContent = `${hw.ram.total_gb} GB RAM (${hw.ram.available_gb} GB avail)`;
+  document.getElementById("hw-disk").textContent = `${hw.disk.free_gb} GB`;
+  document.getElementById("hw-rec").textContent = `Rec: ${hw.recommended.base_model.split("/").pop()} · ${hw.recommended.device}`;
+
+  const bEl = document.getElementById("hw-backends");
+  bEl.innerHTML = Object.entries(hw.backends || {}).map(([name, info]) =>
+    `<span class="chip ${info.available ? "ok" : ""}">${esc(name)}</span>`
+  ).join("");
+
+  const availCount = Object.values(hw.backends || {}).filter(b => b.available).length;
+  document.getElementById("top-hw-badge").innerHTML = gpu
+    ? `<strong>${esc(gpu.name.replace("NVIDIA GeForce ", ""))}</strong> · ${gpu.vram_total_gb}G · ${availCount} lib`
+    : `<strong>${hw.cpu.cores}c CPU</strong> · ${hw.ram.total_gb}G · ${availCount} lib`;
+
+  document.getElementById("s1-device").value = hw.recommended.device;
+  document.getElementById("t-device").value = hw.recommended.device;
+  document.getElementById("t-profile").value = hw.recommended.profile;
+  document.getElementById("t-rank").value = String(hw.recommended.lora_r);
+  document.getElementById("s5-eta-hint").textContent = "ETA: " + hw.recommended.eta_hint;
+  renderModelGrid();
+}
+
+function renderModelGrid() {
+  const rec = state.hw && state.hw.recommended ? state.hw.recommended.base_model : "Qwen/Qwen3.5-4B";
+  const grid = document.getElementById("model-grid");
+  grid.innerHTML = MODELS.map(m => {
+    const sel = state.selectedModel === m.id;
+    const isRec = rec === m.id;
+    return `
+      <button type="button" class="model-opt ${sel ? "selected" : ""}" onclick="selectModel('${m.id}')">
+        <div class="model-opt-head">
+          <span class="model-name">Qwen3.5-${m.short}</span>
+          ${isRec ? `<span class="chip warn">REC</span>` : ""}
+        </div>
+        <div class="model-specs">${m.vram} · ${m.bacodi}</div>
+        <div class="model-note">${esc(state.lang === "es" ? m.note_es : m.note_en)}</div>
+      </button>
+    `;
+  }).join("");
+}
+
+function selectModel(id) {
+  state.selectedModel = id;
+  renderModelGrid();
+}
+
+function renderWorkspace() {
+  const ws = state.ws;
+  if (!ws) return;
+  document.getElementById("top-workdir").textContent = ws.workdir;
+  document.getElementById("top-workdir").title = ws.workdir;
+
+  if (ws.base && ws.base.base_model) {
+    state.selectedModel = ws.base.base_model;
+    renderModelGrid();
+  }
+
+  // Step 1 active bacodi info
+  const bInfo = document.getElementById("s1-active-info");
+  if (ws.base && ws.base.active) {
+    const a = ws.base.active;
+    document.getElementById("s1-local-path").value = a.path || "";
+    bInfo.innerHTML = `
+      <div class="chip ok" style="margin-bottom:6px;">ACTIVE .bacodi · ${a.size_gib || "?"} GiB</div>
+      <div class="mono" style="font-size:11.5px;color:var(--text-2);word-break:break-all;">${esc(a.path)}</div>
+      <div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;">
+        layers=${a.num_layers || "?"} · hidden=${a.hidden_size || "?"} · codi_k=${a.codi_k || "?"} · vocab=${a.active_vocab_size || "?"} · hadamard=${a.is_rotated ? "yes" : "no"}
+      </div>
+    `;
+  } else {
+    bInfo.innerHTML = `<span class="chip">No .bacodi attached</span>`;
+  }
+
+  // Step 2 specs
+  state.toolsSchema = JSON.parse(JSON.stringify(ws.specs.tools_schema || []));
+  state.treeSpec = JSON.parse(JSON.stringify(ws.specs.tree_spec || { branches: {} }));
+  const bNames = Object.keys(state.treeSpec.branches || {});
+  if (!state.selBranch || !state.treeSpec.branches[state.selBranch]) {
+    state.selBranch = bNames[0] || null;
+  }
+  renderTreeSvg();
+  renderCrud();
+
+  // Step 3 corpus chart
+  renderCorpusChart(ws.corpus && ws.corpus.split_summary);
+
+  // Step 4 CDNV
+  renderCdnv(ws.cdnv);
+
+  // Step 5 training branches & toolpacks
+  renderTrainPanel(ws);
+
+  // Step 6 eval & server
+  renderEval(ws.eval_report);
+  renderServerStatus(ws.test_server);
+
+  // Step 7 manifest
+  if (ws.state) {
+    if (ws.state.repo_id) document.getElementById("hf-repo").value = ws.state.repo_id;
+    if (ws.state.version) document.getElementById("hf-version").value = ws.state.version;
+  }
+  if (ws.manifest) {
+    if (ws.manifest.readme && !document.getElementById("hf-readme").value) {
+      document.getElementById("hf-readme").value = ws.manifest.readme;
+    }
+    document.getElementById("hf-manifest-preview").textContent = ws.manifest.json
+      ? JSON.stringify(ws.manifest.json, null, 2)
+      : "—";
+  }
+
+  renderStepper();
+}
+
+/* ---------- Step 2: SVG Tree Visualization + CRUD ---------- */
+function renderTreeSvg() {
+  const wrap = document.getElementById("tree-svg-wrap");
+  const branches = state.treeSpec.branches || {};
+  const bNames = Object.keys(branches);
+  const totalTools = state.toolsSchema.length;
+  document.getElementById("s2-counts").textContent = `${bNames.length} branches · ${totalTools} tools`;
+
+  const nodes = [
+    { id: "prose", label: "prose", sub: "class 0 · 0 LoRA", color: "#10b981", tools: ["frozen base"] }
+  ];
+  for (const b of bNames) {
+    const tList = branches[b].tools || [];
+    nodes.push({
+      id: b,
+      label: b,
+      sub: `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`,
+      color: b === "escalate" ? "#38bdf8" : "#f59e0b",
+      tools: tList
+    });
+  }
+
+  const colW = 164;
+  const gap = 16;
+  const width = Math.max(760, nodes.length * (colW + gap) + 40);
+  const height = 250;
+  const rootX = width / 2;
+  const startX = (width - (nodes.length * colW + (nodes.length - 1) * gap)) / 2;
+
+  let lines = "";
+  let boxes = "";
+  nodes.forEach((nd, i) => {
+    const cx = startX + i * (colW + gap) + colW / 2;
+    const bx = startX + i * (colW + gap);
+    const isSel = state.selBranch === nd.id;
+    lines += `<path d="M ${rootX} 74 C ${rootX} 106, ${cx} 96, ${cx} 126" fill="none" stroke="${nd.color}" stroke-opacity="0.55" stroke-width="1.6"/>`;
+    const previewTools = nd.tools.slice(0, 4).map((t, ti) =>
+      `<text x="${bx + 10}" y="${174 + ti * 14}" fill="#94a3b8" font-family="monospace" font-size="10">${esc(t.length > 21 ? t.slice(0, 20) + "…" : t)}</text>`
+    ).join("");
+    const more = nd.tools.length > 4
+      ? `<text x="${bx + 10}" y="${230}" fill="#64748b" font-family="monospace" font-size="9.5">+${nd.tools.length - 4} more</text>`
+      : "";
+    boxes += `
+      <g style="cursor:${nd.id !== "prose" ? "pointer" : "default"}" ${nd.id !== "prose" ? `onclick="selectBranch('${esc(nd.id)}')"` : ""}>
+        <rect x="${bx}" y="126" width="${colW}" height="112" rx="6" fill="#111720" stroke="${isSel ? "#f59e0b" : nd.color}" stroke-opacity="${isSel ? "1" : "0.55"}" stroke-width="${isSel ? "2" : "1.2"}"/>
+        <text x="${bx + 10}" y="145" fill="#e8eef5" font-family="monospace" font-size="12" font-weight="700">${esc(nd.label)}</text>
+        <text x="${bx + 10}" y="159" fill="${nd.color}" font-family="monospace" font-size="10">${esc(nd.sub)}</text>
+        ${previewTools}${more}
+      </g>
+    `;
+  });
+
+  wrap.innerHTML = `
+    <svg viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="Tool Tree Topology">
+      <rect x="${rootX - 145}" y="14" width="290" height="60" rx="6" fill="#17202c" stroke="#33455c" stroke-width="1.2"/>
+      <text x="${rootX}" y="38" text-anchor="middle" fill="#e8eef5" font-family="monospace" font-size="12" font-weight="700">z_{K-1} → Root Router (CODIRT01)</text>
+      <text x="${rootX}" y="56" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="10.5">Frozen Base · Live Hot-Plug Mask · &lt;0.02 ms</text>
+      ${lines}
+      ${boxes}
+    </svg>
+  `;
+}
+
+function selectBranch(b) {
+  state.selBranch = b;
+  const tools = (state.treeSpec.branches[b] && state.treeSpec.branches[b].tools) || [];
+  state.selTool = tools[0] || null;
+  renderTreeSvg();
+  renderCrud();
+}
+
+function selectTool(tName) {
+  state.selTool = tName;
+  renderCrud();
+}
+
+function renderCrud() {
+  const bEl = document.getElementById("crud-branches");
+  const tEl = document.getElementById("crud-tools");
+  const edEl = document.getElementById("crud-editor");
+  const delBtn = document.getElementById("btn-del-tool");
+  const branches = state.treeSpec.branches || {};
+  const bNames = Object.keys(branches);
+
+  bEl.innerHTML = bNames.length ? bNames.map(b => {
+    const cnt = (branches[b].tools || []).length;
+    return `
+      <button type="button" class="crud-item ${state.selBranch === b ? "active" : ""}" onclick="selectBranch('${esc(b)}')">
+        <span>${esc(b)}</span>
+        <span style="opacity:.7">${cnt}</span>
+      </button>
+    `;
+  }).join("") : `<div class="empty-state" style="padding:12px;">0</div>`;
+
+  const curBranch = state.selBranch ? branches[state.selBranch] : null;
+  const toolNames = curBranch ? (curBranch.tools || []) : [];
+  if (state.selTool && !toolNames.includes(state.selTool)) {
+    state.selTool = toolNames[0] || null;
+  }
+
+  tEl.innerHTML = toolNames.length ? toolNames.map(tn => `
+    <button type="button" class="crud-item ${state.selTool === tn ? "active" : ""}" onclick="selectTool('${esc(tn)}')">
+      <span style="overflow:hidden;text-overflow:ellipsis;">${esc(tn)}</span>
+    </button>
+  `).join("") : `<div class="empty-state" style="padding:12px;">0</div>`;
+
+  if (!state.selTool) {
+    delBtn.style.display = "none";
+    edEl.innerHTML = `<div class="empty-state">${esc(I18N[state.lang].s2_empty_editor)}</div>`;
+    return;
+  }
+
+  const schemaObj = state.toolsSchema.find(x => (x.function && x.function.name) === state.selTool);
+  delBtn.style.display = "inline-flex";
+
+  if (!schemaObj) {
+    edEl.innerHTML = `
+      <div class="field"><label>Tool</label><input type="text" class="mono" value="${esc(state.selTool)}" readonly/></div>
+      <p style="font-size:12.5px;color:var(--muted);">Special routing branch tool (handled automatically by --escalate-fn).</p>
+    `;
+    return;
+  }
+
+  const fn = schemaObj.function;
+  const params = fn.parameters || { type: "object", properties: {}, required: [] };
+  const props = params.properties || {};
+  const reqSet = new Set(params.required || []);
+
+  const paramRows = Object.entries(props).map(([pName, pMeta], idx) => `
+    <div class="param-row" data-pidx="${idx}">
+      <input type="text" value="${esc(pName)}" onchange="renameParam('${esc(pName)}', this.value)" placeholder="param" />
+      <select onchange="updateParam('${esc(pName)}', 'type', this.value)">
+        ${["string","integer","number","boolean","array","object"].map(tp => `<option value="${tp}" ${pMeta.type === tp ? "selected" : ""}>${tp}</option>`).join("")}
+      </select>
+      <label class="checkbox-row" style="font-size:11.5px;">
+        <input type="checkbox" ${reqSet.has(pName) ? "checked" : ""} onchange="toggleParamReq('${esc(pName)}', this.checked)"/> req
+      </label>
+      <input type="text" value="${esc(pMeta.description || "")}" onchange="updateParam('${esc(pName)}', 'description', this.value)" placeholder="description" />
+      <button type="button" class="btn btn-danger btn-sm" style="padding:4px 6px;" onclick="deleteParam('${esc(pName)}')">✕</button>
+    </div>
+  `).join("");
+
+  edEl.innerHTML = `
+    <div class="field-grid">
+      <div class="field">
+        <label>Tool name</label>
+        <input type="text" class="mono" value="${esc(fn.name)}" onchange="renameTool(this.value)" />
+      </div>
+      <div class="field">
+        <label>Branch</label>
+        <input type="text" class="mono" value="${esc(state.selBranch)}" readonly />
+      </div>
+    </div>
+    <div class="field">
+      <label>Description</label>
+      <input type="text" value="${esc(fn.description || "")}" onchange="updateToolDesc(this.value)" />
+    </div>
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <span style="font-size:12px;font-weight:600;color:var(--text-2);">Parameters</span>
+        <button type="button" class="btn btn-sm" onclick="addParam()">+ Param</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;">${paramRows || `<span style="font-size:12px;color:var(--muted);">No parameters</span>`}</div>
+    </div>
+  `;
+}
+
+function getSelectedSchemaObj() {
+  return state.toolsSchema.find(x => (x.function && x.function.name) === state.selTool);
+}
+
+function addBranch() {
+  const name = prompt("New branch name (lowercase, no spaces):");
+  if (!name) return;
+  const clean = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  if (!clean) return;
+  if (!state.treeSpec.branches) state.treeSpec.branches = {};
+  if (!state.treeSpec.branches[clean]) {
+    state.treeSpec.branches[clean] = { parent: "", description: `${clean} tools`, tools: [] };
+  }
+  state.selBranch = clean;
+  state.selTool = null;
+  renderTreeSvg();
+  renderCrud();
+}
+
+function addTool() {
+  if (!state.selBranch) { showToast("Create or select a branch first", "err"); return; }
+  const name = prompt(`New tool name in branch '${state.selBranch}':`, `${state.selBranch}_action`);
+  if (!name) return;
+  const clean = name.trim().replace(/[^a-zA-Z0-9_]/g, "_");
+  if (!clean) return;
+  const br = state.treeSpec.branches[state.selBranch];
+  if (!br.tools.includes(clean)) br.tools.push(clean);
+  if (!state.toolsSchema.some(x => x.function && x.function.name === clean)) {
+    state.toolsSchema.push({
+      type: "function",
+      function: {
+        name: clean,
+        description: `Execute ${clean}.`,
+        parameters: { type: "object", properties: { target: { type: "string", description: "Target item." } }, required: ["target"] }
+      }
+    });
+  }
+  state.selTool = clean;
+  renderTreeSvg();
+  renderCrud();
+}
+
+function deleteSelectedTool() {
+  if (!state.selBranch || !state.selTool) return;
+  const br = state.treeSpec.branches[state.selBranch];
+  br.tools = (br.tools || []).filter(t => t !== state.selTool);
+  state.toolsSchema = state.toolsSchema.filter(x => !(x.function && x.function.name === state.selTool));
+  state.selTool = br.tools[0] || null;
+  renderTreeSvg();
+  renderCrud();
+}
+
+function renameTool(newName) {
+  const clean = newName.trim().replace(/[^a-zA-Z0-9_]/g, "_");
+  if (!clean || clean === state.selTool) return;
+  const obj = getSelectedSchemaObj();
+  if (!obj) return;
+  const old = state.selTool;
+  obj.function.name = clean;
+  const br = state.treeSpec.branches[state.selBranch];
+  br.tools = br.tools.map(t => t === old ? clean : t);
+  state.selTool = clean;
+  renderTreeSvg();
+  renderCrud();
+}
+
+function updateToolDesc(val) {
+  const obj = getSelectedSchemaObj();
+  if (obj) obj.function.description = val;
+}
+
+function addParam() {
+  const obj = getSelectedSchemaObj();
+  if (!obj) return;
+  const props = obj.function.parameters.properties;
+  let k = "param_1", i = 1;
+  while (props[k]) k = "param_" + (++i);
+  props[k] = { type: "string", description: "" };
+  renderCrud();
+}
+
+function renameParam(oldKey, newKey) {
+  const clean = newKey.trim().replace(/[^a-zA-Z0-9_]/g, "_");
+  const obj = getSelectedSchemaObj();
+  if (!obj || !clean || clean === oldKey) return;
+  const params = obj.function.parameters;
+  params.properties[clean] = params.properties[oldKey];
+  delete params.properties[oldKey];
+  params.required = (params.required || []).map(r => r === oldKey ? clean : r);
+  renderCrud();
+}
+
+function updateParam(key, field, val) {
+  const obj = getSelectedSchemaObj();
+  if (obj && obj.function.parameters.properties[key]) {
+    obj.function.parameters.properties[key][field] = val;
+  }
+}
+
+function toggleParamReq(key, checked) {
+  const obj = getSelectedSchemaObj();
+  if (!obj) return;
+  const req = new Set(obj.function.parameters.required || []);
+  if (checked) req.add(key); else req.delete(key);
+  obj.function.parameters.required = Array.from(req);
+}
+
+function deleteParam(key) {
+  const obj = getSelectedSchemaObj();
+  if (!obj) return;
+  delete obj.function.parameters.properties[key];
+  obj.function.parameters.required = (obj.function.parameters.required || []).filter(r => r !== key);
+  renderCrud();
+}
+
+async function loadSample20() {
+  try {
+    await api("/api/sample/load", { method: "POST" });
+    showToast("Loaded 20-tool sample (audio, calendar, devops, escalate)");
+    await refreshWorkspace();
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+async function saveToolsTree() {
+  try {
+    await api("/api/tools/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tools_schema: state.toolsSchema, tree_spec: state.treeSpec })
+    });
+    showToast("Saved tools_schema.json & tree_spec.json");
+    await refreshWorkspace();
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+function toggleCsvDrawer() {
+  document.getElementById("csv-drawer").classList.toggle("open");
+}
+
+function handleCsvFile(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => { document.getElementById("csv-paste").value = reader.result || ""; };
+  reader.readAsText(file);
+}
+
+async function importCsvText() {
+  const csv = document.getElementById("csv-paste").value;
+  if (!csv.trim()) { showToast("Paste or choose a CSV file first", "err"); return; }
+  try {
+    const res = await api("/api/tools/import-csv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ csv })
+    });
+    showToast(`Imported ${res.tool_count} tools across ${res.branch_count} branches`);
+    document.getElementById("csv-drawer").classList.remove("open");
+    await refreshWorkspace();
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+/* ---------- Step 3: Corpus Chart ---------- */
+function setCorpusMode(mode) {
+  state.corpusMode = mode;
+  document.getElementById("c-mode-offline").classList.toggle("active", mode === "offline");
+  document.getElementById("c-mode-llm").classList.toggle("active", mode === "llm");
+  document.getElementById("c-llm-fields").style.display = mode === "llm" ? "grid" : "none";
+}
+
+function renderCorpusChart(summary) {
+  const box = document.getElementById("s3-chart-box");
+  const badge = document.getElementById("s3-leak-badge");
+  if (!summary || !summary.branches) {
+    badge.innerHTML = "";
+    box.innerHTML = `<div class="empty-state">${esc(I18N[state.lang].s3_empty)}</div>`;
+    return;
+  }
+  const c = summary.counts || {};
+  badge.innerHTML = `
+    <span class="chip ok">train=${c.train_input || 0} · eval=${c.eval_holdout || 0} · leakage_filtered=${c.leakage_filtered || 0}</span>
+  `;
+
+  const rows = Object.entries(summary.branches).map(([b, meta]) => ({
+    name: b,
+    train: meta.train_count || 0,
+    eval: meta.eval_holdout_count || 0,
+    missing: (meta.missing_param && meta.missing_param.kept) || 0
+  }));
+  rows.push({
+    name: "prose (c0)",
+    train: c.prosa_neg || 0,
+    eval: (c.eval_holdout_by_label && c.eval_holdout_by_label.prose) || 0,
+    missing: 0
+  });
+
+  const maxTot = Math.max(1, ...rows.map(r => r.train + r.eval));
+  box.innerHTML = `
+    <div style="display:flex;gap:14px;margin-bottom:12px;font-size:11.5px;color:var(--muted);">
+      <span><span style="display:inline-block;width:10px;height:10px;background:var(--amber);border-radius:2px;margin-right:5px;"></span>train</span>
+      <span><span style="display:inline-block;width:10px;height:10px;background:var(--cyan);border-radius:2px;margin-right:5px;"></span>eval_holdout</span>
+      <span><span style="display:inline-block;width:10px;height:10px;background:var(--green);border-radius:2px;margin-right:5px;"></span>clarifications</span>
+    </div>
+    <div class="bar-chart">
+      ${rows.map(r => {
+        const wTrain = (100 * Math.max(0, r.train - r.missing) / maxTot).toFixed(1);
+        const wMiss = (100 * r.missing / maxTot).toFixed(1);
+        const wEval = (100 * r.eval / maxTot).toFixed(1);
+        return `
+          <div class="bar-row">
+            <span class="mono" style="font-size:12px;color:var(--text);">${esc(r.name)}</span>
+            <div class="bar-track">
+              <div class="bar-seg-train" style="width:${wTrain}%"></div>
+              <div class="bar-seg-missing" style="width:${wMiss}%"></div>
+              <div class="bar-seg-eval" style="width:${wEval}%"></div>
+            </div>
+            <span class="mono" style="font-size:11.5px;color:var(--muted);text-align:right;">${r.train} tr · ${r.eval} ev${r.missing ? ` (${r.missing} clar)` : ""}</span>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+/* ---------- Step 4: CDNV ---------- */
+function renderCdnv(report) {
+  const el = document.getElementById("cdnv-results");
+  if (!report || !report.summary) {
+    el.innerHTML = `<div class="empty-state">${esc(I18N[state.lang].s4_empty)}</div>`;
+    return;
+  }
+  const s = report.summary;
+  const maxCls = s.max_cdnv_dir > 0.15 ? "err" : (s.max_cdnv_dir >= 0.08 ? "warn" : "ok");
+  const pairs = (report.worst_pairs || []).slice(0, 20);
+  el.innerHTML = `
+    <div class="kpi-strip" style="margin-bottom:16px;">
+      <div class="kpi-cell"><div class="kpi-label">Mean CDNV_dir</div><div class="kpi-val">${s.mean_cdnv_dir}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Max CDNV_dir</div><div class="kpi-val ${maxCls}">${s.max_cdnv_dir}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Nearest-Centroid Acc</div><div class="kpi-val ok">${(100 * (s.nearest_centroid_accuracy || 0)).toFixed(1)}%</div></div>
+      <div class="kpi-cell"><div class="kpi-label">High Collisions (&gt;0.15)</div><div class="kpi-val ${s.num_high_pairs > 0 ? "err" : "ok"}">${s.num_high_pairs}</div></div>
+    </div>
+    <div class="panel-box">
+      <table class="data-table">
+        <thead><tr><th>Pair</th><th>CDNV_dir</th><th>Status</th></tr></thead>
+        <tbody>
+          ${pairs.map(p => {
+            const v = Number(p.cdnv_dir || 0);
+            const cls = v > 0.15 ? "err" : (v >= 0.08 ? "warn" : "ok");
+            const lbl = v > 0.15 ? "HIGH (>0.15)" : (v >= 0.08 ? "WARN (0.08–0.15)" : "OK (<0.08)");
+            return `<tr>
+              <td class="mono">${esc(p.class_a)} ↔ ${esc(p.class_b)}</td>
+              <td class="mono">${v.toFixed(4)}</td>
+              <td><span class="chip ${cls}">${lbl}</span></td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+/* ---------- Step 5: Train Panel ---------- */
+function renderTrainPanel(ws) {
+  const checks = document.getElementById("s5-branch-checks");
+  const branches = Object.keys((ws.specs && ws.specs.tree_spec && ws.specs.tree_spec.branches) || {});
+  const splitB = (ws.corpus && ws.corpus.split_summary && ws.corpus.split_summary.branches) || {};
+  checks.innerHTML = branches.length ? branches.map(b => {
+    const cnt = splitB[b] ? ` (${splitB[b].train_count})` : "";
+    return `<label class="checkbox-row" style="background:var(--bg);border:1px solid var(--border);padding:6px 10px;border-radius:4px;">
+      <input type="checkbox" class="t-branch-cb" value="${esc(b)}" checked />
+      <span class="mono">${esc(b)}${cnt}</span>
+    </label>`;
+  }).join("") : `<span style="color:var(--muted);font-size:12.5px;">Define branches in Step 2 first.</span>`;
+
+  const box = document.getElementById("s5-toolpacks-box");
+  const tps = ws.toolpacks || [];
+  if (!tps.length) {
+    box.innerHTML = `<div class="empty-state">${esc(I18N[state.lang].s5_empty)}</div>`;
+    return;
+  }
+  box.innerHTML = `
+    <table class="data-table">
+      <thead><tr><th>File</th><th>Branch</th><th>Profile</th><th>Rank</th><th>Size</th></tr></thead>
+      <tbody>
+        ${tps.map(tp => `<tr>
+          <td class="mono">${esc(tp.name)}</td>
+          <td class="mono">${esc(tp.branch_name || "—")}</td>
+          <td class="mono">${esc(tp.profile || "—")}</td>
+          <td class="mono">r=${tp.lora_r || "?"}</td>
+          <td class="mono">${tp.size_mib || "?"} MiB</td>
+        </tr>`).join("")}
+      </tbody>
+    </table>
+  `;
+}
+
+/* ---------- Step 6: Eval & Test Server ---------- */
+function renderEval(rep) {
+  const el = document.getElementById("s6-eval-results");
+  if (!rep || !rep.totals) {
+    el.innerHTML = `<div class="empty-state">${esc(I18N[state.lang].s6_eval_empty)}</div>`;
+    return;
+  }
+  const t = rep.totals;
+  el.innerHTML = `
+    <div class="kpi-strip" style="margin-bottom:12px;">
+      <div class="kpi-cell"><div class="kpi-label">Route</div><div class="kpi-val ok" style="font-size:15px;">${esc(t.route || "—")}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">FnName</div><div class="kpi-val" style="font-size:15px;">${esc(t.fn_name || "—")}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">FnExact</div><div class="kpi-val" style="font-size:15px;">${esc(t.fn_exact || "—")}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Decode</div><div class="kpi-val" style="font-size:15px;">${t.decode_tps || "—"} tok/s</div></div>
+    </div>
+  `;
+}
+
+function renderServerStatus(st) {
+  if (!st) return;
+  const pill = document.getElementById("top-server-pill");
+  const lbl = document.getElementById("top-server-label");
+  const chip = document.getElementById("s6-srv-chip");
+  const openBtn = document.getElementById("btn-srv-open");
+  const stopBtn = document.getElementById("btn-srv-stop");
+  const logsEl = document.getElementById("s6-srv-logs");
+
+  pill.classList.toggle("online", !!st.running);
+  lbl.textContent = st.running ? `codi-server: :${st.port}${st.mock ? " (mock)" : ""}` : "codi-server: offline";
+  chip.className = "chip " + (st.running ? "ok" : "");
+  chip.textContent = st.running ? `ONLINE :${st.port}${st.mock ? " MOCK" : ""}` : "OFFLINE";
+  stopBtn.disabled = !st.running;
+  if (st.running) {
+    const host = window.location.hostname || "127.0.0.1";
+    openBtn.href = `http://${host}:${st.port}/`;
+    openBtn.style.display = "inline-flex";
+  } else {
+    openBtn.style.display = "none";
+  }
+  if (st.recent_logs && st.recent_logs.length) {
+    logsEl.textContent = st.recent_logs.join("\n");
+    logsEl.scrollTop = logsEl.scrollHeight;
+  }
+}
+
+/* ---------- Jobs & Live SSE Console ---------- */
+function toggleConsole(forceExpand) {
+  const el = document.getElementById("console-drawer");
+  const btn = document.getElementById("btn-toggle-console");
+  const expand = typeof forceExpand === "boolean" ? forceExpand : el.classList.contains("collapsed");
+  el.classList.toggle("expanded", expand);
+  el.classList.toggle("collapsed", !expand);
+  btn.textContent = expand ? "▼" : "▲";
+}
+
+function clearConsole() {
+  document.getElementById("console-body").textContent = "";
+}
+
+function appendLog(line) {
+  const body = document.getElementById("console-body");
+  body.textContent += line + "\n";
+  body.scrollTop = body.scrollHeight;
+}
+
+function updateConsoleProgress(p, status = "running") {
+  const fill = document.getElementById("console-progress-fill");
+  const text = document.getElementById("console-progress-text");
+  const phase = document.getElementById("console-phase-chip");
+  const pct = typeof p.pct === "number" ? p.pct : (status === "done" ? 100 : 0);
+  fill.style.width = pct + "%";
+  fill.className = "progress-fill " + (status === "done" ? "done" : status === "error" ? "error" : "");
+  phase.textContent = p.phase || status;
+  phase.className = "chip " + (status === "done" ? "ok" : status === "error" ? "err" : "warn");
+  const unit = p.unit ? ` ${p.unit}` : "";
+  text.textContent = p.total > 0 ? `${p.done}/${p.total}${unit} (${pct}%)` : `${pct}%`;
+}
+
+async function launchJob(kind, payload) {
+  try {
+    toggleConsole(true);
+    clearConsole();
+    const res = await api(`/api/jobs/${kind}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    attachJobStream(res.job_id, res.job.title);
+  } catch (e) {
+    showToast(e.message, "err");
+  }
+}
+
+function attachJobStream(jobId, title) {
+  if (state.sse) state.sse.close();
+  state.activeJobId = jobId;
+  document.getElementById("console-job-title").textContent = `${title} (#${jobId})`;
+  document.getElementById("btn-cancel-job").style.display = "inline-flex";
+  updateConsoleProgress({ phase: "running", pct: 0, done: 0, total: 0 }, "running");
+
+  const es = new EventSource(`/api/jobs/${jobId}/stream`);
+  state.sse = es;
+  es.onmessage = async (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.type === "log") {
+      appendLog(data.line);
+    } else if (data.type === "progress") {
+      updateConsoleProgress(data, "running");
+      if (data.detail) appendLog(`[progress:${data.phase || ""}] ${data.done ?? ""}/${data.total ?? ""} ${data.unit || ""} — ${data.detail}`);
+      if (data.result) appendLog(`[result] ${data.result}`);
+    } else if (data.type === "done") {
+      es.close();
+      state.sse = null;
+      state.activeJobId = null;
+      document.getElementById("btn-cancel-job").style.display = "none";
+      const ok = data.rc === 0 && !data.cancelled;
+      updateConsoleProgress({ phase: data.status, pct: ok ? 100 : 0, done: 0, total: 0 }, ok ? "done" : "error");
+      appendLog(`[studio] Finished (rc=${data.rc}, status=${data.status})`);
+      showToast(ok ? `${title}: OK` : `${title}: ${data.status} (rc=${data.rc})`, ok ? "ok" : "err");
+      await refreshWorkspace();
+    }
+  };
+  es.onerror = () => {
+    es.close();
+    state.sse = null;
+  };
+}
+
+async function cancelActiveJob() {
+  if (!state.activeJobId) return;
+  try {
+    await api(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
+    showToast("Cancellation requested", "ok");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+/* ---------- Action Handlers ---------- */
+async function validateLocalBacodi() {
+  const path = document.getElementById("s1-local-path").value.trim();
+  if (!path) { showToast("Enter a .bacodi file path", "err"); return; }
+  try {
+    const info = await api("/api/base/validate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path })
+    });
+    showToast(`Validated ${info.name} (${info.size_gib} GiB)`);
+    await refreshWorkspace();
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+function runPrepareBase() {
+  launchJob("prepare-base", {
+    base_model: state.selectedModel,
+    profile: document.getElementById("s1-profile").value,
+    device: document.getElementById("s1-device").value,
+    vocab_max: Number(document.getElementById("s1-vocab").value),
+    codi_steps: Number(document.getElementById("s1-codi-k").value)
+  });
+}
+
+function runGenCorpus() {
+  launchJob("gen-corpus", {
+    mode: state.corpusMode,
+    language: document.getElementById("c-lang").value,
+    per_tool: Number(document.getElementById("c-per-tool").value),
+    missing_per_tool: Number(document.getElementById("c-missing").value),
+    escalate_count: Number(document.getElementById("c-escalate").value),
+    prose_count: Number(document.getElementById("c-prose").value),
+    eval_ratio: Number(document.getElementById("c-eval-ratio").value),
+    dedup_threshold: Number(document.getElementById("c-dedup").value),
+    missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
+    api_base: document.getElementById("c-api-base").value.trim(),
+    model: document.getElementById("c-model").value.trim(),
+    api_key: document.getElementById("c-api-key").value
+  });
+}
+
+function runCdnv() {
+  launchJob("cdnv", {
+    base_model: state.selectedModel,
+    label_field: document.getElementById("cdnv-label-field").value,
+    engine_backend: document.getElementById("cdnv-backend").value,
+    cdnv_warn: Number(document.getElementById("cdnv-warn").value),
+    cdnv_high: Number(document.getElementById("cdnv-high").value),
+    device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
+  });
+}
+
+function runTrainTree() {
+  const branches = Array.from(document.querySelectorAll(".t-branch-cb:checked")).map(cb => cb.value);
+  if (!branches.length) { showToast("Select at least one branch", "err"); return; }
+  launchJob("train-tree", {
+    base_model: state.selectedModel,
+    branches,
+    profile: document.getElementById("t-profile").value,
+    lora_r: Number(document.getElementById("t-rank").value),
+    epochs: Number(document.getElementById("t-epochs").value),
+    lr: document.getElementById("t-lr").value.trim(),
+    device: document.getElementById("t-device").value,
+    train_router: document.getElementById("t-router").checked
+  });
+}
+
+function runEval() {
+  launchJob("eval", {
+    base_model: state.selectedModel,
+    backend: document.getElementById("e-backend").value,
+    device: document.getElementById("e-device").value
+  });
+}
+
+async function startTestServer() {
+  try {
+    const st = await api("/api/test-server/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        port: Number(document.getElementById("srv-port").value),
+        api_key: document.getElementById("srv-key").value.trim() || "codi-dev-key",
+        no_prose: document.getElementById("srv-no-prose").checked,
+        mock: document.getElementById("srv-mock").checked
+      })
+    });
+    renderServerStatus(st);
+    showToast(st.running ? `codi-server running on :${st.port}` : "Server failed to start", st.running ? "ok" : "err");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+async function stopTestServer() {
+  try {
+    const st = await api("/api/test-server/stop", { method: "POST" });
+    renderServerStatus(st);
+    showToast("codi-server stopped");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+function runManifest() {
+  launchJob("manifest", {
+    repo_id: document.getElementById("hf-repo").value.trim(),
+    version: document.getElementById("hf-version").value.trim(),
+    base_model: state.selectedModel,
+    language: state.lang,
+    description: document.getElementById("hf-desc").value.trim()
+  });
+}
+
+async function saveReadme() {
+  try {
+    await api("/api/release/readme", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ readme: document.getElementById("hf-readme").value })
+    });
+    showToast("README.md saved");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+function runPublishHf() {
+  launchJob("publish-hf", {
+    repo_id: document.getElementById("hf-repo").value.trim(),
+    version: document.getElementById("hf-version").value.trim(),
+    token: document.getElementById("hf-token").value,
+    private: document.getElementById("hf-private").checked,
+    tag_toolpacks: document.getElementById("hf-tag-tp").checked,
+    dry_run: document.getElementById("hf-dry-run").checked,
+    readme: document.getElementById("hf-readme").value
+  });
+}
+
+/* ---------- Boot ---------- */
+async function refreshWorkspace() {
+  state.ws = await api("/api/workspace");
+  renderWorkspace();
+}
+
+async function refreshAll() {
+  try {
+    const [hw, ws] = await Promise.all([api("/api/hardware"), api("/api/workspace")]);
+    state.hw = hw;
+    state.ws = ws;
+    renderHardware();
+    renderWorkspace();
+  } catch (e) {
+    showToast(e.message, "err");
+  }
+}
+
+setLang("es");
+refreshAll();
+setInterval(async () => {
+  if (!state.ws) return;
+  try {
+    const st = await api("/api/test-server/status");
+    renderServerStatus(st);
+  } catch (_) {}
+}, 4000);
+</script>
+</body>
+</html>

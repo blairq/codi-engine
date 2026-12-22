@@ -1,0 +1,1779 @@
+#!/usr/bin/env python3
+"""codi-studio — Self-contained 7-Step Tool Tree Wizard for codi-engine.
+
+Pure Python standard library HTTP/SSE backend orchestrating:
+  1. Hardware detection & frozen base .bacodi preparation (`codi_train.py prepare-base`)
+  2. Tools schema & Tool Tree design (JSON + CSV import/export + 20-tool demo)
+  3. Synthetic corpus generation & zero-leakage partitioning (`gen_corpus.py` + `split-tree`)
+  4. Native directional CDNV separability audit (`codi_train.py cdnv --engine-backend auto`)
+  5. Modular .toolpack LoRA training & joint router calibration (`toolpack` + `router`)
+  6. Hold-out evaluation (`eval_tooltree_detailed.py`) & managed `codi-server` test launcher
+  7. Manifest generation & single-repo Hugging Face Hub publishing (`manifest` + `publish-hf`)
+
+Usage:
+  python3 examples/codi_studio/studio.py --host 0.0.0.0 --port 8090 --workdir ./runs/studio
+"""
+from __future__ import annotations
+
+import argparse
+import atexit
+import csv
+import io
+import json
+import os
+import platform
+import queue
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+STUDIO_DIR = Path(__file__).resolve().parent
+REPO_ROOT = STUDIO_DIR.parent.parent
+STATIC_DIR = STUDIO_DIR / "static"
+SAMPLE_JSON_PATH = STUDIO_DIR / "sample_20_tools.json"
+SAMPLE_CSV_PATH = STUDIO_DIR / "sample_20_tools.csv"
+
+CODI_TRAIN_SCRIPT = REPO_ROOT / "tools" / "train" / "codi_train.py"
+GEN_CORPUS_SCRIPT = REPO_ROOT / "tools" / "train" / "gen_corpus.py"
+EVAL_SCRIPT = REPO_ROOT / "tools" / "eval_tooltree_detailed.py"
+CODI_SERVER_SCRIPT = REPO_ROOT / "examples" / "codi_server" / "server.py"
+
+for _p in (str(REPO_ROOT / "python"), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+# ---------------------------------------------------------------------------
+# Optional codi_runtime inspectors (fast metadata without full SHA-256)
+# ---------------------------------------------------------------------------
+
+def safe_inspect_bacodi(path: Path, verify_sha256: bool = False) -> dict[str, Any]:
+    """Inspect a .bacodi file quickly, returning metadata or error info."""
+    p = Path(path).expanduser()
+    if not p.exists() or not p.is_file():
+        return {"valid": False, "path": str(p), "error": "File not found"}
+    size_bytes = p.stat().st_size
+    try:
+        from codi_runtime.hub import inspect_bacodi  # type: ignore
+
+        info = inspect_bacodi(p, verify_sha256=verify_sha256)
+        info["valid"] = True
+        info["path"] = str(p.resolve())
+        info["name"] = p.name
+        info["size_gib"] = round(size_bytes / (1024 ** 3), 3)
+        return info
+    except Exception as exc:
+        # Fallback minimal header check if codi_dev isn't importable
+        try:
+            with p.open("rb") as f:
+                magic = f.read(8)
+            valid = magic.startswith(b"BACODI")
+            return {
+                "valid": valid,
+                "path": str(p.resolve()),
+                "name": p.name,
+                "size_bytes": size_bytes,
+                "size_gib": round(size_bytes / (1024 ** 3), 3),
+                "warning": f"Fallback inspection ({exc})",
+            }
+        except Exception as inner:
+            return {"valid": False, "path": str(p), "error": str(inner)}
+
+
+def safe_inspect_toolpack(path: Path) -> dict[str, Any]:
+    """Inspect a .toolpack (CODITP01) file quickly."""
+    p = Path(path).expanduser()
+    if not p.exists() or not p.is_file():
+        return {"valid": False, "path": str(p), "error": "File not found"}
+    size_bytes = p.stat().st_size
+    try:
+        from codi_runtime.hub import inspect_toolpack  # type: ignore
+
+        info = inspect_toolpack(p, verify_sha256=False)
+        info["valid"] = True
+        info["path"] = str(p.resolve())
+        info["name"] = p.name
+        info["size_mib"] = round(size_bytes / (1024 ** 2), 2)
+        return info
+    except Exception as exc:
+        return {
+            "valid": True,
+            "path": str(p.resolve()),
+            "name": p.name,
+            "branch_name": p.stem,
+            "size_bytes": size_bytes,
+            "size_mib": round(size_bytes / (1024 ** 2), 2),
+            "warning": str(exc),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Hardware & Compiled Backends Detection
+# ---------------------------------------------------------------------------
+
+def detect_hardware(workdir: Path) -> dict[str, Any]:
+    """Detect GPUs, Apple Silicon MPS, CPU, RAM, Disk, and compiled native libs."""
+    gpus: list[dict[str, Any]] = []
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,memory.free,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.strip().splitlines():
+                parts = [c.strip() for c in line.split(",")]
+                if len(parts) >= 4:
+                    total_mb = int(float(parts[2]))
+                    free_mb = int(float(parts[3]))
+                    gpus.append(
+                        {
+                            "index": int(parts[0]),
+                            "name": parts[1],
+                            "vram_total_gb": round(total_mb / 1024.0, 1),
+                            "vram_free_gb": round(free_mb / 1024.0, 1),
+                            "driver": parts[4] if len(parts) > 4 else "",
+                            "vendor": "nvidia",
+                        }
+                    )
+    except Exception:
+        pass
+
+    sys_name = platform.system()
+    machine = platform.machine().lower()
+    has_mps = sys_name == "Darwin" and machine in ("arm64", "aarch64")
+
+    # CPU model
+    cpu_cores = os.cpu_count() or 1
+    cpu_model = platform.processor() or machine
+    if sys_name == "Linux" and Path("/proc/cpuinfo").exists():
+        try:
+            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.lower().startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+        except Exception:
+            pass
+
+    # RAM GB
+    ram_total_gb = 0.0
+    ram_avail_gb = 0.0
+    if sys_name == "Linux" and Path("/proc/meminfo").exists():
+        try:
+            mem_kv: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    num = v.strip().split()[0]
+                    if num.isdigit():
+                        mem_kv[k.strip()] = int(num)
+            ram_total_gb = round(mem_kv.get("MemTotal", 0) / (1024.0 ** 2), 1)
+            ram_avail_gb = round(mem_kv.get("MemAvailable", mem_kv.get("MemFree", 0)) / (1024.0 ** 2), 1)
+        except Exception:
+            pass
+    elif hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            ram_total_gb = round((pages * page_sz) / (1024.0 ** 3), 1)
+            ram_avail_gb = ram_total_gb
+        except Exception:
+            pass
+
+    # Disk free GB
+    disk_free_gb = 0.0
+    disk_total_gb = 0.0
+    try:
+        workdir.mkdir(parents=True, exist_ok=True)
+        du = shutil.disk_usage(workdir)
+        disk_free_gb = round(du.free / (1024.0 ** 3), 1)
+        disk_total_gb = round(du.total / (1024.0 ** 3), 1)
+    except Exception:
+        pass
+
+    # Native backends in repo
+    backend_candidates = {
+        "cuda": [REPO_ROOT / "build" / "libcodi.so"],
+        "cpu": [REPO_ROOT / "build-cpu" / "libcodi_cpu.so", REPO_ROOT / "build-cpu" / "libcodi_cpu_avx2.so"],
+        "vulkan": [REPO_ROOT / "build-vulkan" / "libcodi_vulkan.so", REPO_ROOT / "build" / "libcodi_vulkan.so"],
+        "metal": [REPO_ROOT / "build-metal" / "libcodi_metal.dylib"],
+    }
+    backends: dict[str, dict[str, Any]] = {}
+    for name, paths in backend_candidates.items():
+        found = next((p for p in paths if p.exists()), None)
+        backends[name] = {
+            "available": found is not None,
+            "path": str(found.relative_to(REPO_ROOT)) if found else str(paths[0].relative_to(REPO_ROOT)),
+        }
+
+    # Recommendations
+    max_vram = max((g["vram_total_gb"] for g in gpus), default=0.0)
+    if gpus:
+        device = "cuda:0"
+        engine_backend = "cuda" if backends["cuda"]["available"] else ("cpu" if backends["cpu"]["available"] else "auto")
+        if max_vram >= 22.0:
+            rec_model = "Qwen/Qwen3.5-4B"
+            rec_profile = "toolpack_std"
+            rec_r = 16
+            eta_hint = "~6-9 min / branch (24 GB+ GPU)"
+        elif max_vram >= 12.0:
+            rec_model = "Qwen/Qwen3.5-4B"
+            rec_profile = "toolpack_std"
+            rec_r = 16
+            eta_hint = "~8-12 min / branch (12-16 GB GPU)"
+        elif max_vram >= 7.5:
+            rec_model = "Qwen/Qwen3.5-2B"
+            rec_profile = "toolpack_lite"
+            rec_r = 16
+            eta_hint = "~5-8 min / branch (8 GB GPU)"
+        else:
+            rec_model = "Qwen/Qwen3.5-0.8B"
+            rec_profile = "toolpack_lite"
+            rec_r = 8
+            eta_hint = "~4-6 min / branch (< 8 GB GPU)"
+    elif has_mps:
+        device = "mps"
+        engine_backend = "metal" if backends["metal"]["available"] else "cpu"
+        rec_model = "Qwen/Qwen3.5-4B" if ram_total_gb >= 24.0 else "Qwen/Qwen3.5-2B"
+        rec_profile = "toolpack_lite"
+        rec_r = 16
+        eta_hint = "~15-25 min / branch (Apple Silicon MPS)"
+    else:
+        device = "cpu"
+        engine_backend = "cpu" if backends["cpu"]["available"] else "auto"
+        rec_model = "Qwen/Qwen3.5-0.8B" if ram_total_gb < 16.0 else "Qwen/Qwen3.5-2B"
+        rec_profile = "toolpack_lite"
+        rec_r = 8
+        eta_hint = "~30-60+ min / branch (CPU-only; GPU recommended for training)"
+
+    return {
+        "os": sys_name,
+        "arch": machine,
+        "gpus": gpus,
+        "mps": has_mps,
+        "cpu": {"cores": cpu_cores, "model": cpu_model},
+        "ram": {"total_gb": ram_total_gb, "available_gb": ram_avail_gb},
+        "disk": {"free_gb": disk_free_gb, "total_gb": disk_total_gb},
+        "backends": backends,
+        "recommended": {
+            "base_model": rec_model,
+            "profile": rec_profile,
+            "lora_r": rec_r,
+            "device": device,
+            "engine_backend": engine_backend,
+            "eta_hint": eta_hint,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# CSV <-> tools_schema.json + tree_spec.json conversion
+# ---------------------------------------------------------------------------
+
+def parse_csv_to_specs(csv_text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Parse CSV with columns:
+    branch,tool_name,tool_description,param_name,param_type,required,param_description
+    into (tools_schema, tree_spec).
+    """
+    reader = csv.DictReader(io.StringIO(csv_text.strip()))
+    if not reader.fieldnames:
+        raise ValueError("Empty CSV or missing header row.")
+
+    # Normalize fieldnames
+    norm_fields = {f.strip().lower(): f for f in reader.fieldnames if f}
+    if "branch" not in norm_fields or "tool_name" not in norm_fields:
+        raise ValueError("CSV must include at least 'branch' and 'tool_name' columns.")
+
+    def _col(row: dict[str, Any], key: str) -> str:
+        orig = norm_fields.get(key)
+        return (row.get(orig) or "").strip() if orig else ""
+
+    branches: dict[str, dict[str, Any]] = {}
+    tools_by_name: dict[str, dict[str, Any]] = {}
+    tool_order: list[str] = []
+
+    for row in reader:
+        branch = _col(row, "branch")
+        tool_name = _col(row, "tool_name")
+        if not branch or not tool_name:
+            continue
+
+        if branch not in branches:
+            branches[branch] = {
+                "parent": "",
+                "description": f"{branch} tools",
+                "tools": [],
+            }
+        if tool_name not in branches[branch]["tools"]:
+            branches[branch]["tools"].append(tool_name)
+
+        tool_desc = _col(row, "tool_description")
+        param_name = _col(row, "param_name")
+        param_type_raw = _col(row, "param_type") or "string"
+        required_raw = _col(row, "required").lower()
+        param_desc = _col(row, "param_description")
+
+        # Keep escalate out of domain tools_schema if it's the special escalation tool
+        # (it stays in tree_spec.branches["escalate"])
+        if tool_name not in tools_by_name:
+            tools_by_name[tool_name] = {
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "description": tool_desc or f"Execute {tool_name}.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                    },
+                },
+            }
+            tool_order.append(tool_name)
+        elif tool_desc and tools_by_name[tool_name]["function"]["description"].startswith("Execute "):
+            tools_by_name[tool_name]["function"]["description"] = tool_desc
+
+        if param_name:
+            prop: dict[str, Any] = {}
+            if param_type_raw.lower().startswith("enum:"):
+                vals = [v.strip() for v in param_type_raw.split(":", 1)[1].split("|") if v.strip()]
+                prop["type"] = "string"
+                if vals:
+                    prop["enum"] = vals
+            else:
+                pt = param_type_raw.lower()
+                if pt not in ("string", "integer", "number", "boolean", "array", "object"):
+                    pt = "string"
+                prop["type"] = pt
+            if param_desc:
+                prop["description"] = param_desc
+
+            params = tools_by_name[tool_name]["function"]["parameters"]
+            params["properties"][param_name] = prop
+            if required_raw in ("true", "1", "yes", "y", "si", "sí") and param_name not in params["required"]:
+                params["required"].append(param_name)
+
+    # Filter out 'escalate' from tools_schema so gen_corpus generates escalation via --escalate-fn
+    tools_schema = [
+        tools_by_name[name]
+        for name in tool_order
+        if name != "escalate"
+    ]
+    tree_spec = {"branches": branches}
+    return tools_schema, tree_spec
+
+
+def export_specs_to_csv(tools_schema: list[dict[str, Any]], tree_spec: dict[str, Any]) -> str:
+    """Serialize tools_schema + tree_spec to CSV."""
+    tool_to_branch: dict[str, str] = {}
+    branches = (tree_spec or {}).get("branches") or {}
+    for b_name, b_meta in branches.items():
+        for t_name in (b_meta.get("tools") or []):
+            tool_to_branch[t_name] = b_name
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["branch", "tool_name", "tool_description", "param_name", "param_type", "required", "param_description"]
+    )
+
+    seen_tools: set[str] = set()
+    for item in tools_schema or []:
+        fn = item.get("function") or item
+        t_name = str(fn.get("name") or "").strip()
+        if not t_name:
+            continue
+        seen_tools.add(t_name)
+        b_name = tool_to_branch.get(t_name, "default")
+        t_desc = str(fn.get("description") or "")
+        params = fn.get("parameters") or {}
+        props = params.get("properties") or {}
+        req_set = set(params.get("required") or [])
+        if not props:
+            writer.writerow([b_name, t_name, t_desc, "", "", "", ""])
+        else:
+            for p_name, p_meta in props.items():
+                p_type = str(p_meta.get("type") or "string")
+                if p_meta.get("enum"):
+                    p_type = "enum:" + "|".join(str(x) for x in p_meta["enum"])
+                p_req = "true" if p_name in req_set else "false"
+                p_desc = str(p_meta.get("description") or "")
+                writer.writerow([b_name, t_name, t_desc, p_name, p_type, p_req, p_desc])
+
+    # Include escalate or any branch-only tools
+    for b_name, b_meta in branches.items():
+        for t_name in (b_meta.get("tools") or []):
+            if t_name not in seen_tools:
+                writer.writerow([b_name, t_name, b_meta.get("description") or "", "reason", "string", "true", "Reason for escalation."])
+
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# @@TP Progress Line Parser
+# ---------------------------------------------------------------------------
+
+_TP_KV_RE = re.compile(r'(\w+)=(?:"([^"]*)"|\'([^\']*)\'|(\S+))')
+
+
+def parse_tp_line(line: str) -> dict[str, Any] | None:
+    """Parse a `@@TP ...` line into a structured dict, or return None."""
+    s = line.strip()
+    if not s.startswith("@@TP"):
+        return None
+    rest = s[4:].strip()
+    if not rest:
+        return None
+    kv: dict[str, str] = {}
+    for m in _TP_KV_RE.finditer(rest):
+        k = m.group(1)
+        v = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else m.group(4))
+        kv[k] = v
+
+    out: dict[str, Any] = {}
+    if "pasos" in kv:
+        out["steps"] = [x.strip() for x in kv["pasos"].split(",") if x.strip()]
+    if "fase" in kv:
+        out["phase"] = kv["fase"]
+    if "hecho" in kv:
+        try:
+            out["done"] = float(kv["hecho"])
+        except ValueError:
+            pass
+    if "total" in kv:
+        try:
+            out["total"] = float(kv["total"])
+        except ValueError:
+            pass
+    if "unidad" in kv:
+        out["unit"] = kv["unidad"]
+    if "detalle" in kv:
+        out["detail"] = kv["detalle"]
+    if "resultado" in kv:
+        out["result"] = kv["resultado"]
+
+    if "done" in out and "total" in out and out["total"] > 0:
+        out["pct"] = round(min(100.0, max(0.0, 100.0 * out["done"] / out["total"])), 1)
+    return out if out else None
+
+
+# ---------------------------------------------------------------------------
+# Background Job Manager with Live SSE Replay & Cancellation
+# ---------------------------------------------------------------------------
+
+class Job:
+    def __init__(self, job_id: str, kind: str, title: str) -> None:
+        self.id = job_id
+        self.kind = kind
+        self.title = title
+        self.status = "running"  # running | done | error | cancelled
+        self.rc: int | None = None
+        self.created_at = time.time()
+        self.finished_at: float | None = None
+        self.progress: dict[str, Any] = {
+            "phase": "starting",
+            "done": 0,
+            "total": 0,
+            "unit": "",
+            "pct": 0.0,
+            "detail": "",
+            "steps": [],
+        }
+        self.summary: dict[str, Any] = {}
+        self.cancelled = False
+
+        self._lock = threading.Lock()
+        self._history: list[dict[str, Any]] = []
+        self._subscribers: list[queue.Queue[dict[str, Any] | None]] = []
+        self._proc: subprocess.Popen[str] | None = None
+
+    def set_proc(self, proc: subprocess.Popen[str] | None) -> None:
+        with self._lock:
+            self._proc = proc
+
+    def emit(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            if event.get("type") == "progress":
+                for k in ("phase", "done", "total", "unit", "pct", "detail", "steps", "result"):
+                    if k in event and event[k] is not None:
+                        self.progress[k] = event[k]
+            if len(self._history) < 4000:
+                self._history.append(event)
+            for q in list(self._subscribers):
+                try:
+                    q.put_nowait(event)
+                except queue.Full:
+                    pass
+
+    def finish(self, rc: int, summary: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            self.rc = rc
+            self.finished_at = time.time()
+            if summary:
+                self.summary.update(summary)
+            if self.cancelled:
+                self.status = "cancelled"
+            elif rc == 0:
+                self.status = "done"
+            else:
+                self.status = "error"
+            evt = {
+                "type": "done",
+                "rc": rc,
+                "status": self.status,
+                "cancelled": self.cancelled,
+                "summary": self.summary,
+            }
+            self._history.append(evt)
+            for q in list(self._subscribers):
+                try:
+                    q.put_nowait(evt)
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self.status != "running":
+                return False
+            self.cancelled = True
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            time.sleep(0.3)
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        self.emit({"type": "log", "line": "[studio] Job cancelled by user."})
+        return True
+
+    def subscribe(self) -> tuple[list[dict[str, Any]], queue.Queue[dict[str, Any] | None], bool]:
+        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1000)
+        with self._lock:
+            hist = list(self._history)
+            done = self.status != "running"
+            if not done:
+                self._subscribers.append(q)
+        return hist, q, done
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "title": self.title,
+            "status": self.status,
+            "rc": self.rc,
+            "created_at": self.created_at,
+            "finished_at": self.finished_at,
+            "progress": dict(self.progress),
+            "summary": self.summary,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Managed codi-server Test Server
+# ---------------------------------------------------------------------------
+
+class ManagedTestServer:
+    def __init__(self, python_exe: str) -> None:
+        self.python_exe = python_exe
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._logs: deque[str] = deque(maxlen=150)
+        self.config: dict[str, Any] = {}
+
+    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            self._logs.append(line.rstrip("\r\n"))
+
+    def start(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        self.stop()
+        port = int(cfg.get("port") or 8080)
+        host = str(cfg.get("host") or "0.0.0.0")
+        api_key = str(cfg.get("api_key") or "codi-dev-key")
+        toolpacks_dir = str(cfg.get("toolpacks_dir") or "")
+        router_path = str(cfg.get("router") or "")
+        model_path = str(cfg.get("model") or "")
+        tokenizer = str(cfg.get("tokenizer") or "Qwen/Qwen3.5-4B")
+        backend = str(cfg.get("backend") or "auto")
+        no_prose = bool(cfg.get("no_prose", False))
+        use_mock = bool(cfg.get("mock", False)) or not (model_path and Path(model_path).is_file())
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            str(CODI_SERVER_SCRIPT),
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--api-key",
+            api_key,
+        ]
+        if use_mock:
+            cmd.append("--mock")
+        else:
+            cmd.extend(["--model", model_path, "--tokenizer", tokenizer, "--backend", backend])
+        if toolpacks_dir and Path(toolpacks_dir).is_dir():
+            cmd.extend(["--toolpacks-dir", toolpacks_dir])
+        if router_path and Path(router_path).is_file():
+            cmd.extend(["--router", router_path])
+        if no_prose:
+            cmd.append("--no-prose")
+
+        with self._lock:
+            self._logs.clear()
+            self._logs.append(f"[studio] Launching codi-server on port {port} (mock={use_mock}, no_prose={no_prose})")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            self._proc = proc
+            self.config = {
+                "port": port,
+                "host": host,
+                "api_key": api_key,
+                "mock": use_mock,
+                "no_prose": no_prose,
+                "model": "" if use_mock else model_path,
+                "toolpacks_dir": toolpacks_dir,
+                "router": router_path,
+            }
+            t = threading.Thread(target=self._reader_loop, args=(proc,), daemon=True)
+            t.start()
+
+        # Brief wait to catch immediate startup crash
+        time.sleep(0.5)
+        return self.status()
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            self._logs.append("[studio] codi-server stopped.")
+        return self.status()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            running = proc is not None and proc.poll() is None
+            pid = proc.pid if running and proc else None
+            cfg = dict(self.config)
+            logs = list(self._logs)[-40:]
+        port = cfg.get("port", 8080)
+        return {
+            "running": running,
+            "pid": pid,
+            "port": port,
+            "url": f"http://127.0.0.1:{port}/",
+            "mock": cfg.get("mock", False),
+            "no_prose": cfg.get("no_prose", False),
+            "api_key": cfg.get("api_key", "codi-dev-key"),
+            "model": cfg.get("model", ""),
+            "toolpacks_dir": cfg.get("toolpacks_dir", ""),
+            "recent_logs": logs,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Studio Application State & Job Runner
+# ---------------------------------------------------------------------------
+
+class StudioApp:
+    def __init__(self, workdir: Path, python_exe: str) -> None:
+        self.workdir = workdir.resolve()
+        self.python_exe = python_exe
+        self._ensure_dirs()
+        self._state_lock = threading.Lock()
+        self.jobs: dict[str, Job] = {}
+        self.test_server = ManagedTestServer(python_exe)
+        atexit.register(self.test_server.stop)
+
+    def _ensure_dirs(self) -> None:
+        for sub in ("specs", "raw", "split", "base", "toolpacks", "routers", "release"):
+            (self.workdir / sub).mkdir(parents=True, exist_ok=True)
+
+    @property
+    def state_path(self) -> Path:
+        return self.workdir / "studio_state.json"
+
+    def load_state(self) -> dict[str, Any]:
+        if self.state_path.exists():
+            try:
+                return json.loads(self.state_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {
+            "base_model": "Qwen/Qwen3.5-4B",
+            "bacodi_path": "",
+            "repo_id": "org/qwen3.5-4b-20tools-codi",
+            "version": "v1.0.0",
+            "language": "en",
+        }
+
+    def save_state(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._state_lock:
+            st = self.load_state()
+            st.update(patch)
+            self.state_path.write_text(json.dumps(st, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            return st
+
+    def _read_json(self, path: Path) -> Any:
+        if path.exists():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        return None
+
+    def _count_jsonl(self, path: Path) -> int:
+        if not path.exists():
+            return 0
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as f:
+                return sum(1 for line in f if line.strip())
+        except Exception:
+            return 0
+
+    def active_bacodi_path(self) -> str:
+        st = self.load_state()
+        p = str(st.get("bacodi_path") or "").strip()
+        if p and Path(p).is_file():
+            return p
+        candidates = sorted((self.workdir / "base").glob("*.bacodi"))
+        return str(candidates[0]) if candidates else ""
+
+    def get_workspace_snapshot(self) -> dict[str, Any]:
+        self._ensure_dirs()
+        st = self.load_state()
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
+        tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {"branches": {}}
+
+        # Base .bacodi detection
+        bacodi_files: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        reg_path = str(st.get("bacodi_path") or "").strip()
+        if reg_path and Path(reg_path).is_file():
+            info = safe_inspect_bacodi(Path(reg_path), verify_sha256=False)
+            bacodi_files.append(info)
+            seen_paths.add(str(Path(reg_path).resolve()))
+        for bp in sorted((self.workdir / "base").glob("*.bacodi")):
+            rp = str(bp.resolve())
+            if rp not in seen_paths:
+                bacodi_files.append(safe_inspect_bacodi(bp, verify_sha256=False))
+                seen_paths.add(rp)
+
+        active_bacodi = bacodi_files[0] if bacodi_files else None
+
+        # Corpus & split
+        split_summary = self._read_json(self.workdir / "split" / "split_summary.json")
+        raw_train_n = self._count_jsonl(self.workdir / "raw" / "train.jsonl")
+        raw_eval_n = self._count_jsonl(self.workdir / "raw" / "eval.jsonl")
+
+        # CDNV
+        cdnv_report = self._read_json(self.workdir / "cdnv_report.json")
+
+        # Toolpacks & Routers
+        toolpacks = [
+            safe_inspect_toolpack(tp)
+            for tp in sorted((self.workdir / "toolpacks").glob("*.toolpack"))
+        ]
+        routers = [
+            {
+                "name": rp.name,
+                "path": str(rp.resolve()),
+                "size_mib": round(rp.stat().st_size / (1024 ** 2), 2),
+            }
+            for rp in sorted((self.workdir / "routers").glob("*.codirouter"))
+        ]
+
+        # Eval
+        eval_report = self._read_json(self.workdir / "eval_report.json")
+
+        # Manifest & README
+        manifest_json = self._read_json(self.workdir / "release" / "codi-manifest.json")
+        readme_path = self.workdir / "release" / "README.md"
+        readme_md = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
+
+        branches_dict = (tree_spec or {}).get("branches") or {}
+        step_status = {
+            "1": bool(active_bacodi and active_bacodi.get("valid")),
+            "2": len(tools_schema) > 0 and len(branches_dict) > 0,
+            "3": split_summary is not None,
+            "4": cdnv_report is not None,
+            "5": len(toolpacks) > 0,
+            "6": eval_report is not None or self.test_server.status()["running"],
+            "7": manifest_json is not None,
+        }
+
+        recent_jobs = [
+            j.to_dict()
+            for j in sorted(self.jobs.values(), key=lambda x: x.created_at, reverse=True)[:10]
+        ]
+
+        return {
+            "workdir": str(self.workdir),
+            "repo_root": str(REPO_ROOT),
+            "state": st,
+            "specs": {
+                "tools_schema": tools_schema,
+                "tree_spec": tree_spec,
+                "tool_count": len(tools_schema),
+                "branch_count": len(branches_dict),
+            },
+            "base": {
+                "active": active_bacodi,
+                "files": bacodi_files,
+                "base_model": st.get("base_model", "Qwen/Qwen3.5-4B"),
+            },
+            "corpus": {
+                "raw_train_count": raw_train_n,
+                "raw_eval_count": raw_eval_n,
+                "split_summary": split_summary,
+            },
+            "cdnv": cdnv_report,
+            "toolpacks": toolpacks,
+            "routers": routers,
+            "eval_report": eval_report,
+            "manifest": {
+                "json": manifest_json,
+                "readme": readme_md,
+            },
+            "test_server": self.test_server.status(),
+            "jobs": recent_jobs,
+            "step_status": step_status,
+        }
+
+    # --- Subprocess Runner for Jobs ---
+
+    def _run_subprocess(
+        self,
+        job: Job,
+        cmd: list[str],
+        *,
+        env_extra: dict[str, str] | None = None,
+        redact_flags: set[str] | None = None,
+    ) -> int:
+        """Run a subprocess, streaming stdout/stderr to job SSE and parsing @@TP lines."""
+        display_parts: list[str] = []
+        skip_next = False
+        for arg in cmd:
+            if skip_next:
+                display_parts.append("***")
+                skip_next = False
+                continue
+            if redact_flags and arg in redact_flags:
+                display_parts.append(arg)
+                skip_next = True
+                continue
+            display_parts.append(shlex.quote(arg))
+        job.emit({"type": "log", "line": "$ " + " ".join(display_parts)})
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        if env_extra:
+            env.update(env_extra)
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+            start_new_session=True,
+        )
+        job.set_proc(proc)
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            tp = parse_tp_line(line)
+            if tp is not None:
+                job.emit({"type": "progress", **tp})
+            else:
+                job.emit({"type": "log", "line": line})
+        rc = proc.wait()
+        job.set_proc(None)
+        return rc
+
+    def start_job(self, kind: str, params: dict[str, Any]) -> Job:
+        job_id = uuid.uuid4().hex[:10]
+        titles = {
+            "prepare-base": "Prepare Frozen Base (.bacodi)",
+            "gen-corpus": "Generate & Partition Corpus",
+            "cdnv": "Native CDNV Separability Audit",
+            "train-tree": "Train .toolpacks & Router",
+            "eval": "Hold-Out Evaluation",
+            "manifest": "Generate Manifest & Model Card",
+            "publish-hf": "Publish to Hugging Face Hub",
+        }
+        if kind not in titles:
+            raise ValueError(f"Unsupported job kind: {kind}")
+
+        job = Job(job_id, kind, titles[kind])
+        self.jobs[job_id] = job
+        t = threading.Thread(target=self._execute_job, args=(job, params), daemon=True)
+        t.start()
+        return job
+
+    def _execute_job(self, job: Job, params: dict[str, Any]) -> None:
+        try:
+            kind = job.kind
+            if kind == "prepare-base":
+                self._job_prepare_base(job, params)
+            elif kind == "gen-corpus":
+                self._job_gen_corpus(job, params)
+            elif kind == "cdnv":
+                self._job_cdnv(job, params)
+            elif kind == "train-tree":
+                self._job_train_tree(job, params)
+            elif kind == "eval":
+                self._job_eval(job, params)
+            elif kind == "manifest":
+                self._job_manifest(job, params)
+            elif kind == "publish-hf":
+                self._job_publish_hf(job, params)
+        except Exception as exc:
+            job.emit({"type": "log", "line": f"[studio] ERROR: {exc}"})
+            job.finish(1, {"error": str(exc)})
+
+    def _job_prepare_base(self, job: Job, params: dict[str, Any]) -> None:
+        local_bacodi = str(params.get("local_bacodi") or "").strip()
+        base_model = str(params.get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        self.save_state({"base_model": base_model})
+
+        if local_bacodi:
+            job.emit({"type": "progress", "phase": "validate", "done": 1, "total": 2, "unit": "steps", "pct": 50.0, "detail": "Inspecting local .bacodi"})
+            info = safe_inspect_bacodi(Path(local_bacodi), verify_sha256=False)
+            if not info.get("valid"):
+                job.emit({"type": "log", "line": f"[studio] Invalid .bacodi: {info.get('error', 'unknown error')}"})
+                job.finish(1, {"error": info.get("error", "Invalid .bacodi")})
+                return
+            self.save_state({"bacodi_path": info["path"]})
+            job.emit({"type": "log", "line": f"[studio] Registered valid .bacodi: {info['path']} ({info.get('size_gib', 0)} GiB)"})
+            job.emit({"type": "progress", "phase": "validate", "done": 2, "total": 2, "unit": "steps", "pct": 100.0, "detail": "Validated"})
+            job.finish(0, {"bacodi": info})
+            return
+
+        profile = str(params.get("profile") or "w4_lm8_g32").strip()
+        vocab_max = int(params.get("vocab_max") or 49152)
+        codi_steps = int(params.get("codi_steps") or 4)
+        device = str(params.get("device") or "cuda:0").strip()
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            str(CODI_TRAIN_SCRIPT),
+            "prepare-base",
+            "--base",
+            base_model,
+            "--output",
+            str(self.workdir / "base"),
+            "--model-prefix",
+            "base",
+            "--profiles",
+            profile,
+            "--vocab-max",
+            str(vocab_max),
+            "--codi-steps",
+            str(codi_steps),
+            "--device",
+            device,
+        ]
+        router_cal = self.workdir / "split" / "router_cal.jsonl"
+        if router_cal.exists():
+            cmd.extend(["--vocab-corpus", str(router_cal)])
+
+        rc = self._run_subprocess(job, cmd)
+        if rc == 0:
+            found = sorted((self.workdir / "base").glob("*.bacodi"))
+            if found:
+                info = safe_inspect_bacodi(found[0], verify_sha256=False)
+                self.save_state({"bacodi_path": info["path"]})
+                job.finish(0, {"bacodi": info})
+                return
+        job.finish(rc)
+
+    def _job_gen_corpus(self, job: Job, params: dict[str, Any]) -> None:
+        tools_schema_path = self.workdir / "specs" / "tools_schema.json"
+        tree_spec_path = self.workdir / "specs" / "tree_spec.json"
+        if not tools_schema_path.exists() or not tree_spec_path.exists():
+            job.emit({"type": "log", "line": "[studio] Missing tools_schema.json or tree_spec.json. Configure Step 2 first."})
+            job.finish(1, {"error": "Missing tools_schema.json or tree_spec.json"})
+            return
+
+        mode = str(params.get("mode") or "offline").strip()
+        language = str(params.get("language") or "en").strip()
+        per_tool = int(params.get("per_tool") or 30)
+        missing_per_tool = int(params.get("missing_per_tool") or 5)
+        escalate_count = int(params.get("escalate_count") or 40)
+        prose_count = int(params.get("prose_count") or 120)
+        eval_ratio = float(params.get("eval_ratio") or 0.20)
+        dedup_threshold = float(params.get("dedup_threshold") or 0.85)
+        missing_param_fn = str(params.get("missing_param_fn") or "ask_clarification").strip()
+        escalate_fn = str(params.get("escalate_fn") or "escalate").strip()
+        missing_max_ratio = float(params.get("missing_param_max_ratio") or 0.15)
+        seed = int(params.get("seed") or 42)
+
+        raw_train = self.workdir / "raw" / "train.jsonl"
+        raw_eval = self.workdir / "raw" / "eval.jsonl"
+
+        job.emit({"type": "progress", "steps": ["gen_corpus", "split_tree"], "phase": "gen_corpus", "done": 0, "total": 2, "unit": "stages", "pct": 0.0, "detail": "Generating synthetic corpus"})
+
+        cmd_gen = [
+            self.python_exe,
+            "-u",
+            str(GEN_CORPUS_SCRIPT),
+            "--tools-schema",
+            str(tools_schema_path),
+            "--output",
+            str(raw_train),
+            "--eval-out",
+            str(raw_eval),
+            "--eval-ratio",
+            str(eval_ratio),
+            "--language",
+            language,
+            "--per-tool",
+            str(per_tool),
+            "--missing-per-tool",
+            str(missing_per_tool),
+            "--escalate-count",
+            str(escalate_count),
+            "--prose-count",
+            str(prose_count),
+            "--missing-param-fn",
+            missing_param_fn,
+            "--escalate-fn",
+            escalate_fn,
+            "--dedup-threshold",
+            str(dedup_threshold),
+            "--seed",
+            str(seed),
+        ]
+        if mode == "offline":
+            cmd_gen.append("--offline-template")
+        else:
+            api_base = str(params.get("api_base") or "http://127.0.0.1:8080/v1").strip()
+            teacher_model = str(params.get("model") or "gpt-4o-mini").strip()
+            api_key = str(params.get("api_key") or "").strip()
+            cmd_gen.extend(["--api-base", api_base, "--model", teacher_model])
+            if api_key:
+                cmd_gen.extend(["--api-key", api_key])
+
+        rc = self._run_subprocess(job, cmd_gen, redact_flags={"--api-key"})
+        if rc != 0 or job.cancelled:
+            job.finish(rc)
+            return
+
+        job.emit({"type": "progress", "phase": "split_tree", "done": 1, "total": 2, "unit": "stages", "pct": 50.0, "detail": "Partitioning corpus (0 leakage)"})
+
+        cmd_split = [
+            self.python_exe,
+            "-u",
+            str(CODI_TRAIN_SCRIPT),
+            "split-tree",
+            "--train",
+            str(raw_train),
+            "--eval",
+            str(raw_eval),
+            "--tree-spec",
+            str(tree_spec_path),
+            "--output",
+            str(self.workdir / "split"),
+            "--prose-neg-max",
+            str(max(prose_count, 400)),
+            "--router-cal-per-branch",
+            str(int(params.get("router_cal_per_branch") or 100)),
+            "--missing-param-fn",
+            missing_param_fn,
+            "--missing-param-max-ratio",
+            str(missing_max_ratio),
+            "--seed",
+            str(seed),
+        ]
+        rc2 = self._run_subprocess(job, cmd_split)
+        summary = self._read_json(self.workdir / "split" / "split_summary.json") or {}
+        if rc2 == 0:
+            job.emit({"type": "progress", "phase": "split_tree", "done": 2, "total": 2, "unit": "stages", "pct": 100.0, "detail": "Corpus partitioned"})
+        job.finish(rc2, {"split_summary": summary})
+
+    def _job_cdnv(self, job: Job, params: dict[str, Any]) -> None:
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not bacodi or not Path(bacodi).is_file():
+            job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found. Complete Step 1 first."})
+            job.finish(1, {"error": "No valid .bacodi base model found"})
+            return
+
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        label_field = str(params.get("label_field") or "branch").strip()
+        engine_backend = str(params.get("engine_backend") or "auto").strip()
+        cdnv_warn = float(params.get("cdnv_warn") or 0.08)
+        cdnv_high = float(params.get("cdnv_high") or 0.15)
+        device = str(params.get("device") or "cuda:0").strip()
+        branch_data = str(params.get("branch_data") or "").strip()
+
+        if branch_data and (self.workdir / "split" / f"{branch_data}.jsonl").exists():
+            data_path = self.workdir / "split" / f"{branch_data}.jsonl"
+        else:
+            data_path = self.workdir / "split" / "router_cal.jsonl"
+
+        if not data_path.exists():
+            job.emit({"type": "log", "line": f"[studio] Missing corpus file {data_path}. Complete Step 3 first."})
+            job.finish(1, {"error": f"Missing {data_path}"})
+            return
+
+        out_json = self.workdir / "cdnv_report.json"
+        latents_npz = self.workdir / "router_cal_latents.npz"
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            str(CODI_TRAIN_SCRIPT),
+            "cdnv",
+            "--base",
+            base_model,
+            "--bacodi",
+            bacodi,
+            "--data",
+            str(data_path),
+            "--label-field",
+            label_field,
+            "--engine-backend",
+            engine_backend,
+            "--cdnv-warn",
+            str(cdnv_warn),
+            "--cdnv-high",
+            str(cdnv_high),
+            "--save-latents",
+            str(latents_npz),
+            "--out-json",
+            str(out_json),
+            "--device",
+            device,
+        ]
+        rc = self._run_subprocess(job, cmd)
+        report = self._read_json(out_json) or {}
+        job.finish(rc, {"cdnv_report": report})
+
+    def _job_train_tree(self, job: Job, params: dict[str, Any]) -> None:
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not bacodi or not Path(bacodi).is_file():
+            job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found. Complete Step 1 first."})
+            job.finish(1, {"error": "No valid .bacodi base model found"})
+            return
+
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        branches = params.get("branches") or []
+        if not branches:
+            tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+            branches = list((tree_spec.get("branches") or {}).keys())
+
+        profile = str(params.get("profile") or "toolpack_std").strip()
+        lora_r = int(params.get("lora_r") or 16)
+        lora_alpha = float(params.get("lora_alpha") or lora_r)
+        epochs = float(params.get("epochs") or 4.0)
+        lr = str(params.get("lr") or "3e-4").strip()
+        device = str(params.get("device") or "cuda:0").strip()
+        train_router = bool(params.get("train_router", True))
+
+        total_stages = len(branches) + (1 if train_router else 0)
+        stage_names = [f"train:{b}" for b in branches] + (["router"] if train_router else [])
+        job.emit({"type": "progress", "steps": stage_names, "phase": stage_names[0] if stage_names else "train", "done": 0, "total": total_stages, "unit": "branches", "pct": 0.0, "detail": "Starting training"})
+
+        negatives_path = self.workdir / "split" / "prosa_neg.jsonl"
+        for idx, branch in enumerate(branches):
+            if job.cancelled:
+                job.finish(130)
+                return
+            data_file = self.workdir / "split" / f"{branch}.jsonl"
+            if not data_file.exists():
+                job.emit({"type": "log", "line": f"[studio] Skipping branch '{branch}': missing {data_file}"})
+                continue
+            out_tp = self.workdir / "toolpacks" / f"{branch}.toolpack"
+            job.emit({"type": "progress", "phase": f"train:{branch}", "done": idx, "total": total_stages, "unit": "branches", "pct": round(100.0 * idx / max(1, total_stages), 1), "detail": f"Training {branch}.toolpack"})
+
+            cmd = [
+                self.python_exe,
+                "-u",
+                str(CODI_TRAIN_SCRIPT),
+                "toolpack",
+                "--base",
+                base_model,
+                "--bacodi",
+                bacodi,
+                "--branch",
+                str(branch),
+                "--data",
+                str(data_file),
+                "--output",
+                str(out_tp),
+                "--profile",
+                profile,
+                "--lora-r",
+                str(lora_r),
+                "--lora-alpha",
+                str(lora_alpha),
+                "--epochs",
+                str(epochs),
+                "--lr",
+                lr,
+                "--device",
+                device,
+            ]
+            if negatives_path.exists():
+                cmd.extend(["--negatives", str(negatives_path)])
+
+            rc = self._run_subprocess(job, cmd)
+            if rc != 0 or job.cancelled:
+                job.finish(rc)
+                return
+
+        if train_router and not job.cancelled:
+            router_cal = self.workdir / "split" / "router_cal.jsonl"
+            if router_cal.exists():
+                job.emit({"type": "progress", "phase": "router", "done": len(branches), "total": total_stages, "unit": "stages", "pct": round(100.0 * len(branches) / max(1, total_stages), 1), "detail": "Calibrating joint router"})
+                cmd_r = [
+                    self.python_exe,
+                    "-u",
+                    str(CODI_TRAIN_SCRIPT),
+                    "router",
+                    "--base",
+                    base_model,
+                    "--bacodi",
+                    bacodi,
+                    "--toolpacks",
+                    str(self.workdir / "toolpacks"),
+                    "--data",
+                    str(router_cal),
+                    "--device",
+                    device,
+                ]
+                rc_r = self._run_subprocess(job, cmd_r)
+                if rc_r != 0:
+                    job.finish(rc_r)
+                    return
+
+        job.emit({"type": "progress", "phase": "done", "done": total_stages, "total": total_stages, "unit": "stages", "pct": 100.0, "detail": "Training complete"})
+        job.finish(0, {"toolpacks": [p.name for p in sorted((self.workdir / "toolpacks").glob("*.toolpack"))]})
+
+    def _job_eval(self, job: Job, params: dict[str, Any]) -> None:
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not bacodi or not Path(bacodi).is_file():
+            job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found."})
+            job.finish(1, {"error": "No valid .bacodi base model found"})
+            return
+
+        eval_jsonl = self.workdir / "split" / "eval_holdout.jsonl"
+        if not eval_jsonl.exists():
+            job.emit({"type": "log", "line": "[studio] Missing split/eval_holdout.jsonl."})
+            job.finish(1, {"error": "Missing split/eval_holdout.jsonl"})
+            return
+
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        backend = str(params.get("backend") or "auto").strip()
+        device_idx = str(params.get("device") or "0").strip()
+        if device_idx.startswith("cuda:"):
+            device_idx = device_idx.split(":", 1)[1]
+        out_json = self.workdir / "eval_report.json"
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            str(EVAL_SCRIPT),
+            "--base-bacodi",
+            bacodi,
+            "--toolpacks",
+            str(self.workdir / "toolpacks"),
+            "--eval-jsonl",
+            str(eval_jsonl),
+            "--tokenizer",
+            base_model,
+            "--backend",
+            backend,
+            "--device",
+            device_idx,
+            "--constrained-schema",
+            "--out-json",
+            str(out_json),
+        ]
+        routers = sorted((self.workdir / "routers").glob("*.codirouter"))
+        if routers:
+            cmd.extend(["--router", str(routers[0])])
+
+        rc = self._run_subprocess(job, cmd)
+        report = self._read_json(out_json) or {}
+        job.finish(rc, {"eval_report": report})
+
+    def _job_manifest(self, job: Job, params: dict[str, Any]) -> None:
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not bacodi:
+            job.emit({"type": "log", "line": "[studio] No .bacodi found for manifest generation."})
+            job.finish(1, {"error": "No .bacodi found"})
+            return
+
+        repo_id = str(params.get("repo_id") or self.load_state().get("repo_id") or "org/my-codi-tooltree").strip()
+        version = str(params.get("version") or self.load_state().get("version") or "v1.0.0").strip()
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        language = str(params.get("language") or "en").strip()
+        description = str(params.get("description") or "Modular codi-engine Tool Tree bundle").strip()
+        notes = str(params.get("notes") or "").strip()
+        self.save_state({"repo_id": repo_id, "version": version, "language": language})
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            str(CODI_TRAIN_SCRIPT),
+            "manifest",
+            "--bacodi",
+            bacodi,
+            "--toolpacks",
+            str(self.workdir / "toolpacks"),
+            "--output-dir",
+            str(self.workdir / "release"),
+            "--stage-files",
+            "--repo-id",
+            repo_id,
+            "--version",
+            version,
+            "--base",
+            base_model,
+            "--language",
+            language,
+            "--description",
+            description,
+        ]
+        if notes:
+            cmd.extend(["--notes", notes])
+        if list((self.workdir / "routers").glob("*.codirouter")):
+            cmd.extend(["--routers", str(self.workdir / "routers")])
+
+        rc = self._run_subprocess(job, cmd)
+        manifest_json = self._read_json(self.workdir / "release" / "codi-manifest.json")
+        readme_path = self.workdir / "release" / "README.md"
+        readme_md = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
+        job.finish(rc, {"manifest": manifest_json, "readme": readme_md})
+
+    def _job_publish_hf(self, job: Job, params: dict[str, Any]) -> None:
+        repo_id = str(params.get("repo_id") or self.load_state().get("repo_id") or "").strip()
+        version = str(params.get("version") or self.load_state().get("version") or "v1.0.0").strip()
+        token = str(params.get("token") or "").strip()
+        private = bool(params.get("private", True))
+        tag_toolpacks = bool(params.get("tag_toolpacks", True))
+        dry_run = bool(params.get("dry_run", False))
+        commit_message = str(params.get("commit_message") or f"Release {version}: codi-engine Tool Tree").strip()
+
+        if not repo_id:
+            job.emit({"type": "log", "line": "[studio] Missing Hugging Face repo_id (e.g. org/my-codi-model)."})
+            job.finish(1, {"error": "Missing repo_id"})
+            return
+
+        # Save edited README if provided before publishing
+        custom_readme = params.get("readme")
+        if isinstance(custom_readme, str) and custom_readme.strip():
+            (self.workdir / "release" / "README.md").write_text(custom_readme, encoding="utf-8")
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            str(CODI_TRAIN_SCRIPT),
+            "publish-hf",
+            "--output-dir",
+            str(self.workdir / "release"),
+            "--repo-id",
+            repo_id,
+            "--version",
+            version,
+            "--commit-message",
+            commit_message,
+            "--private" if private else "--no-private",
+            "--tag-toolpacks" if tag_toolpacks else "--no-tag-toolpacks",
+        ]
+        if dry_run:
+            cmd.append("--dry-run")
+
+        # Pass HF token strictly via environment variable; never log it
+        env_extra = {"HF_TOKEN": token} if token else None
+        rc = self._run_subprocess(job, cmd, env_extra=env_extra)
+        job.finish(rc, {"repo_id": repo_id, "version": version, "dry_run": dry_run})
+
+
+# ---------------------------------------------------------------------------
+# HTTP Request Handler
+# ---------------------------------------------------------------------------
+
+def make_handler(app: StudioApp):
+    class StudioHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Keep terminal output clean; log only errors
+            if args and len(args) >= 2 and str(args[1]).startswith(("4", "5")):
+                sys.stderr.write(f"[studio] {self.address_string()} - {fmt % args}\n")
+
+        def _send_json(self, data: Any, status: int = 200) -> None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes(self, data: bytes, content_type: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_body(self) -> bytes:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return b""
+            return self.rfile.read(length)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            raw = self._read_body()
+            if not raw:
+                return {}
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/" or path == "/index.html":
+                index_file = STATIC_DIR / "index.html"
+                if not index_file.exists():
+                    self._send_json({"error": "static/index.html not found"}, 404)
+                    return
+                self._send_bytes(index_file.read_bytes(), "text/html; charset=utf-8")
+                return
+
+            if path == "/api/hardware":
+                self._send_json(detect_hardware(app.workdir))
+                return
+
+            if path == "/api/workspace":
+                self._send_json(app.get_workspace_snapshot())
+                return
+
+            if path == "/api/tools/export-csv":
+                tools_schema = app._read_json(app.workdir / "specs" / "tools_schema.json") or []
+                tree_spec = app._read_json(app.workdir / "specs" / "tree_spec.json") or {"branches": {}}
+                csv_str = export_specs_to_csv(tools_schema, tree_spec)
+                self._send_bytes(
+                    csv_str.encode("utf-8"),
+                    "text/csv; charset=utf-8",
+                    extra_headers={"Content-Disposition": 'attachment; filename="codi_tools.csv"'},
+                )
+                return
+
+            if path == "/api/jobs":
+                jobs = [j.to_dict() for j in sorted(app.jobs.values(), key=lambda x: x.created_at, reverse=True)[:20]]
+                self._send_json({"jobs": jobs})
+                return
+
+            if path.startswith("/api/jobs/") and path.endswith("/stream"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 4:
+                    job_id = parts[2]
+                    self._handle_sse(job_id)
+                    return
+
+            if path == "/api/test-server/status":
+                self._send_json(app.test_server.status())
+                return
+
+            self._send_json({"error": "Not found"}, 404)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            try:
+                if path == "/api/sample/load":
+                    sample = json.loads(SAMPLE_JSON_PATH.read_text(encoding="utf-8"))
+                    tools_schema = sample["tools_schema"]
+                    tree_spec = sample["tree_spec"]
+                    (app.workdir / "specs" / "tools_schema.json").write_text(
+                        json.dumps(tools_schema, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                    )
+                    (app.workdir / "specs" / "tree_spec.json").write_text(
+                        json.dumps(tree_spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "tool_count": len(tools_schema),
+                            "branch_count": len(tree_spec.get("branches") or {}),
+                            "tools_schema": tools_schema,
+                            "tree_spec": tree_spec,
+                        }
+                    )
+                    return
+
+                if path == "/api/tools/save":
+                    body = self._read_json_body()
+                    tools_schema = body.get("tools_schema")
+                    tree_spec = body.get("tree_spec")
+                    if not isinstance(tools_schema, list) or not isinstance(tree_spec, dict):
+                        self._send_json({"error": "tools_schema (list) and tree_spec (dict) required"}, 400)
+                        return
+                    (app.workdir / "specs" / "tools_schema.json").write_text(
+                        json.dumps(tools_schema, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                    )
+                    (app.workdir / "specs" / "tree_spec.json").write_text(
+                        json.dumps(tree_spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "tool_count": len(tools_schema),
+                            "branch_count": len((tree_spec.get("branches") or {})),
+                        }
+                    )
+                    return
+
+                if path == "/api/tools/import-csv":
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    raw = self._read_body().decode("utf-8", errors="replace")
+                    if "application/json" in ctype:
+                        payload = json.loads(raw) if raw.strip() else {}
+                        csv_text = str(payload.get("csv") or "")
+                    else:
+                        csv_text = raw
+                    tools_schema, tree_spec = parse_csv_to_specs(csv_text)
+                    (app.workdir / "specs" / "tools_schema.json").write_text(
+                        json.dumps(tools_schema, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                    )
+                    (app.workdir / "specs" / "tree_spec.json").write_text(
+                        json.dumps(tree_spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                    )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "tool_count": len(tools_schema),
+                            "branch_count": len(tree_spec.get("branches") or {}),
+                            "tools_schema": tools_schema,
+                            "tree_spec": tree_spec,
+                        }
+                    )
+                    return
+
+                if path == "/api/base/validate":
+                    body = self._read_json_body()
+                    bpath = str(body.get("path") or "").strip()
+                    if not bpath:
+                        self._send_json({"error": "path is required"}, 400)
+                        return
+                    info = safe_inspect_bacodi(Path(bpath), verify_sha256=False)
+                    if info.get("valid"):
+                        app.save_state({"bacodi_path": info["path"]})
+                    self._send_json(info, 200 if info.get("valid") else 400)
+                    return
+
+                if path == "/api/release/readme":
+                    body = self._read_json_body()
+                    readme = str(body.get("readme") or "")
+                    (app.workdir / "release" / "README.md").write_text(readme, encoding="utf-8")
+                    self._send_json({"ok": True})
+                    return
+
+                if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 4:
+                        job_id = parts[2]
+                        job = app.jobs.get(job_id)
+                        if not job:
+                            self._send_json({"error": "Job not found"}, 404)
+                            return
+                        ok = job.cancel()
+                        self._send_json({"ok": ok, "job_id": job_id})
+                        return
+
+                if path.startswith("/api/jobs/"):
+                    kind = path[len("/api/jobs/"):].strip("/")
+                    body = self._read_json_body()
+                    job = app.start_job(kind, body)
+                    self._send_json({"ok": True, "job_id": job.id, "job": job.to_dict()}, 202)
+                    return
+
+                if path == "/api/test-server/start":
+                    body = self._read_json_body()
+                    st = app.load_state()
+                    cfg = {
+                        "port": int(body.get("port") or 8080),
+                        "host": str(body.get("host") or "0.0.0.0"),
+                        "api_key": str(body.get("api_key") or "codi-dev-key"),
+                        "model": str(body.get("model") or app.active_bacodi_path()),
+                        "tokenizer": str(body.get("tokenizer") or st.get("base_model") or "Qwen/Qwen3.5-4B"),
+                        "backend": str(body.get("backend") or "auto"),
+                        "toolpacks_dir": str(body.get("toolpacks_dir") or (app.workdir / "toolpacks")),
+                        "router": str(body.get("router") or ""),
+                        "no_prose": bool(body.get("no_prose", False)),
+                        "mock": bool(body.get("mock", False)),
+                    }
+                    if not cfg["router"]:
+                        routers = sorted((app.workdir / "routers").glob("*.codirouter"))
+                        if routers:
+                            cfg["router"] = str(routers[0])
+                    status = app.test_server.start(cfg)
+                    self._send_json(status)
+                    return
+
+                if path == "/api/test-server/stop":
+                    status = app.test_server.stop()
+                    self._send_json(status)
+                    return
+
+                self._send_json({"error": "Not found"}, 404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+
+        def _handle_sse(self, job_id: str) -> None:
+            job = app.jobs.get(job_id)
+            if not job:
+                self._send_json({"error": "Job not found"}, 404)
+                return
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            hist, q, already_done = job.subscribe()
+            try:
+                for evt in hist:
+                    payload = f"data: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
+                    self.wfile.write(payload)
+                self.wfile.flush()
+                if already_done:
+                    return
+
+                while True:
+                    try:
+                        evt = q.get(timeout=15.0)
+                    except queue.Empty:
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+                        continue
+                    if evt is None:
+                        break
+                    payload = f"data: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                job.unsubscribe(q)
+
+    return StudioHandler
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="codi-studio — 7-Step Tool Tree Wizard for codi-engine")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8090, help="Bind port (default: 8090)")
+    parser.add_argument("--workdir", default="./runs/studio", help="Workspace directory (default: ./runs/studio)")
+    parser.add_argument("--python", default=sys.executable, help="Python executable for background jobs")
+    args = parser.parse_args(argv)
+
+    workdir = Path(args.workdir)
+    app = StudioApp(workdir=workdir, python_exe=args.python)
+    handler_cls = make_handler(app)
+
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = ReusableThreadingHTTPServer((args.host, args.port), handler_cls)
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        app.test_server.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    print(f"codi-studio running at http://{display_host}:{args.port}/ (workdir: {app.workdir})", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        app.test_server.stop()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

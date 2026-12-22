@@ -4,6 +4,9 @@
 
 This hands-on visual guide walks through building, auditing, training, evaluating, publishing, and serving a complete **20-tool `codi-engine` Tool Tree** from scratch — using a 100% domain-agnostic catalog split across **3 domain branches** (`audio` [6], `calendar` [7], `devops` [7]), a Level 1 **`escalate`** branch, and **`prose` as class 0 (`0` LoRA)**.
 
+> [!TIP]
+> **Prefer a visual Web UI instead of CLI commands?** Launch **`codi-studio`** (`python3 examples/codi_studio/studio.py --port 8090`) and open `http://127.0.0.1:8090/` — it guides you through all 7 steps below with hardware detection, CSV import, a 1-click **Load 20-Tool Example** button, live SVG tree preview, native CDNV heatmap, SSE training progress, test server launcher, and Hugging Face Hub publishing.
+
 ![codi-engine 20-Tool End-to-End Training and Hot-Plug Workflow](../../images/workflow-20-tools.svg)
 
 ---

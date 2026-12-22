@@ -4,6 +4,9 @@
 
 Esta guía práctica y visual muestra paso a paso cómo diseñar, auditar, entrenar, evaluar, publicar y servir un **Tool Tree completo de 20 herramientas** en `codi-engine` desde cero — con un catálogo 100 % agnóstico del dominio dividido en **3 ramas** (`audio` [6], `calendar` [7], `devops` [7]), una rama Nivel 1 **`escalate`** y **`prose` como clase 0 (`0` LoRA)**.
 
+> [!TIP]
+> **¿Preferís un asistente gráfico Web en vez de comandos?** Levantá **`codi-studio`** (`python3 examples/codi_studio/studio.py --port 8090`) y abrí `http://127.0.0.1:8090/` — te guía por los 7 pasos de esta guía con detector de hardware, importador CSV, botón **"Cargar ejemplo (20 tools)"**, árbol SVG en vivo, semáforo CDNV nativo, progreso SSE, lanzador del servidor de prueba y publicación en Hugging Face Hub.
+
 ![Workflow completo de 7 pasos para entrenar y servir un Tool Tree de 20 herramientas en codi-engine](../../images/workflow-20-tools.svg)
 
 ---

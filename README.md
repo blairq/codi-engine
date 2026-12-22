@@ -89,6 +89,14 @@ python3 examples/codi_cli.py \
   "Check the deployment status and mute audio alerts"
 ```
 
+### 4. Visual 7-Step Training Wizard (`codi-studio` Web UI)
+
+```bash
+python3 examples/codi_studio/studio.py --host 0.0.0.0 --port 8090 --workdir ./runs/studio
+```
+
+Open `http://127.0.0.1:8090/` for the zero-Node guided Web UI: hardware auto-detection, Qwen3.5 base download/quantization, interactive tool/CSV editor with a 1-click **20-Tool Demo**, corpus generation, native `codi-engine` CDNV audit, `.toolpack` + `.codirouter` training with live SSE progress, built-in test server launcher, and 1-repo Hugging Face Hub publishing.
+
 ---
 
 ## Documentation Map

@@ -1217,6 +1217,7 @@ def write_codirouter(
     parent_branch: str = "",
     temperature: float = 1.0,
     rotate_hadamard: bool = False,
+    already_rotated: bool = False,
     signs: Optional[np.ndarray] = None,
     h_outer: Optional[np.ndarray] = None,
     sign_seed: int = 0,
@@ -1225,6 +1226,8 @@ def write_codirouter(
 
     `parent_branch=""` es el router raíz (Nivel 1); cualquier otro nombre (ej. `"camaras"`)
     registra un mini-router de sub-rama (Niveles 2..4) independiente del resto del árbol.
+    Si `already_rotated=True`, `w1` ya está entrenado en el espacio rotado `Q_res` del `.bacodi`
+    y se escribe sin volver a rotar pero marcando `is_rotated=1` y `sign_seed`.
     """
     w1_arr = np.asarray(w1, dtype=np.float64)
     b1_arr = np.asarray(b1, dtype=np.float32).reshape(-1)
@@ -1239,7 +1242,7 @@ def write_codirouter(
             f"w2={w2_arr.shape}, b2={b2_arr.shape}, classes={c_dim}"
         )
 
-    if rotate_hadamard:
+    if rotate_hadamard and not already_rotated:
         if signs is None:
             raise ValueError("rotate_hadamard=True requires signs array")
         w1_rot = np.empty((h_dim, d_dim), dtype=np.float32)
@@ -1248,6 +1251,7 @@ def write_codirouter(
     else:
         w1_rot = w1_arr.astype(np.float32)
 
+    is_rot_flag = 1 if (rotate_hadamard or already_rotated) else 0
     meta_obj = {"parent": str(parent_branch), "classes": list(classes)}
     meta_bytes = json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     hdr = struct.pack(
@@ -1257,8 +1261,8 @@ def write_codirouter(
         int(d_dim),
         int(h_dim),
         int(c_dim),
-        1 if rotate_hadamard else 0,
-        int(sign_seed) if rotate_hadamard else 0,
+        is_rot_flag,
+        int(sign_seed) if is_rot_flag else 0,
         float(temperature),
         len(meta_bytes),
         b"\x00" * 20,
