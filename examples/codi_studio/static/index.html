@@ -1054,7 +1054,7 @@
                   <option value="qwen25_72b_awq">Qwen/Qwen2.5-72B-Instruct-AWQ (vLLM · >= 48 GB VRAM)</option>
                   <option value="qwen3_32b">Qwen/Qwen3-32B (vLLM · >= 34-64 GB VRAM)</option>
                   <option value="idiotsavant_27b">BlairQ/qwen3.8_27b_idiotSavant_sm_86 (vllm-idiotsavant · TP=1 · A100/Blackwell)</option>
-                  <option value="idiotsavant_35b">BlairQ/qwen4-35b-a3b-idiotsavant_sm_86 (vllm-idiotsavant · TP=2 only)</option>
+                  <option value="idiotsavant_35b">BlairQ/qwen4-35b-a3b-idiotsavant_sm_86 (vllm-idiotsavant · TP=1/2 · 40-96 GB GPU)</option>
                   <option value="gemini_flash">gemini-2.5-flash (External API)</option>
                   <option value="gpt4o_mini">gpt-4o-mini (External API)</option>
                 </select>
@@ -2387,7 +2387,7 @@ function applyTeacherPreset(key) {
     idiotsavant_35b: {
       base: "http://127.0.0.1:8000/v1",
       model: "BlairQ/qwen4-35b-a3b-idiotsavant_sm_86",
-      warn: "Requiere TP=2 (2 GPUs, ej. 2× RTX 3090). El checkpoint entrada_q4 (a8_q4.py) parte o_proj/out_proj/down_proj para TP=2; no corre en Colab de 1 sola GPU."
+      warn: "ALTA VRAM (40–96 GB GPU: A100, Blackwell 96GB o 2× RTX 3090). Usa blairq/vllm-idiotsavant (en 1 GPU emula TP=2 en 2 mitades bit-exact en a8_q4.py)."
     },
     idiotsavant_27b: {
       base: "http://127.0.0.1:8000/v1",
