@@ -1589,6 +1589,14 @@ def make_handler(app: StudioApp, api_token: str = ""):
         def _check_api_token(self) -> bool:
             if not api_token:
                 return True
+            # Localhost / Google Colab native proxy requests (already Google-authenticated)
+            # do not carry external tunnel headers (CF-Connecting-IP / X-Forwarded-Host).
+            is_external_tunnel = bool(
+                self.headers.get("CF-Connecting-IP")
+                or (self.headers.get("X-Forwarded-Host") and "trycloudflare.com" in (self.headers.get("X-Forwarded-Host") or ""))
+            )
+            if not is_external_tunnel:
+                return True
             auth = (self.headers.get("Authorization") or "").strip()
             tok = auth[7:].strip() if auth.lower().startswith("bearer ") else (self.headers.get("X-API-Key") or "").strip()
             if tok == api_token:
