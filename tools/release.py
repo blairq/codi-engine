@@ -230,9 +230,10 @@ def stage_paridad_e2e_codi(lib_path: Path, device_index: int) -> dict[str, Any]:
         [1, 7, 13, 42, 99, 3, 18],
         [5, 11, 22, 33, 44, 55],
         [2, 8, 16, 32, 64, 128, 192, 200],
-        [10, 20, 30, 40],
+        # Prompt de 21 tokens (> kPrefillTile=16) para ejercitar prefill batcheado M=16 + resto M=5
+        [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41],
     ]
-    total_cases = len(profiles) * (len(prompts) + 2)  # +2: snapshot parity + hibernate/wake
+    total_cases = len(profiles) * (len(prompts) + 3)  # +3: batch-vs-1by1, snapshot parity, hibernate/wake
     tp(f'hecho=0 total={total_cases} unidad=casos detalle="Preparando mini-Qwen3.5"')
 
     torch.manual_seed(20260924)
@@ -291,6 +292,21 @@ def stage_paridad_e2e_codi(lib_path: Path, device_index: int) -> dict[str, Any]:
                     tp(f'hecho={done} total={total_cases} unidad=casos detalle="{prof}: cos={cos:.6f} KL={kl:.2e}"')
                     if cos < 0.9998 or kl >= 1e-3 or t1 != 1:
                         raise RuntimeError(f"Paridad falló en {prof}: cos={cos:.6f}, KL={kl:.6f}, top1={t1}")
+
+                # Test paridad prefill batcheado (21 tok) vs prefill 1-a-1 (21 llamadas)
+                p21 = prompts[-1]
+                lg_batch = cuda_eng.eval_logits(p21, run_codi=True, use_prefix_snapshot=False)
+                cuda_eng.reset_session(restore_prefix=False)
+                for tid_1 in p21:
+                    cuda_eng.prefill([tid_1])
+                cuda_eng.run_codi_and_sample_graph(4)
+                lg_1by1 = cuda_eng.copy_last_logits()
+                cos_b = _cosine_sim(lg_batch, lg_1by1)
+                kl_b = _kl_div(lg_batch, lg_1by1)
+                if cos_b < 0.99999 or kl_b >= 1e-4 or int(np.argmax(lg_batch)) != int(np.argmax(lg_1by1)):
+                    raise RuntimeError(f"Paridad prefill batch vs 1-a-1 falló en {prof}: cos={cos_b:.6f}, KL={kl_b:.2e}")
+                done += 1
+                tp(f'hecho={done} total={total_cases} unidad=casos detalle="{prof} batch-vs-1by1: cos={cos_b:.6f}"')
 
                 # Test snapshot de prefijo (CUDA Graph vs CodiOracle)
                 st_snap, _ = oracle.reset_to_prefix()

@@ -155,6 +155,19 @@ __global__ void k_increment_pos(int32_t* d_cur_pos) {
     }
 }
 
+__global__ void k_add_pos(int32_t* d_cur_pos, int32_t delta) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        (*d_cur_pos) += delta;
+    }
+}
+
+__global__ void k_init_pos_range(const int32_t* d_cur_pos, int32_t* d_pos_arr, int batch_m) {
+    int i = threadIdx.x;
+    if (i < batch_m) {
+        d_pos_arr[i] = (*d_cur_pos) + i;
+    }
+}
+
 } // namespace
 
 void launch_codi_bridge(float* d_x_res, const float* d_h_outer_or_null, const float* d_gamma_final,
@@ -167,6 +180,14 @@ void launch_codi_bridge(float* d_x_res, const float* d_h_outer_or_null, const fl
 
 void launch_increment_pos(int32_t* d_cur_pos, cudaStream_t stream) {
     k_increment_pos<<<1, 1, 0, stream>>>(d_cur_pos);
+}
+
+void launch_add_pos(int32_t* d_cur_pos, int32_t delta, cudaStream_t stream) {
+    k_add_pos<<<1, 1, 0, stream>>>(d_cur_pos, delta);
+}
+
+void launch_init_pos_range(const int32_t* d_cur_pos, int32_t* d_pos_arr, int batch_m, cudaStream_t stream) {
+    k_init_pos_range<<<1, 32, 0, stream>>>(d_cur_pos, d_pos_arr, batch_m);
 }
 
 } // namespace codi::cuda_kernels

@@ -9,6 +9,7 @@
 namespace codi::cuda_kernels {
 
 inline constexpr int kQsaNumSplits = 32;
+inline constexpr int kPrefillTile  = 16;
 
 #ifdef __CUDACC__
 
@@ -89,15 +90,51 @@ void launch_embed_lookup(
     int hidden_size,
     cudaStream_t stream);
 
+void launch_embed_lookup_batch(
+    const void* embed_w,
+    const __half* embed_scales_or_null,
+    codi::fmt::Dtype embed_dtype,
+    const uint32_t* d_token_ids,
+    const int32_t* d_orig_to_act_or_null,
+    uint32_t full_vocab_size,
+    uint32_t fallback_act_id,
+    float* d_out_x,
+    int hidden_size,
+    int batch_m,
+    cudaStream_t stream);
+
 void launch_rmsnorm(
     const float* d_x,
     const float* d_weight_or_null,
     float* d_out,
+    __half2* d_out_h2_or_null,
     int hidden_size,
     float eps,
     cudaStream_t stream);
 
+void launch_rmsnorm_batch(
+    const float* d_x,
+    const float* d_weight_or_null,
+    float* d_out,
+    int hidden_size,
+    int batch_m,
+    float eps,
+    cudaStream_t stream);
+
 void launch_gemv(
+    const float* d_x,
+    const __half2* d_x_h2_or_null,
+    const void* d_w,
+    const __half* d_scales_or_null,
+    const float* d_bias_or_null,
+    float* d_y,
+    int out_f,
+    int in_f,
+    codi::fmt::Dtype dtype,
+    bool add_residual,
+    cudaStream_t stream);
+
+void launch_gemm_batch(
     const float* d_x,
     const void* d_w,
     const __half* d_scales_or_null,
@@ -105,6 +142,7 @@ void launch_gemv(
     float* d_y,
     int out_f,
     int in_f,
+    int batch_m,
     codi::fmt::Dtype dtype,
     bool add_residual,
     cudaStream_t stream);
@@ -128,6 +166,28 @@ void launch_gdn_fused(
     int head_v_dim,
     int conv_kernel,
     int had_out_block,
+    float rms_norm_eps,
+    cudaStream_t stream);
+
+void launch_gdn_fused_batch(
+    const float* d_qkvz_batch,
+    const float* d_ab_batch,
+    const float* d_conv_w,
+    const float* d_conv_b_or_null,
+    const float* d_A_log,
+    const float* d_dt_bias,
+    const float* d_norm_w,
+    float* d_conv_state,
+    float* d_conv_out_scratch_batch,
+    float* d_recurrent_state,
+    float* d_out_rot_batch,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int conv_kernel,
+    int had_out_block,
+    int batch_m,
     float rms_norm_eps,
     cudaStream_t stream);
 
@@ -172,7 +232,26 @@ void launch_qsa_decode_and_reduce(
     bool kv_int8,
     cudaStream_t stream);
 
-// 5) Super-Kernel MLP SwiGLU + Hadamard H512/H_blk
+void launch_qsa_prefill_batch(
+    const float* d_q_work_batch,
+    const float* d_gate_batch_or_null,
+    const void* d_k_cache,
+    const __half* d_k_scales_or_null,
+    const void* d_v_cache,
+    const __half* d_v_scales_or_null,
+    const int32_t* d_pos_0,
+    float* d_part_o_batch,
+    float* d_part_ml_batch,
+    float* d_attn_out_batch,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int had_o_block,
+    int batch_m,
+    bool kv_int8,
+    cudaStream_t stream);
+
+// 5) Super-Kernel MLP SwiGLU + Hadamard H512/H_blk (M=1 y batcheado M<=kPrefillTile)
 void launch_mlp_swiglu_had(
     const float* d_gate_up,
     float* d_mlp_act,
@@ -180,7 +259,15 @@ void launch_mlp_swiglu_had(
     int had_down_block,
     cudaStream_t stream);
 
-// 6) Super-Kernel Puente CODI Kronecker + Incremento cur_pos + Argmax Determinista
+void launch_mlp_swiglu_had_batch(
+    const float* d_gate_up,
+    float* d_mlp_act,
+    int intermediate_size,
+    int had_down_block,
+    int batch_m,
+    cudaStream_t stream);
+
+// 6) Super-Kernel Puente CODI Kronecker + Posiciones en dispositivo + Argmax Determinista
 void launch_codi_bridge(
     float* d_x_res,
     const float* d_h_outer_or_null,
@@ -193,6 +280,8 @@ void launch_codi_bridge(
     cudaStream_t stream);
 
 void launch_increment_pos(int32_t* d_cur_pos, cudaStream_t stream);
+void launch_add_pos(int32_t* d_cur_pos, int32_t delta, cudaStream_t stream);
+void launch_init_pos_range(const int32_t* d_cur_pos, int32_t* d_pos_arr, int batch_m, cudaStream_t stream);
 
 void launch_argmax_deterministic(
     const float* d_logits,

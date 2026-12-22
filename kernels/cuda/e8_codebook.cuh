@@ -4,7 +4,7 @@
 
 namespace codi::cuda_kernels {
 // Cada entrada es 4 x uint32_t = 8 x __half (4 x __half2) = 16 bytes (uint4), total 4096 bytes.
-__constant__ uint32_t c_e8_abs_cb_u32[256][4] = {
+__device__ __align__(16) const uint32_t c_e8_abs_cb_u32[256][4] = {
     {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
     {0x3C003C00u, 0x00000000u, 0x00000000u, 0x00000000u},
     {0x00003C00u, 0x00003C00u, 0x00000000u, 0x00000000u},

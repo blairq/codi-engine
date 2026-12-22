@@ -95,10 +95,11 @@ struct LayerGpu {
     MlpLayerGpu mlp;
 };
 
-// Workspace pre-alojado en VRAM (100% FP32 en residual/activaciones, cero allocs en hot path)
+// Workspace pre-alojado en VRAM (100% FP32 en residual/activaciones + x_norm_h2 + buffers batcheados M<=kPrefillTile)
 struct CodiGpuWorkspace {
     float* x_res = nullptr;           // [D]
     float* x_norm = nullptr;          // [D]
+    __half2* x_norm_h2 = nullptr;     // [D/2] pre-convertido por k_rmsnorm_f32
     float* proj_buf = nullptr;        // [max(conv_dim+val_dim, qkvg_out, 2*inter)]
     float* ab_buf = nullptr;          // [2 * num_v_heads]
     float* conv_scratch = nullptr;    // [conv_dim]
@@ -115,6 +116,22 @@ struct CodiGpuWorkspace {
     int32_t* d_cur_pos = nullptr;     // [1] en GPU (permite CUDA Graph persistente!)
     uint32_t* d_in_token = nullptr;   // [1] en GPU
     uint32_t* d_out_token = nullptr;  // [1] en GPU
+
+    // Buffers batcheados para Prefill (M <= kPrefillTile = 16, ~14 MB totales)
+    float* x_res_b = nullptr;         // [M, D]
+    float* x_norm_b = nullptr;        // [M, D]
+    float* proj_buf_b = nullptr;      // [M, max_proj]
+    float* ab_buf_b = nullptr;        // [M, 2 * Hv]
+    float* conv_scratch_b = nullptr;  // [M, conv_dim]
+    float* gdn_out_b = nullptr;       // [M, val_dim]
+    float* q_work_b = nullptr;        // [M, q_dim]
+    float* gate_buf_b = nullptr;      // [M, q_dim]
+    float* attn_part_o_b = nullptr;   // [M, Hq * kQsaNumSplits * head_dim]
+    float* attn_part_ml_b = nullptr;  // [M, Hq * kQsaNumSplits * 2]
+    float* attn_out_b = nullptr;      // [M, q_dim]
+    float* mlp_act_b = nullptr;       // [M, inter]
+    uint32_t* d_in_tokens_b = nullptr;// [M]
+    int32_t* d_pos_b = nullptr;       // [M]
 };
 
 } // namespace
@@ -430,6 +447,7 @@ struct Engine::Impl {
         uint32_t max_proj = std::max({conv_dim + val_dim, q_proj_out + 2 * kv_dim, 2 * m.intermediate_size});
         ws.x_res = static_cast<float*>(gpu_alloc(m.hidden_size * sizeof(float), true, err_out));
         ws.x_norm = static_cast<float*>(gpu_alloc(m.hidden_size * sizeof(float), true, err_out));
+        ws.x_norm_h2 = static_cast<__half2*>(gpu_alloc((m.hidden_size / 2) * sizeof(__half2), true, err_out));
         ws.proj_buf = static_cast<float*>(gpu_alloc(max_proj * sizeof(float), true, err_out));
         ws.ab_buf = static_cast<float*>(gpu_alloc(2 * m.linear_num_value_heads * sizeof(float), true, err_out));
         ws.conv_scratch = static_cast<float*>(gpu_alloc(conv_dim * sizeof(float), true, err_out));
@@ -446,7 +464,23 @@ struct Engine::Impl {
         ws.d_cur_pos = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t), true, err_out));
         ws.d_in_token = static_cast<uint32_t*>(gpu_alloc(sizeof(uint32_t), true, err_out));
         ws.d_out_token = static_cast<uint32_t*>(gpu_alloc(sizeof(uint32_t), true, err_out));
-        if (!ws.d_out_token) return false;
+
+        constexpr size_t kB = cuda_kernels::kPrefillTile;
+        ws.x_res_b = static_cast<float*>(gpu_alloc(kB * m.hidden_size * sizeof(float), true, err_out));
+        ws.x_norm_b = static_cast<float*>(gpu_alloc(kB * m.hidden_size * sizeof(float), true, err_out));
+        ws.proj_buf_b = static_cast<float*>(gpu_alloc(kB * max_proj * sizeof(float), true, err_out));
+        ws.ab_buf_b = static_cast<float*>(gpu_alloc(kB * 2 * m.linear_num_value_heads * sizeof(float), true, err_out));
+        ws.conv_scratch_b = static_cast<float*>(gpu_alloc(kB * conv_dim * sizeof(float), true, err_out));
+        ws.gdn_out_b = static_cast<float*>(gpu_alloc(kB * val_dim * sizeof(float), true, err_out));
+        ws.q_work_b = static_cast<float*>(gpu_alloc(kB * q_dim * sizeof(float), true, err_out));
+        ws.gate_buf_b = static_cast<float*>(gpu_alloc(kB * q_dim * sizeof(float), true, err_out));
+        ws.attn_part_o_b = static_cast<float*>(gpu_alloc(kB * static_cast<size_t>(m.num_attention_heads) * cuda_kernels::kQsaNumSplits * m.head_dim * sizeof(float), true, err_out));
+        ws.attn_part_ml_b = static_cast<float*>(gpu_alloc(kB * static_cast<size_t>(m.num_attention_heads) * cuda_kernels::kQsaNumSplits * 2 * sizeof(float), true, err_out));
+        ws.attn_out_b = static_cast<float*>(gpu_alloc(kB * q_dim * sizeof(float), true, err_out));
+        ws.mlp_act_b = static_cast<float*>(gpu_alloc(kB * m.intermediate_size * sizeof(float), true, err_out));
+        ws.d_in_tokens_b = static_cast<uint32_t*>(gpu_alloc(kB * sizeof(uint32_t), true, err_out));
+        ws.d_pos_b = static_cast<int32_t*>(gpu_alloc(kB * sizeof(int32_t), true, err_out));
+        if (!ws.d_pos_b) return false;
 
         hibernated = false;
         return reset_session(false, err_out);
@@ -494,14 +528,14 @@ struct Engine::Impl {
         const int D = static_cast<int>(m.hidden_size);
         for (uint32_t l = 0; l < m.num_layers; ++l) {
             auto& lg = layers[l];
-            cuda_kernels::launch_rmsnorm(ws.x_res, lg.in_norm_w, ws.x_norm, D, m.rms_norm_eps, stream);
+            cuda_kernels::launch_rmsnorm(ws.x_res, lg.in_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
 
             if (!lg.is_full_attn) {
                 cuda_kernels::launch_gemv(
-                    ws.x_norm, lg.gdn.w_qkvz.data, lg.gdn.w_qkvz.scales, lg.gdn.w_qkvz.bias,
+                    ws.x_norm, ws.x_norm_h2, lg.gdn.w_qkvz.data, lg.gdn.w_qkvz.scales, lg.gdn.w_qkvz.bias,
                     ws.proj_buf, static_cast<int>(lg.gdn.w_qkvz.out_f), D, lg.gdn.w_qkvz.dtype, false, stream);
                 cuda_kernels::launch_gemv(
-                    ws.x_norm, lg.gdn.w_ab.data, lg.gdn.w_ab.scales, lg.gdn.w_ab.bias,
+                    ws.x_norm, ws.x_norm_h2, lg.gdn.w_ab.data, lg.gdn.w_ab.scales, lg.gdn.w_ab.bias,
                     ws.ab_buf, static_cast<int>(lg.gdn.w_ab.out_f), D, lg.gdn.w_ab.dtype, false, stream);
                 cuda_kernels::launch_gdn_fused(
                     ws.proj_buf, ws.ab_buf, lg.gdn.conv_w, lg.gdn.conv_b,
@@ -513,11 +547,11 @@ struct Engine::Impl {
                     is_rotated ? static_cast<int>(had_out_block) : 0,
                     m.rms_norm_eps, stream);
                 cuda_kernels::launch_gemv(
-                    ws.gdn_out, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
+                    ws.gdn_out, nullptr, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
                     ws.x_res, D, static_cast<int>(lg.gdn.w_out.in_f), lg.gdn.w_out.dtype, true, stream);
             } else {
                 cuda_kernels::launch_gemv(
-                    ws.x_norm, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
+                    ws.x_norm, ws.x_norm_h2, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
                     ws.proj_buf, static_cast<int>(lg.attn.w_qkvg.out_f), D, lg.attn.w_qkvg.dtype, false, stream);
                 cuda_kernels::launch_qsa_prep_write(
                     ws.proj_buf, lg.attn.q_norm_w, lg.attn.k_norm_w, ws.d_cur_pos,
@@ -535,19 +569,19 @@ struct Engine::Impl {
                     is_rotated ? static_cast<int>(had_o_block) : 0,
                     m.kv_int8_hadamard, stream);
                 cuda_kernels::launch_gemv(
-                    ws.attn_out, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
+                    ws.attn_out, nullptr, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
                     ws.x_res, D, static_cast<int>(lg.attn.w_o.in_f), lg.attn.w_o.dtype, true, stream);
             }
 
-            cuda_kernels::launch_rmsnorm(ws.x_res, lg.post_norm_w, ws.x_norm, D, m.rms_norm_eps, stream);
+            cuda_kernels::launch_rmsnorm(ws.x_res, lg.post_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
             cuda_kernels::launch_gemv(
-                ws.x_norm, lg.mlp.w_gate_up.data, lg.mlp.w_gate_up.scales, lg.mlp.w_gate_up.bias,
+                ws.x_norm, ws.x_norm_h2, lg.mlp.w_gate_up.data, lg.mlp.w_gate_up.scales, lg.mlp.w_gate_up.bias,
                 ws.proj_buf, static_cast<int>(lg.mlp.w_gate_up.out_f), D, lg.mlp.w_gate_up.dtype, false, stream);
             cuda_kernels::launch_mlp_swiglu_had(
                 ws.proj_buf, ws.mlp_act, static_cast<int>(m.intermediate_size),
                 is_rotated ? static_cast<int>(had_down_block) : 0, stream);
             cuda_kernels::launch_gemv(
-                ws.mlp_act, lg.mlp.w_down.data, lg.mlp.w_down.scales, lg.mlp.w_down.bias,
+                ws.mlp_act, nullptr, lg.mlp.w_down.data, lg.mlp.w_down.scales, lg.mlp.w_down.bias,
                 ws.x_res, D, static_cast<int>(lg.mlp.w_down.in_f), lg.mlp.w_down.dtype, true, stream);
         }
         cuda_kernels::launch_increment_pos(ws.d_cur_pos, stream);
@@ -555,9 +589,9 @@ struct Engine::Impl {
 
     void enqueue_lm_head_and_argmax() {
         const auto& m = file.manifest();
-        cuda_kernels::launch_rmsnorm(ws.x_res, d_norm_w, ws.x_norm, static_cast<int>(m.hidden_size), m.rms_norm_eps, stream);
+        cuda_kernels::launch_rmsnorm(ws.x_res, d_norm_w, ws.x_norm, nullptr, static_cast<int>(m.hidden_size), m.rms_norm_eps, stream);
         cuda_kernels::launch_gemv(
-            ws.x_norm, lm_head.data, lm_head.scales, lm_head.bias,
+            ws.x_norm, nullptr, lm_head.data, lm_head.scales, lm_head.bias,
             ws.logits, static_cast<int>(m.active_vocab_size), static_cast<int>(m.hidden_size),
             lm_head.dtype, false, stream);
         cuda_kernels::launch_argmax_deterministic(
@@ -601,18 +635,109 @@ struct Engine::Impl {
         return true;
     }
 
+    // Prefill batcheado en chunks de M <= kPrefillTile (16): lee cada peso lineal 1 SOLA VEZ por chunk!
     bool prefill_tokens(const uint32_t* ids, size_t n) {
         if (hibernated) return false;
+        if (n == 0) return true;
         cudaSetDevice(device_index);
         const auto& m = file.manifest();
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t tok = ids[i];
-            cudaMemcpyAsync(ws.d_in_token, &tok, sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
-            cuda_kernels::launch_embed_lookup(
+        const int D = static_cast<int>(m.hidden_size);
+        const int q_dim = static_cast<int>(m.num_attention_heads * m.head_dim);
+        const int ab_dim = static_cast<int>(2 * m.linear_num_value_heads);
+
+        size_t offset = 0;
+        while (offset < n) {
+            int M = static_cast<int>(std::min<size_t>(cuda_kernels::kPrefillTile, n - offset));
+            if (M == 1) {
+                uint32_t tok = ids[offset];
+                cudaMemcpyAsync(ws.d_in_token, &tok, sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+                cuda_kernels::launch_embed_lookup(
+                    embed_tokens.data, embed_tokens.scales, embed_tokens.dtype,
+                    ws.d_in_token, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
+                    ws.x_res, D, stream);
+                enqueue_all_layers();
+                offset += 1;
+                continue;
+            }
+
+            cudaMemcpyAsync(ws.d_in_tokens_b, ids + offset, M * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+            cuda_kernels::launch_init_pos_range(ws.d_cur_pos, ws.d_pos_b, M, stream);
+            cuda_kernels::launch_embed_lookup_batch(
                 embed_tokens.data, embed_tokens.scales, embed_tokens.dtype,
-                ws.d_in_token, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
-                ws.x_res, static_cast<int>(m.hidden_size), stream);
-            enqueue_all_layers();
+                ws.d_in_tokens_b, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
+                ws.x_res_b, D, M, stream);
+
+            for (uint32_t l = 0; l < m.num_layers; ++l) {
+                auto& lg = layers[l];
+                cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, lg.in_norm_w, ws.x_norm_b, D, M, m.rms_norm_eps, stream);
+
+                if (!lg.is_full_attn) {
+                    const int qkvz_out = static_cast<int>(lg.gdn.w_qkvz.out_f);
+                    cuda_kernels::launch_gemm_batch(
+                        ws.x_norm_b, lg.gdn.w_qkvz.data, lg.gdn.w_qkvz.scales, lg.gdn.w_qkvz.bias,
+                        ws.proj_buf_b, qkvz_out, D, M, lg.gdn.w_qkvz.dtype, false, stream);
+                    cuda_kernels::launch_gemm_batch(
+                        ws.x_norm_b, lg.gdn.w_ab.data, lg.gdn.w_ab.scales, lg.gdn.w_ab.bias,
+                        ws.ab_buf_b, ab_dim, D, M, lg.gdn.w_ab.dtype, false, stream);
+                    cuda_kernels::launch_gdn_fused_batch(
+                        ws.proj_buf_b, ws.ab_buf_b,
+                        lg.gdn.conv_w, lg.gdn.conv_b, lg.gdn.A_log, lg.gdn.dt_bias, lg.gdn.norm_w,
+                        lg.gdn.conv_state, ws.conv_scratch_b, lg.gdn.recurrent_state, ws.gdn_out_b,
+                        static_cast<int>(m.linear_num_key_heads), static_cast<int>(m.linear_num_value_heads),
+                        static_cast<int>(m.linear_key_head_dim), static_cast<int>(m.linear_value_head_dim),
+                        static_cast<int>(m.linear_conv_kernel_dim),
+                        is_rotated ? static_cast<int>(had_out_block) : 0,
+                        M, m.rms_norm_eps, stream);
+                    cuda_kernels::launch_gemm_batch(
+                        ws.gdn_out_b, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
+                        ws.x_res_b, D, static_cast<int>(lg.gdn.w_out.in_f), M, lg.gdn.w_out.dtype, true, stream);
+                } else {
+                    const int qkvg_out = static_cast<int>(lg.attn.w_qkvg.out_f);
+                    cuda_kernels::launch_gemm_batch(
+                        ws.x_norm_b, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
+                        ws.proj_buf_b, qkvg_out, D, M, lg.attn.w_qkvg.dtype, false, stream);
+                    for (int t = 0; t < M; ++t) {
+                        cuda_kernels::launch_qsa_prep_write(
+                            ws.proj_buf_b + static_cast<size_t>(t) * qkvg_out,
+                            lg.attn.q_norm_w, lg.attn.k_norm_w, ws.d_pos_b + t,
+                            ws.q_work_b + static_cast<size_t>(t) * q_dim,
+                            m.attn_output_gate ? (ws.gate_buf_b + static_cast<size_t>(t) * q_dim) : nullptr,
+                            lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
+                            static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
+                            static_cast<int>(m.head_dim), m.attn_output_gate, static_cast<int>(rotary_dim),
+                            m.rope_theta, m.rms_norm_eps, m.kv_int8_hadamard, stream);
+                    }
+                    cuda_kernels::launch_qsa_prefill_batch(
+                        ws.q_work_b, m.attn_output_gate ? ws.gate_buf_b : nullptr,
+                        lg.attn.k_cache, lg.attn.k_scales, lg.attn.v_cache, lg.attn.v_scales,
+                        ws.d_cur_pos, ws.attn_part_o_b, ws.attn_part_ml_b, ws.attn_out_b,
+                        static_cast<int>(m.num_attention_heads), static_cast<int>(m.num_key_value_heads),
+                        static_cast<int>(m.head_dim),
+                        is_rotated ? static_cast<int>(had_o_block) : 0,
+                        M, m.kv_int8_hadamard, stream);
+                    cuda_kernels::launch_gemm_batch(
+                        ws.attn_out_b, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
+                        ws.x_res_b, D, static_cast<int>(lg.attn.w_o.in_f), M, lg.attn.w_o.dtype, true, stream);
+                }
+
+                cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, lg.post_norm_w, ws.x_norm_b, D, M, m.rms_norm_eps, stream);
+                cuda_kernels::launch_gemm_batch(
+                    ws.x_norm_b, lg.mlp.w_gate_up.data, lg.mlp.w_gate_up.scales, lg.mlp.w_gate_up.bias,
+                    ws.proj_buf_b, static_cast<int>(lg.mlp.w_gate_up.out_f), D, M, lg.mlp.w_gate_up.dtype, false, stream);
+                cuda_kernels::launch_mlp_swiglu_had_batch(
+                    ws.proj_buf_b, ws.mlp_act_b, static_cast<int>(m.intermediate_size),
+                    is_rotated ? static_cast<int>(had_down_block) : 0, M, stream);
+                cuda_kernels::launch_gemm_batch(
+                    ws.mlp_act_b, lg.mlp.w_down.data, lg.mlp.w_down.scales, lg.mlp.w_down.bias,
+                    ws.x_res_b, D, static_cast<int>(lg.mlp.w_down.in_f), M, lg.mlp.w_down.dtype, true, stream);
+            }
+
+            // Dejar el último token del chunk en ws.x_res para CODI/lm_head y avanzar cur_pos += M
+            cudaMemcpyAsync(
+                ws.x_res, ws.x_res_b + static_cast<size_t>(M - 1) * D,
+                static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            cuda_kernels::launch_add_pos(ws.d_cur_pos, M, stream);
+            offset += static_cast<size_t>(M);
         }
         return cudaStreamSynchronize(stream) == cudaSuccess;
     }
@@ -694,15 +819,15 @@ struct Engine::Impl {
         for (uint32_t l = 0; l < m.num_layers; ++l) {
             auto& lg = layers[l];
             measure(out->rmsnorm_ms, [&]() {
-                cuda_kernels::launch_rmsnorm(ws.x_res, lg.in_norm_w, ws.x_norm, D, m.rms_norm_eps, stream);
+                cuda_kernels::launch_rmsnorm(ws.x_res, lg.in_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
             });
             if (!lg.is_full_attn) {
                 measure(gemv_bucket(lg.gdn.w_qkvz.dtype), [&]() {
-                    cuda_kernels::launch_gemv(ws.x_norm, lg.gdn.w_qkvz.data, lg.gdn.w_qkvz.scales, lg.gdn.w_qkvz.bias,
+                    cuda_kernels::launch_gemv(ws.x_norm, ws.x_norm_h2, lg.gdn.w_qkvz.data, lg.gdn.w_qkvz.scales, lg.gdn.w_qkvz.bias,
                         ws.proj_buf, static_cast<int>(lg.gdn.w_qkvz.out_f), D, lg.gdn.w_qkvz.dtype, false, stream);
                 });
                 measure(gemv_bucket(lg.gdn.w_ab.dtype), [&]() {
-                    cuda_kernels::launch_gemv(ws.x_norm, lg.gdn.w_ab.data, lg.gdn.w_ab.scales, lg.gdn.w_ab.bias,
+                    cuda_kernels::launch_gemv(ws.x_norm, ws.x_norm_h2, lg.gdn.w_ab.data, lg.gdn.w_ab.scales, lg.gdn.w_ab.bias,
                         ws.ab_buf, static_cast<int>(lg.gdn.w_ab.out_f), D, lg.gdn.w_ab.dtype, false, stream);
                 });
                 measure(out->gdn_ms, [&]() {
@@ -714,12 +839,12 @@ struct Engine::Impl {
                         is_rotated ? static_cast<int>(had_out_block) : 0, m.rms_norm_eps, stream);
                 });
                 measure(gemv_bucket(lg.gdn.w_out.dtype), [&]() {
-                    cuda_kernels::launch_gemv(ws.gdn_out, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
+                    cuda_kernels::launch_gemv(ws.gdn_out, nullptr, lg.gdn.w_out.data, lg.gdn.w_out.scales, lg.gdn.w_out.bias,
                         ws.x_res, D, static_cast<int>(lg.gdn.w_out.in_f), lg.gdn.w_out.dtype, true, stream);
                 });
             } else {
                 measure(gemv_bucket(lg.attn.w_qkvg.dtype), [&]() {
-                    cuda_kernels::launch_gemv(ws.x_norm, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
+                    cuda_kernels::launch_gemv(ws.x_norm, ws.x_norm_h2, lg.attn.w_qkvg.data, lg.attn.w_qkvg.scales, lg.attn.w_qkvg.bias,
                         ws.proj_buf, static_cast<int>(lg.attn.w_qkvg.out_f), D, lg.attn.w_qkvg.dtype, false, stream);
                 });
                 measure(out->qsa_ms, [&]() {
@@ -735,15 +860,15 @@ struct Engine::Impl {
                         is_rotated ? static_cast<int>(had_o_block) : 0, m.kv_int8_hadamard, stream);
                 });
                 measure(gemv_bucket(lg.attn.w_o.dtype), [&]() {
-                    cuda_kernels::launch_gemv(ws.attn_out, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
+                    cuda_kernels::launch_gemv(ws.attn_out, nullptr, lg.attn.w_o.data, lg.attn.w_o.scales, lg.attn.w_o.bias,
                         ws.x_res, D, static_cast<int>(lg.attn.w_o.in_f), lg.attn.w_o.dtype, true, stream);
                 });
             }
             measure(out->rmsnorm_ms, [&]() {
-                cuda_kernels::launch_rmsnorm(ws.x_res, lg.post_norm_w, ws.x_norm, D, m.rms_norm_eps, stream);
+                cuda_kernels::launch_rmsnorm(ws.x_res, lg.post_norm_w, ws.x_norm, ws.x_norm_h2, D, m.rms_norm_eps, stream);
             });
             measure(gemv_bucket(lg.mlp.w_gate_up.dtype), [&]() {
-                cuda_kernels::launch_gemv(ws.x_norm, lg.mlp.w_gate_up.data, lg.mlp.w_gate_up.scales, lg.mlp.w_gate_up.bias,
+                cuda_kernels::launch_gemv(ws.x_norm, ws.x_norm_h2, lg.mlp.w_gate_up.data, lg.mlp.w_gate_up.scales, lg.mlp.w_gate_up.bias,
                     ws.proj_buf, static_cast<int>(lg.mlp.w_gate_up.out_f), D, lg.mlp.w_gate_up.dtype, false, stream);
             });
             measure(out->mlp_act_ms, [&]() {
@@ -751,7 +876,7 @@ struct Engine::Impl {
                     is_rotated ? static_cast<int>(had_down_block) : 0, stream);
             });
             measure(gemv_bucket(lg.mlp.w_down.dtype), [&]() {
-                cuda_kernels::launch_gemv(ws.mlp_act, lg.mlp.w_down.data, lg.mlp.w_down.scales, lg.mlp.w_down.bias,
+                cuda_kernels::launch_gemv(ws.mlp_act, nullptr, lg.mlp.w_down.data, lg.mlp.w_down.scales, lg.mlp.w_down.bias,
                     ws.x_res, D, static_cast<int>(lg.mlp.w_down.in_f), lg.mlp.w_down.dtype, true, stream);
             });
         }
@@ -760,10 +885,10 @@ struct Engine::Impl {
                 D, static_cast<int>(h_outer_dim), m.rms_norm_eps, is_rotated, stream);
         });
         measure(out->rmsnorm_ms, [&]() {
-            cuda_kernels::launch_rmsnorm(ws.x_res, d_norm_w, ws.x_norm, D, m.rms_norm_eps, stream);
+            cuda_kernels::launch_rmsnorm(ws.x_res, d_norm_w, ws.x_norm, nullptr, D, m.rms_norm_eps, stream);
         });
         measure(out->gemv_w8_lm_ms, [&]() {
-            cuda_kernels::launch_gemv(ws.x_norm, lm_head.data, lm_head.scales, lm_head.bias,
+            cuda_kernels::launch_gemv(ws.x_norm, nullptr, lm_head.data, lm_head.scales, lm_head.bias,
                 ws.logits, static_cast<int>(m.active_vocab_size), D, lm_head.dtype, false, stream);
             cuda_kernels::launch_argmax_deterministic(ws.logits, d_act_to_orig, ws.argmax_vals, ws.argmax_idxs,
                 ws.d_out_token, static_cast<int>(m.active_vocab_size), stream);
