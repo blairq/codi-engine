@@ -15,6 +15,8 @@ struct CapiBridge {
     static size_t eval_logits(Engine& e, const uint32_t* ids, size_t n, int run_codi,
                               int use_prefix_snap, float* out, size_t max_n);
     static bool profile_step(Engine& e, codi_profile_breakdown_t* out_prof);
+    static bool verify_tokens(Engine& e, const uint32_t* draft, size_t n_draft,
+                              uint32_t* out_tokens, size_t* out_n_accepted);
 };
 } // namespace codi
 
@@ -128,6 +130,15 @@ int codi_engine_is_hibernated(codi_engine_t* eng) {
 int codi_engine_profile_step(codi_engine_t* eng, codi_profile_breakdown_t* out_prof) {
     if (!eng || !out_prof) return -1;
     return codi::CapiBridge::profile_step(*eng->engine, out_prof) ? 0 : -1;
+}
+
+int codi_engine_verify_tokens(codi_engine_t* eng,
+                              const uint32_t* draft_tokens,
+                              size_t n_draft,
+                              uint32_t* out_tokens,
+                              size_t* out_n_accepted) {
+    if (!eng || !draft_tokens || !out_tokens || !out_n_accepted) return -1;
+    return codi::CapiBridge::verify_tokens(*eng->engine, draft_tokens, n_draft, out_tokens, out_n_accepted) ? 0 : -1;
 }
 
 } // extern "C"

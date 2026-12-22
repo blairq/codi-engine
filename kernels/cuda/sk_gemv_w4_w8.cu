@@ -612,6 +612,87 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 #endif
 }
 
+// GEMV multi-token rápido para verificación especulativa (2 <= M <= 8):
+// Misma geometría que k_gemv_w4_repacked (8 warps/CTA, 1 warp/fila, uint4 = 32 pesos = 1 grupo g=32 por lane!),
+// con tile K=1024 en smem (8 * 128 uint4 = 16 KB) -> lee los pesos W4 UNA sola vez para los M tokens!
+template <int GROUP_SIZE>
+__global__ void k_gemv_w4_smallm(const float* __restrict__ x_batch,
+                                 const uint32_t* __restrict__ w_rep,
+                                 const __half* __restrict__ scales,
+                                 const float* __restrict__ bias,
+                                 float* __restrict__ y_batch,
+                                 int out_f, int in_f, int M, bool add_residual) {
+    __shared__ uint4 s_x[8][128]; // 16 KB (hasta M=8 tokens x 1024 elementos en __half2)
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int row = blockIdx.x * 8 + wid;
+
+    int n_groups = in_f / GROUP_SIZE;
+    int words_per_row = in_f >> 3;
+    const uint4* w128 = (row < out_f)
+        ? reinterpret_cast<const uint4*>(w_rep + static_cast<size_t>(row) * words_per_row)
+        : nullptr;
+    const __half* s_row = (row < out_f)
+        ? (scales + static_cast<size_t>(row) * n_groups)
+        : nullptr;
+
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    for (int k0 = 0; k0 < in_f; k0 += 1024) {
+        int tile_k = (in_f - k0 < 1024) ? (in_f - k0) : 1024;
+        int tile_u4 = tile_k >> 3; // <= 128
+        int total = M * tile_u4;
+        for (int i = tid; i < total; i += blockDim.x) {
+            int m = i / tile_u4;
+            int k8 = i - m * tile_u4;
+            const float* xp = x_batch + static_cast<size_t>(m) * in_f + k0 + k8 * 8;
+            float4 a = __ldg(reinterpret_cast<const float4*>(xp));
+            float4 b = __ldg(reinterpret_cast<const float4*>(xp + 4));
+            uint4 packed;
+            __half2* ph = reinterpret_cast<__half2*>(&packed);
+            ph[0] = __floats2half2_rn(a.x, a.y);
+            ph[1] = __floats2half2_rn(a.z, a.w);
+            ph[2] = __floats2half2_rn(b.x, b.y);
+            ph[3] = __floats2half2_rn(b.z, b.w);
+            s_x[m][k8] = packed;
+        }
+        __syncthreads();
+
+        int n_u4 = tile_k >> 5; // <= 32 -> 1 uint4 (32 pesos) por lane!
+        if (row < out_f && lane < n_u4) {
+            uint4 v = __ldcs(w128 + (k0 >> 5) + lane);
+            int g = (k0 + lane * 32) / GROUP_SIZE;
+            float sc = __half2float(__ldg(s_row + g));
+            int xb = lane * 4;
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) {
+                    float p = dot8_w4_lds128(v.x, s_x[m][xb + 0])
+                            + dot8_w4_lds128(v.y, s_x[m][xb + 1])
+                            + dot8_w4_lds128(v.z, s_x[m][xb + 2])
+                            + dot8_w4_lds128(v.w, s_x[m][xb + 3]);
+                    acc[m] = fmaf(p, sc, acc[m]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row >= out_f) return;
+    float bval = (bias != nullptr) ? bias[row] : 0.0f;
+    for (int m = 0; m < M; ++m) {
+        float val = warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            val += bval;
+            size_t y_idx = static_cast<size_t>(m) * out_f + row;
+            y_batch[y_idx] = add_residual ? (y_batch[y_idx] + val) : val;
+        }
+    }
+}
+
 template <int GROUP_SIZE>
 __global__ void k_gemm_w4_repacked(const float* __restrict__ x_batch,
                                    const uint32_t* __restrict__ w_rep,
@@ -1122,12 +1203,22 @@ void launch_gemm_batch(const float* d_x, const void* d_w, const __half* d_scales
     int blocks32 = (out_f + 31) / 32;
     switch (dtype) {
         case codi::fmt::Dtype::W4_SYM_G64:
-            k_gemm_w4_repacked<64><<<blocks32, 128, 0, stream>>>(
-                d_x, static_cast<const uint32_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, batch_m, add_residual);
+            if (batch_m <= 8) {
+                k_gemv_w4_smallm<64><<<blocks8, 256, 0, stream>>>(
+                    d_x, static_cast<const uint32_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, batch_m, add_residual);
+            } else {
+                k_gemm_w4_repacked<64><<<blocks32, 128, 0, stream>>>(
+                    d_x, static_cast<const uint32_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, batch_m, add_residual);
+            }
             break;
         case codi::fmt::Dtype::W4_SYM_G32:
-            k_gemm_w4_repacked<32><<<blocks32, 128, 0, stream>>>(
-                d_x, static_cast<const uint32_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, batch_m, add_residual);
+            if (batch_m <= 8) {
+                k_gemv_w4_smallm<32><<<blocks8, 256, 0, stream>>>(
+                    d_x, static_cast<const uint32_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, batch_m, add_residual);
+            } else {
+                k_gemm_w4_repacked<32><<<blocks32, 128, 0, stream>>>(
+                    d_x, static_cast<const uint32_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, batch_m, add_residual);
+            }
             break;
         case codi::fmt::Dtype::W2_E8_G64:
             k_gemm_w2_e8<<<blocks32, 128, 0, stream>>>(
