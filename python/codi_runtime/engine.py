@@ -314,12 +314,14 @@ class CodiRuntime:
         max_slots: int = 8,
         enable_trie: bool = True,
         mtp_path: str | Path | None = None,
+        codi_k_override: int | None = None,
         mock: bool = False,
         lib_path: str | Path | None = None,
     ):
         self.mock = bool(mock)
         self.model_path = Path(model_path) if model_path else None
         self.mtp_path = Path(mtp_path) if mtp_path else None
+        self.codi_k_override = int(codi_k_override) if codi_k_override is not None else None
         self.model_name = self.model_path.stem if self.model_path else "codi-mock-v10-es"
         self.device_index = int(device_index)
         self.threads = int(threads)
@@ -987,7 +989,8 @@ class CodiRuntime:
     def run_codi_batch(self, slot_ids: list[int], num_steps: int | None = None) -> list[int]:
         if not slot_ids:
             return []
-        k = int(num_steps if num_steps is not None else self.info.codi_k)
+        default_k = self.codi_k_override if self.codi_k_override is not None else self.info.codi_k
+        k = int(num_steps if num_steps is not None else default_k)
         if self.mock:
             time.sleep(0.008)
             out: list[int] = []

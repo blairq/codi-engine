@@ -838,15 +838,15 @@ def train_lora(cfg: TrainConfig) -> Path:
                     ).last_hidden_state
                 h_cur = hs_u[:, -1:, :]
                 cur_pos = Lp + u_len
-                if cinfo is not None:
-                    for _ in range(K):
-                        pos_k = torch.tensor([[cur_pos]], device=dev)
-                        mask_k = torch.ones((1, cur_pos + 1), dtype=torch.long, device=dev)
-                        with ctx:
-                            h_cur = backbone(
-                                inputs_embeds=h_cur, attention_mask=mask_k, position_ids=pos_k, past_key_values=kv_s, use_cache=True
-                            ).last_hidden_state
-                        cur_pos += 1
+                # Always run K CODI latent steps on the student (both tool calls and prose)
+                for _ in range(K):
+                    pos_k = torch.tensor([[cur_pos]], device=dev)
+                    mask_k = torch.ones((1, cur_pos + 1), dtype=torch.long, device=dev)
+                    with ctx:
+                        h_cur = backbone(
+                            inputs_embeds=h_cur, attention_mask=mask_k, position_ids=pos_k, past_key_values=kv_s, use_cache=True
+                        ).last_hidden_state
+                    cur_pos += 1
                 h_stu_anchor = h_cur[:, 0, :]
 
                 comp_ids = torch.tensor([s[u_len:]], device=dev)
@@ -944,15 +944,15 @@ def train_lora(cfg: TrainConfig) -> Path:
                 h_cur = hs_u[:, -1:, :]
                 del hs_u
                 cur_pos = Lp + u_len
-                if cinfo is not None:
-                    for _ in range(K):
-                        pos_k = torch.tensor([[cur_pos]], device=dev)
-                        mask_k = torch.ones((1, cur_pos + 1), dtype=torch.long, device=dev)
-                        with ctx:
-                            h_cur = backbone(
-                                inputs_embeds=h_cur, attention_mask=mask_k, position_ids=pos_k, past_key_values=kv_s, use_cache=True
-                            ).last_hidden_state
-                        cur_pos += 1
+                # Always run K CODI latent steps on the student (both tool calls and prose)
+                for _ in range(K):
+                    pos_k = torch.tensor([[cur_pos]], device=dev)
+                    mask_k = torch.ones((1, cur_pos + 1), dtype=torch.long, device=dev)
+                    with ctx:
+                        h_cur = backbone(
+                            inputs_embeds=h_cur, attention_mask=mask_k, position_ids=pos_k, past_key_values=kv_s, use_cache=True
+                        ).last_hidden_state
+                    cur_pos += 1
                 h_stu_anchor = h_cur[:, 0, :]
 
                 comp_ids = torch.tensor([s[u_len:]], device=dev)

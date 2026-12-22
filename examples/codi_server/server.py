@@ -411,6 +411,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--no-auth", action="store_true", help="Disable API key authentication")
     ap.add_argument("--no-trie", action="store_true", help="Disable lossless Trie speculative decoding")
+    ap.add_argument("--codi-k", type=int, default=None, help="Override CODI latent steps K (default: model header)")
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -429,6 +430,7 @@ def main(argv: list[str] | None = None) -> int:
         threads=args.threads,
         max_slots=args.max_slots,
         enable_trie=not args.no_trie,
+        codi_k_override=args.codi_k,
         mock=args.mock,
     )
     metrics = PrometheusMetrics()
