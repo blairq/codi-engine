@@ -17,6 +17,7 @@ Este documento reúne los próximos upgrades planificados para `codi-engine`, to
 | **5. Pre-acondicionado Fisher-LDA en `W1`** | `codi_train.py router` (absorbido en `W1`) | **`0.00 ms`** | Descarta ruido intra-clase dentro de `W1` offline (mismo truco sin costo que $Q_{\mathrm{res}}$) | **P1** |
 | **6. Ruteo por Intención + Estado Filtrado** | `codi_runtime`, `codi_server` | **`-5×` a `-10×` prefill** | Rutea sobre la orden limpia y luego inyecta solo el sub-estado relevante a la rama | **P1** |
 | **7. Pérdida Auxiliar CDNV ($\mathcal{F}_{\mathrm{link}}$)** | `tools/train/train_toolpack.py` | **`0.00 ms`** | Colapsa varianza intra-clase ($\sigma^2_c \to 0$) durante el loop CODI de $K$ pasos | **P2** |
+| **8. GPU Remota en `codi-studio` (Google Colab / Cloud)** | `examples/codi_studio/`, `colab_worker.ipynb` | **Entrenamiento offline** | Entrena `.toolpack` / `prepare-base` en GPUs baratas de Colab (T4/L4/A100) desde cualquier PC sin GPU | **P1** |
 
 ---
 
@@ -97,3 +98,19 @@ Interpretando el loop CODI de $K$ pasos como una trayectoria de control óptimo 
 $$\mathcal{L}_{\mathrm{total}} = \mathcal{L}_{\mathrm{CE}}(\text{tool\_call} \mid z_K) + \lambda \cdot \mathrm{CDNV}_{\mathrm{diff}}(z_{K-1})$$
 
 Al entrenar pasos latentes CODI o adaptadores de entrada compartidos, sumar el CDNV diferenciable hace que el propio backprop aprenda a colapsar la varianza de ruido intra-clase ($\sigma^2_c \to 0$) y abrir el margen entre ramas ($\|\mu_i - \mu_j\| \uparrow$) antes de llegar al router.
+
+---
+
+## 5. Conexión de `codi-studio` a GPUs Remotas (Google Colab / RunPod / Vast.ai)
+
+Como `codi-engine` corre inferencia y auditoría CDNV nativamente en cualquier máquina solo-CPU, el único paso que realmente aprovecha una GPU es el backprop LoRA (`prepare-base` y entrenamiento de `.toolpack`). Hay dos modos complementarios para usar GPUs baratas de Google Colab (T4 / L4 / A100) desde tu `codi-studio` local:
+
+### 5A. Recomendado: Worker Remoto en Vivo (`colab_worker.ipynb` + Túnel HTTPS)
+1. **Plantilla de 1 clic (`examples/codi_studio/colab_worker.ipynb`):** botón *"Abrir en Google Colab"* directo dentro de `codi-studio`.
+2. **Worker efímero autenticado:** al correr la única celda del notebook en Colab, levanta un mini servidor HTTP+SSE (`colab_worker.py`) protegido con un **Bearer token de un solo uso** y lo expone con un túnel HTTPS gratuito sin registro (ej. `cloudflared tunnel --url http://127.0.0.1:8765`, o Tailscale/ngrok opcional).
+3. **Delegación transparente desde el Studio local:** pegás la URL del túnel + Token en el Paso 1 / Paso 5 de `codi-studio`. Todo lo liviano (editor de tools, CSV, corpus, CDNV en CPU local, servidor de prueba) sigue en tu PC; al apretar **Entrenar**, `codi-studio` sube solo el JSONL de la rama (`~1–5 MiB`), recibe las barras de progreso `@@TP` en vivo por SSE en tu consola local, y **descarga cada `.toolpack` (`~14–26 MiB`) y `.codirouter` (`~2.5 MiB`) apenas termina** (si Colab corta la sesión, no perdés las ramas ya terminadas).
+4. **Agnóstico del proveedor:** el mismo worker sirve exactamente igual para Google Colab, RunPod, Vast.ai, Kaggle o una PC con GPU en tu red local.
+
+### 5B. Alternativa Sin Túneles: Exportar `.ipynb` + Bundle `.zip`
+Para redes con firewalls corporativos estrictos, `codi-studio` exporta un `studio_bundle.zip` (con `specs/`, `split/*.jsonl` y un `train_in_colab.ipynb` pre-configurado). Lo subís a Colab, corrés **Ejecutar todo** (con backup opcional en Google Drive) e importás el `toolpacks.zip` resultante directo en el Paso 6 del Studio para evaluar, levantar `codi-server` y publicar en Hugging Face Hub.
+
