@@ -2203,6 +2203,160 @@ def make_handler(app: StudioApp, api_token: str = ""):
                     self._send_json(res, 200 if res.get("ok") else 400)
                     return
 
+                if path == "/api/eval/assist":
+                    body = self._read_json_body()
+                    lang = str(body.get("language") or "es").strip()
+                    api_base = str(body.get("api_base") or "").strip().rstrip("/")
+                    model = str(body.get("model") or "").strip()
+                    api_key = str(body.get("api_key") or os.environ.get("CODI_TEACHER_API_KEY") or "").strip()
+                    cur_params = body.get("current_params") or {}
+
+                    ev = app._read_json(app.workdir / "eval_report.json")
+                    if not ev:
+                        self._send_json({"error": "No hay eval_report.json todavía. Corré la evaluación primero."}, 400)
+                        return
+                    cdnv = app._read_json(app.workdir / "cdnv_report.json") or {}
+                    split = app._read_json(app.workdir / "split" / "split_summary.json") or {}
+                    ts = app._read_json(app.workdir / "specs" / "tree_spec.json") or {}
+                    st_app = app.load_state()
+
+                    def _parse_ratio(val: Any) -> float | None:
+                        m = re.match(r"^\s*(\d+)\s*/\s*(\d+)", str(val or ""))
+                        if not m or int(m.group(2)) == 0:
+                            return None
+                        return int(m.group(1)) / int(m.group(2))
+
+                    # Build rich deterministic CODI-expert heuristic diagnosis as baseline/fallback
+                    branches_ev = ev.get("branches") or {}
+                    branch_advice: list[dict[str, Any]] = []
+                    quick_apply: dict[str, Any] = {}
+                    cur_per_tool = int(cur_params.get("per_tool") or 30)
+                    cur_prose = int(cur_params.get("prose_count") or 120)
+                    cur_epochs = float(cur_params.get("epochs") or 4)
+                    cur_rank = int(cur_params.get("lora_r") or 16)
+                    cur_lr = str(cur_params.get("lr") or "3e-4")
+                    base_model = str(st_app.get("base_model") or "Qwen/Qwen3.5-4B")
+
+                    worst_cdnv = (cdnv.get("worst_pairs") or [])[:5]
+                    for b_name, bm in branches_ev.items():
+                        r_acc = _parse_ratio(bm.get("route"))
+                        f_acc = _parse_ratio(bm.get("fn_name"))
+                        e_acc = _parse_ratio(bm.get("fn_exact"))
+                        n_tools = len((((ts.get("branches") or {}).get(b_name) or {}).get("tools")) or [])
+                        recs: list[dict[str, Any]] = []
+                        if b_name in ("prose", "prosa"):
+                            if r_acc is not None and r_acc < 0.90:
+                                new_p = max(cur_prose + 80, 160)
+                                quick_apply["prose_count"] = new_p
+                                recs.append({"step": 3, "param": "prose_count", "from": str(cur_prose), "to": str(new_p), "why": "Más ejemplos negativos de prosa reducen falsos disparos de tools."})
+                                branch_advice.append({"branch": b_name, "bottleneck": "prose", "diagnosis": f"Prosa ruteada a {r_acc*100:.0f}% (falsos positivos hacia tools).", "recommended_changes": recs})
+                            else:
+                                branch_advice.append({"branch": b_name, "bottleneck": "ok", "diagnosis": f"Prosa saludable ({bm.get('route')}).", "recommended_changes": []})
+                            continue
+
+                        if r_acc is not None and r_acc < 0.88:
+                            bn_type = "routing"
+                            diag = f"Routing bajo ({bm.get('route')} = {r_acc*100:.0f}%): el router confunde esta rama con otra."
+                            recs.append({"step": 4, "param": "CDNV Rewrite", "from": "actual", "to": "Reescribir descripciones", "why": "Usá '⚡ Reescribir descripciones y Re-probar CDNV' en Paso 4 o agrupá las ramas que colisionan bajo un sub-router en Paso 2."})
+                            recs.append({"step": 3, "param": "per_tool", "from": str(cur_per_tool), "to": str(max(cur_per_tool + 15, 40)), "why": "Más diversidad de prompts mejora la calibración del MlpRouterTree."})
+                            quick_apply["per_tool"] = max(int(quick_apply.get("per_tool") or cur_per_tool), cur_per_tool + 15, 40)
+                        elif f_acc is not None and f_acc < 0.80:
+                            bn_type = "fn_name"
+                            diag = f"Rutea bien ({bm.get('route')}) pero falla eligiendo la tool ({bm.get('fn_name')} = {f_acc*100:.0f}%): el LoRA de esta rama está sub-entrenado o tiene demasiadas tools parecidas."
+                            new_ep = max(int(cur_epochs) + 2, 5)
+                            new_pt = max(cur_per_tool + 20, 45)
+                            quick_apply["epochs"] = max(int(quick_apply.get("epochs") or 0), new_ep)
+                            quick_apply["per_tool"] = max(int(quick_apply.get("per_tool") or 0), new_pt)
+                            recs.append({"step": 5, "param": "epochs", "from": str(cur_epochs), "to": str(new_ep), "why": "Más épocas permiten al adaptador LoRA memorizar los límites entre tools de la rama."})
+                            recs.append({"step": 3, "param": "per_tool", "from": str(cur_per_tool), "to": str(new_pt), "why": "Generar más ejemplos por tool (ideal con Teacher LLM en vez de plantilla offline)."})
+                            if cur_rank < 32:
+                                quick_apply["lora_r"] = 32
+                                recs.append({"step": 5, "param": "lora_r", "from": str(cur_rank), "to": "32", "why": "Subir rank LoRA da más capacidad a esta rama."})
+                            if n_tools > 5:
+                                recs.append({"step": 2, "param": "split_branch", "from": f"{n_tools} tools", "to": "2 ramas (<=5 tools)", "why": "Ramas con >5 tools degradan FnName; dividila bajo un sub-router."})
+                        elif e_acc is not None and f_acc is not None and e_acc < f_acc - 0.10:
+                            bn_type = "parameters"
+                            diag = f"Elige bien la función ({bm.get('fn_name')}) pero falla en los parámetros ({bm.get('fn_exact')})."
+                            quick_apply["lr"] = "2e-4"
+                            quick_apply["per_tool"] = max(int(quick_apply.get("per_tool") or 0), cur_per_tool + 15, 40)
+                            recs.append({"step": 2, "param": "param_descriptions/enum", "from": "libres", "to": "más específicos + enum", "why": "Aclarar tipos, enums y formatos esperados en el Paso 2 mejora extracción exacta."})
+                            recs.append({"step": 5, "param": "lr", "from": cur_lr, "to": "2e-4", "why": "Learning rate más suave reduce ruido en valores de argumentos."})
+                        else:
+                            bn_type = "ok"
+                            diag = f"Rama sólida (Route {bm.get('route')}, FnName {bm.get('fn_name')}, FnExact {bm.get('fn_exact')})."
+                        branch_advice.append({"branch": b_name, "bottleneck": bn_type, "diagnosis": diag, "recommended_changes": recs})
+
+                    overall = (
+                        f"Modelo base: {base_model}. Totales: Route={ev.get('totals', {}).get('route', '—')}, "
+                        f"FnName={ev.get('totals', {}).get('fn_name', '—')}, FnExact={ev.get('totals', {}).get('fn_exact', '—')}."
+                    )
+                    if "0.8B" in base_model:
+                        overall += " Nota: Qwen3.5-0.8B es ultra rápido pero tiene techo bajo en argumentos complejos; para producción considerá Qwen3.5-4B en Paso 1."
+
+                    heur_out: dict[str, Any] = {
+                        "source": "heuristic",
+                        "overall_diagnosis": overall,
+                        "branch_advice": branch_advice,
+                        "quick_apply": quick_apply,
+                    }
+
+                    if api_base and model:
+                        try:
+                            sys_prompt = (
+                                "You are a principal ML engineer specialized in codi-engine (modular Tool Trees: frozen W4 .bacodi base + "
+                                "class-0 prose without LoRA + N-level W4 MlpRouterTree + per-branch LoRA .toolpacks trained with CODI latents).\n"
+                                "Analyze the user's hold-out evaluation metrics, CDNV report, split counts, and current hyperparameters. "
+                                "Map each metric failure to the EXACT codi-engine lever:\n"
+                                "- Low Route (<90%): CDNV overlap -> rewrite descriptions in Step 4, group colliding branches under a 'parent' sub-router in Step 2, or increase per_tool / router_cal_per_branch in Step 3.\n"
+                                "- Good Route (>=90%) but low FnName (<80%): LoRA underfitting or crowded branch -> increase epochs (4-6), lora_r (16->32), per_tool (40-60 with Teacher LLM instead of offline templates), or split branches with >5 tools.\n"
+                                "- Good FnName but low FnExact: argument extraction errors -> sharpen parameter descriptions/enums in Step 2, lower lr (3e-4->2e-4), increase per_tool & missing_per_tool.\n"
+                                "- Low Prose accuracy: false tool triggers -> increase prose_count (120-250) in Step 3, or use --no-prose if tool-only.\n"
+                                "- Base model 0.8B with low FnExact despite good routing -> recommend upgrading to Qwen/Qwen3.5-4B in Step 1.\n"
+                                "Respond in " + ("Spanish" if lang == "es" else "English") + " as ONLY valid JSON with exact keys:\n"
+                                '{"overall_diagnosis":"...",'
+                                '"branch_advice":[{"branch":"...","bottleneck":"routing|fn_name|parameters|prose|ok","diagnosis":"...","recommended_changes":[{"step":3,"param":"per_tool","from":"15","to":"45","why":"..."}]}],'
+                                '"quick_apply":{"per_tool":45,"prose_count":150,"epochs":4,"lora_r":16,"lr":"2e-4"}}'
+                            )
+                            user_ctx = json.dumps({
+                                "base_model": base_model,
+                                "current_params": cur_params,
+                                "eval_totals": ev.get("totals"),
+                                "eval_branches": branches_ev,
+                                "cdnv_summary": cdnv.get("summary"),
+                                "cdnv_worst_pairs": worst_cdnv,
+                                "split_counts": split.get("counts"),
+                                "tree_branches": {k: {"parent": v.get("parent", ""), "n_tools": len(v.get("tools") or [])} for k, v in (ts.get("branches") or {}).items()},
+                            }, ensure_ascii=False)
+                            payload = json.dumps({
+                                "model": model,
+                                "messages": [
+                                    {"role": "system", "content": sys_prompt},
+                                    {"role": "user", "content": user_ctx},
+                                ],
+                                "temperature": 0.15,
+                                "max_tokens": 1400,
+                            }).encode("utf-8")
+                            hdrs = {"Content-Type": "application/json"}
+                            if api_key:
+                                hdrs["Authorization"] = f"Bearer {api_key}"
+                            req = urllib.request.Request(f"{api_base}/chat/completions", data=payload, headers=hdrs, method="POST")
+                            with urllib.request.urlopen(req, timeout=45) as r:
+                                raw = json.loads(r.read().decode("utf-8", errors="replace"))
+                            txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                            txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
+                            m = re.search(r"\{[\s\S]*\}", txt)
+                            if m:
+                                parsed_ev = json.loads(m.group(0))
+                                if parsed_ev.get("overall_diagnosis"):
+                                    parsed_ev["source"] = f"teacher:{model}"
+                                    self._send_json(parsed_ev)
+                                    return
+                        except Exception as exc:
+                            heur_out["teacher_note"] = f"Teacher no disponible ({exc}); diagnóstico experto local:"
+
+                    self._send_json(heur_out)
+                    return
+
                 if path == "/api/tools/assist-tree":
                     body = self._read_json_body()
                     user_prompt = str(body.get("prompt") or "").strip()

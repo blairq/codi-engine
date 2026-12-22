@@ -3284,6 +3284,17 @@ function renderEval(rep) {
     return;
   }
   const t = rep.totals;
+  const brs = rep.branches || {};
+  const bRows = Object.entries(brs).map(([b, m]) => `
+    <tr>
+      <td class="mono">${esc(b)}</td>
+      <td class="mono">${esc(m.route || "—")}</td>
+      <td class="mono">${esc(m.fn_name || "—")}</td>
+      <td class="mono">${esc(m.fn_exact || "—")}</td>
+      <td class="mono">${m.ttft_ms ?? "—"} ms</td>
+      <td class="mono">${m.decode_tps ?? "—"}</td>
+    </tr>
+  `).join("");
   el.innerHTML = `
     <div class="kpi-strip" style="margin-bottom:12px;">
       <div class="kpi-cell"><div class="kpi-label">Route</div><div class="kpi-val ok" style="font-size:15px;">${esc(t.route || "—")}</div></div>
@@ -3291,7 +3302,97 @@ function renderEval(rep) {
       <div class="kpi-cell"><div class="kpi-label">FnExact</div><div class="kpi-val" style="font-size:15px;">${esc(t.fn_exact || "—")}</div></div>
       <div class="kpi-cell"><div class="kpi-label">Decode</div><div class="kpi-val" style="font-size:15px;">${t.decode_tps || "—"} tok/s</div></div>
     </div>
+    ${bRows ? `
+      <table class="data-table" style="margin-bottom:12px;">
+        <thead><tr><th>Rama</th><th>Route</th><th>FnName</th><th>FnExact</th><th>TTFT</th><th>tok/s</th></tr></thead>
+        <tbody>${bRows}</tbody>
+      </table>` : ""}
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+      <button type="button" class="btn btn-primary btn-sm" id="btn-s6-assist" onclick="runEvalAssistant()">✨ Analizar resultados y sugerir mejoras</button>
+    </div>
+    <div id="s6-eval-assist-box" style="display:none;padding:12px 14px;border-radius:8px;background:var(--bg,#0b1017);border:1px solid rgba(56,189,248,0.35);font-size:12.5px;"></div>
   `;
+}
+
+async function runEvalAssistant() {
+  const box = document.getElementById("s6-eval-assist-box");
+  const btn = document.getElementById("btn-s6-assist");
+  if (!box) return;
+  if (btn) btn.disabled = true;
+  box.style.display = "block";
+  box.innerHTML = `<span class="chip warn">Analizando...</span> Revisando métricas de evaluación, CDNV y parámetros actuales...`;
+  try {
+    const res = await api("/api/eval/assist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        language: state.lang,
+        api_base: document.getElementById("c-api-base").value.trim(),
+        model: document.getElementById("c-model").value.trim(),
+        api_key: document.getElementById("c-api-key").value,
+        current_params: {
+          per_tool: Number(document.getElementById("c-per-tool").value),
+          prose_count: Number(document.getElementById("c-prose").value),
+          epochs: Number(document.getElementById("t-epochs").value),
+          lora_r: Number(document.getElementById("t-rank").value),
+          lr: document.getElementById("t-lr").value.trim()
+        }
+      })
+    });
+    state._lastEvalQuickApply = res.quick_apply || {};
+    const note = res.teacher_note ? `<div style="color:#f59e0b;margin-bottom:6px;font-size:11.5px;">${esc(res.teacher_note)}</div>` : "";
+    const cards = (res.branch_advice || []).map(ba => {
+      const bCls = ba.bottleneck === "ok" ? "ok" : (ba.bottleneck === "routing" || ba.bottleneck === "fn_name" ? "err" : "warn");
+      const recs = (ba.recommended_changes || []).map(rc => `
+        <li style="margin:4px 0;">
+          <span class="chip" style="font-size:10px;padding:1px 5px;">Paso ${esc(rc.step)}</span>
+          <strong class="mono">${esc(rc.param)}</strong>: <span class="mono" style="color:var(--muted);">${esc(rc.from)}</span> → <strong class="mono" style="color:#34d399;">${esc(rc.to)}</strong>
+          <span style="color:var(--text-2);"> — ${esc(rc.why)}</span>
+        </li>`).join("");
+      return `
+        <div style="padding:8px 10px;border-radius:6px;background:rgba(15,23,42,0.65);border:1px solid var(--border);margin-top:8px;">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+            <strong class="mono">${esc(ba.branch)}</strong>
+            <span class="chip ${bCls}" style="font-size:10px;padding:1px 6px;">${esc(ba.bottleneck)}</span>
+          </div>
+          <div style="color:var(--text-2);font-size:12px;">${esc(ba.diagnosis)}</div>
+          ${recs ? `<ul style="margin:6px 0 0 16px;padding:0;font-size:12px;">${recs}</ul>` : ""}
+        </div>`;
+    }).join("");
+
+    const qa = res.quick_apply || {};
+    const hasQa = Object.keys(qa).length > 0;
+    const qaSummary = Object.entries(qa).map(([k, v]) => `${k}=${v}`).join(" · ");
+    box.innerHTML = `
+      ${note}
+      <div style="margin-bottom:8px;">
+        <span class="chip ok">${esc(res.source || "assistant")}</span>
+        <strong style="margin-left:6px;">Diagnóstico general</strong>
+        <div style="margin-top:4px;color:var(--text-1);">${esc(res.overall_diagnosis || "")}</div>
+      </div>
+      ${cards}
+      ${hasQa ? `
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span class="mono" style="font-size:11.5px;color:#34d399;">Ajustes listos: ${esc(qaSummary)}</span>
+          <button type="button" class="btn btn-success btn-sm" onclick="applyEvalQuickParams()">✓ Aplicar parámetros sugeridos (Pasos 3 y 5)</button>
+        </div>` : ""}
+    `;
+  } catch (e) {
+    box.innerHTML = `<span class="chip err">Error</span> ${esc(e.message)}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function applyEvalQuickParams() {
+  const qa = state._lastEvalQuickApply || {};
+  const applied = [];
+  if (qa.per_tool) { document.getElementById("c-per-tool").value = qa.per_tool; applied.push(`per_tool=${qa.per_tool}`); }
+  if (qa.prose_count) { document.getElementById("c-prose").value = qa.prose_count; applied.push(`prose_count=${qa.prose_count}`); }
+  if (qa.epochs) { document.getElementById("t-epochs").value = qa.epochs; applied.push(`epochs=${qa.epochs}`); }
+  if (qa.lora_r) { document.getElementById("t-rank").value = String(qa.lora_r); applied.push(`lora_r=${qa.lora_r}`); }
+  if (qa.lr) { document.getElementById("t-lr").value = String(qa.lr); applied.push(`lr=${qa.lr}`); }
+  showToast(applied.length ? `Parámetros aplicados: ${applied.join(", ")}` : "Sin cambios para aplicar", "ok");
 }
 
 function renderServerStatus(st) {
