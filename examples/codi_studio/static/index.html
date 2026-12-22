@@ -1044,19 +1044,35 @@
             </button>
           </div>
 
-          <div id="c-llm-fields" class="field-grid" style="display:none;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border);">
-            <div class="field">
-              <label>API Base URL (OpenAI-compatible)</label>
-              <input type="text" id="c-api-base" class="mono" value="http://127.0.0.1:8080/v1" />
+          <div id="c-llm-fields" style="display:none;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border);">
+            <div class="field-grid" style="margin-bottom:10px;">
+              <div class="field">
+                <label>Teacher Preset (Local GPU / API)</label>
+                <select id="c-teacher-preset" class="mono" onchange="applyTeacherPreset(this.value)">
+                  <option value="">Custom OpenAI-compatible endpoint</option>
+                  <option value="qwen3_30b_a3b">Qwen/Qwen3-30B-A3B (vLLM · >= 32-60 GB VRAM)</option>
+                  <option value="qwen3_32b">Qwen/Qwen3-32B (vLLM · >= 34-64 GB VRAM)</option>
+                  <option value="gemma3_27b">google/gemma-3-27b-it (vLLM · >= 54 GB VRAM)</option>
+                  <option value="idiotsavant_35b">BlairQ/qwen4-35b-a3b-idiotsavant_sm_86 (vllm-idiotsavant · 48-96 GB GPU)</option>
+                  <option value="idiotsavant_27b">BlairQ/qwen3.8_27b_idiotSavant_sm_86 (vllm-idiotsavant · 48-96 GB GPU)</option>
+                  <option value="gemini_flash">gemini-2.5-flash (External API)</option>
+                  <option value="gpt4o_mini">gpt-4o-mini (External API)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>API Base URL (OpenAI-compatible)</label>
+                <input type="text" id="c-api-base" class="mono" value="http://127.0.0.1:8000/v1" />
+              </div>
+              <div class="field">
+                <label>Teacher Model ID</label>
+                <input type="text" id="c-model" class="mono" value="Qwen/Qwen3-30B-A3B" />
+              </div>
+              <div class="field">
+                <label>API Key (oculta en logs)</label>
+                <input type="password" id="c-api-key" class="mono" placeholder="dummy / sk-..." />
+              </div>
             </div>
-            <div class="field">
-              <label>Teacher Model ID</label>
-              <input type="text" id="c-model" class="mono" value="gpt-4o-mini" />
-            </div>
-            <div class="field">
-              <label>API Key (oculta en logs)</label>
-              <input type="password" id="c-api-key" class="mono" placeholder="sk-... / codi-dev-key" />
-            </div>
+            <div id="c-teacher-warn" style="display:none;padding:10px 12px;border-radius:6px;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.38);color:#fcd34d;font-size:12px;line-height:1.45;"></div>
           </div>
 
           <div class="field-grid">
@@ -2187,7 +2203,63 @@ function setCorpusMode(mode) {
   state.corpusMode = mode;
   document.getElementById("c-mode-offline").classList.toggle("active", mode === "offline");
   document.getElementById("c-mode-llm").classList.toggle("active", mode === "llm");
-  document.getElementById("c-llm-fields").style.display = mode === "llm" ? "grid" : "none";
+  document.getElementById("c-llm-fields").style.display = mode === "llm" ? "block" : "none";
+}
+
+function applyTeacherPreset(key) {
+  const presets = {
+    qwen3_30b_a3b: {
+      base: "http://127.0.0.1:8000/v1",
+      model: "Qwen/Qwen3-30B-A3B",
+      warn: "Requiere GPU con >= 32–60 GB VRAM (L4×2, A100 80GB o Blackwell 96GB). Lanzar con: vllm serve Qwen/Qwen3-30B-A3B --port 8000 --max-model-len 4096"
+    },
+    qwen3_32b: {
+      base: "http://127.0.0.1:8000/v1",
+      model: "Qwen/Qwen3-32B",
+      warn: "Requiere GPU con >= 34–64 GB VRAM (A100 80GB o Blackwell 96GB). Lanzar con: vllm serve Qwen/Qwen3-32B --port 8000 --max-model-len 4096"
+    },
+    gemma3_27b: {
+      base: "http://127.0.0.1:8000/v1",
+      model: "google/gemma-3-27b-it",
+      warn: "Requiere GPU con >= 54 GB VRAM (A100 80GB o Blackwell 96GB). Lanzar con: vllm serve google/gemma-3-27b-it --port 8000"
+    },
+    idiotsavant_35b: {
+      base: "http://127.0.0.1:8000/v1",
+      model: "BlairQ/qwen4-35b-a3b-idiotsavant_sm_86",
+      warn: "ALTA VRAM (48–96 GB GPU: 2× RTX 3090 o Blackwell 96GB). Usa el fork github.com/blairq/vllm-idiotsavant (Docker en docker/idiotsavant para Linux/RunPod; en Colab sin Docker requiere instalar desde fuente y verificar compatibilidad sm_86 -> sm_120)."
+    },
+    idiotsavant_27b: {
+      base: "http://127.0.0.1:8000/v1",
+      model: "BlairQ/qwen3.8_27b_idiotSavant_sm_86",
+      warn: "ALTA VRAM (48–96 GB GPU: 2× RTX 3090 o Blackwell 96GB). Usa el fork github.com/blairq/vllm-idiotsavant (Docker en docker/idiotsavant para Linux/RunPod; en Colab sin Docker requiere instalar desde fuente y verificar compatibilidad sm_86 -> sm_120)."
+    },
+    gemini_flash: {
+      base: "https://generativelanguage.googleapis.com/v1beta/openai",
+      model: "gemini-2.5-flash",
+      warn: ""
+    },
+    gpt4o_mini: {
+      base: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      warn: ""
+    }
+  };
+  const p = presets[key];
+  const wEl = document.getElementById("c-teacher-warn");
+  if (!p) {
+    wEl.style.display = "none";
+    wEl.textContent = "";
+    return;
+  }
+  document.getElementById("c-api-base").value = p.base;
+  document.getElementById("c-model").value = p.model;
+  if (p.warn) {
+    wEl.textContent = p.warn;
+    wEl.style.display = "block";
+  } else {
+    wEl.style.display = "none";
+    wEl.textContent = "";
+  }
 }
 
 function renderCorpusChart(summary) {
