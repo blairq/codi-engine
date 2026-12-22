@@ -1,0 +1,19 @@
+{
+  "branches": {
+    "audio": {
+      "parent": "",
+      "description": "Audio channel volume and mute controls",
+      "tools": ["audio_set", "audio_mute"]
+    },
+    "calendar": {
+      "parent": "",
+      "description": "Calendar event creation and lookup",
+      "tools": ["calendar_add", "calendar_list"]
+    },
+    "escalate": {
+      "parent": "",
+      "description": "Escalate complex or out-of-scope requests",
+      "tools": ["escalate"]
+    }
+  }
+}

@@ -1,8 +1,34 @@
 # Guía de Entrenamiento e Instrumentación del Tool Tree
 
-> Idioma: **Español** | [English Version](../../en/tools/train.md) | [Documentación Completa (ES)](../README.md) | [Arquitectura (EN)](../../en/architecture.md) | [Hugging Face Hub (EN)](../../en/huggingface-hub.md)
+> Idioma: **Español** | [English Version](../../en/tools/train.md) | [Guía de Corpus y CDNV](corpus.md) | [Documentación Completa (ES)](../README.md) | [Arquitectura (EN)](../../en/architecture.md) | [Hugging Face Hub (EN)](../../en/huggingface-hub.md)
 
-Esta guía explica paso a paso cómo estructurar el corpus JSONL, diseñar e instrumentar un **Tool Tree jerárquico** (1..4 niveles), entrenar adaptadores modulares **`.toolpack`** (`CODITP01`), calibrar routers **`MlpRouterTree`** (`CODIRT01`), recalibrar localmente una sub-rama sin tocar el resto del árbol y publicar releases versionados en Hugging Face Hub mediante [`tools/train/codi_train.py`](../../../tools/train/codi_train.py).
+Esta guía explica paso a paso cómo estructurar el corpus JSONL, diseñar e instrumentar un **Tool Tree jerárquico** (1..4 niveles), auditar la separación entre ramas, entrenar adaptadores modulares **`.toolpack`** (`CODITP01`), calibrar routers **`MlpRouterTree`** (`CODIRT01`), recalibrar localmente una sub-rama sin tocar el resto del árbol y publicar releases versionados en Hugging Face Hub mediante [`tools/train/codi_train.py`](../../../tools/train/codi_train.py).
+
+Para generar corpus desde `tools_schema.json`, deduplicar por n-gramas / Jaccard, particionar sin data leakage (`split-tree`) y auditar choques con CDNV direccional (`cdnv`), consultá la **[Guía de Corpus y CDNV](corpus.md)** y el ejemplo ejecutable en CPU en [`examples/train_minimal/`](../../../examples/train_minimal/).
+
+---
+
+## Workflow Completo del Tool Tree
+
+```mermaid
+flowchart LR
+    SCHEMA["tools_schema.json"]
+    GEN["gen_corpus.py (generar + dedup)"]
+    SPLIT["codi_train.py split-tree (0 leakage)"]
+    CDNV["codi_train.py cdnv (auditar choques)"]
+    FIX["Ajustar frases o tree_spec.json"]
+    PB["prepare-base (.bacodi)"]
+    TP["toolpack (LoRA por rama)"]
+    RT["router (router_cal.jsonl)"]
+    EVAL["eval_tooltree_detailed.py"]
+    HUB["manifest / publish-hf"]
+
+    SCHEMA --> GEN --> SPLIT --> CDNV
+    CDNV -. "CDNV_dir >= 0.15 (iterar pre-GPU)" .-> FIX -. "re-particionar y medir" .-> SPLIT
+    CDNV -- "bien separadas" --> PB --> TP --> RT --> EVAL --> HUB
+```
+
+> **Iterá antes de entrenar en GPU con `cdnv`:** antes de gastar tiempo de GPU entrenando `.toolpack`s, corré `codi_train.py cdnv` sobre los latentes $z_{K-1}$ del modelo base congelado para detectar ramas o herramientas que se pisan ($\mathrm{CDNV}_{\mathrm{dir}} \ge 0.15$). Iterá el bucle `cdnv -> ajustar frases o tree_spec.json -> split-tree -> cdnv` hasta lograr una separación limpia.
 
 ---
 

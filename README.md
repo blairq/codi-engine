@@ -100,6 +100,8 @@ python3 examples/codi_cli.py \
 | **[Architecture Deep-Dive](docs/en/architecture.md)** | EN | CODI `K`-step latent loop, Hadamard `Q_res` invariance, 1..4-level Tool Tree, `.bacodi` / `.toolpack` / `.codirouter` formats, Level 2 Concurrency |
 | **[Benchmarks](docs/en/benchmarks.md)** | EN | Full real-world numbers: Tool Tree, CODI `K` sweep, RTX 3090, M1 Pro Metal 3.0, Ryzen 9 7950X AVX-512, ThinkPad 4750U AVX2/Vega 6, Level 2 batching |
 | **[Hugging Face Hub Publishing](docs/en/huggingface-hub.md)** | EN | Single-repo Model Card, `codi-manifest.json` (~2 KB pre-flight check), Git LFS + native tags (`v1.x.y` & `tp/<branch>-vN`) |
+| **[Tool Tree Corpus & CDNV Guide (EN)](docs/en/tools/corpus.md)** | EN | `tools_schema.json`, `gen_corpus.py` (teacher LLM or `--offline-template`), Jaccard dedup, `split-tree` (0 leakage), directional CDNV audit |
+| **[Guía de Corpus y CDNV (ES)](docs/es/tools/corpus.md)** | ES | Generación y deduplicación de corpus, particionado `split-tree` sin data leakage y auditoría CDNV direccional antes de entrenar |
 | **[Tool Tree Training Guide (EN)](docs/en/tools/train.md)** | EN | JSONL corpus format, tree design (Prose / Derivation / Leaf clarification), profiles, `codi_train.py`, local sub-branch recalibration |
 | **[Guía de Entrenamiento Tool Tree (ES)](docs/es/tools/train.md)** | ES | Guía completa en español para diseñar, entrenar, recalibrar y publicar árboles `.toolpack` + `.codirouter` |
 | **[Tool Tree Design Spec](docs/diseno-tool-tree-codi.md)** | ES | Low-level executable engineering specification for `CODITP01` & Tool Tree runtime |

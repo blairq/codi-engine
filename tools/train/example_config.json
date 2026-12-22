@@ -83,5 +83,24 @@
     "multi_branch_tau": 0.45,
     "multi_branch_ratio": 0.65,
     "device": "cuda:0"
+  },
+  "split_tree": {
+    "train_jsonl": "./corpus/train.jsonl",
+    "eval_jsonl": "./corpus/eval.jsonl",
+    "tree_spec_json": "./corpus/tree_spec.json",
+    "output_dir": "./corpus/split",
+    "prose_neg_max": 400,
+    "router_cal_per_branch": 100,
+    "missing_param_fn": "falta_dato",
+    "missing_param_max_ratio": 0.15,
+    "seed": 42
+  },
+  "cdnv": {
+    "bacodi_path": "./runs/base-model/base-w4_lm8_g32.bacodi",
+    "data_path": "./corpus/split/router_cal.jsonl",
+    "label_field": "branch",
+    "cdnv_warn": 0.03,
+    "cdnv_high": 0.15,
+    "device": "cuda:0"
   }
 }

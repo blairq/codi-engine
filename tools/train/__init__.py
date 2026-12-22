@@ -1,6 +1,15 @@
 """Generic, domain-agnostic training, .bacodi export, and Tool Tree (.toolpack) suite for codi-engine."""
 from __future__ import annotations
 
+from .corpus_tools import (
+    branch_to_filename,
+    compute_directional_cdnv,
+    deduplicate_by_jaccard,
+    format_cdnv_report,
+    load_tree_spec,
+    run_cdnv_diagnostic,
+    split_corpus_for_tree,
+)
 from .dataset import (
     CorpusExample,
     CorpusStats,
@@ -56,20 +65,27 @@ __all__ = [
     "ToolpackFlags",
     "ToolpackTrainConfig",
     "ToolpackWriter",
+    "branch_to_filename",
     "build_branch_trie_json",
     "compute_base_fingerprint",
+    "compute_directional_cdnv",
+    "deduplicate_by_jaccard",
     "detect_common_prefix",
     "evaluate_router_decision",
     "fit_binary_branch_router",
     "fit_joint_multibranch_router",
+    "format_cdnv_report",
     "format_messages_chatml",
     "inspect_corpus",
     "load_corpus_file",
     "load_splits",
+    "load_tree_spec",
     "normalize_kind",
     "prepare_base_model",
     "rotate_lora_pair_fp64",
     "rotate_vector_q_res_fp64",
+    "run_cdnv_diagnostic",
+    "split_corpus_for_tree",
     "train_router",
     "train_toolpack",
     "update_toolpack_router",

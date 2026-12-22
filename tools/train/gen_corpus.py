@@ -1,0 +1,1328 @@
+#!/usr/bin/env python3
+"""Generic, domain-agnostic JSONL corpus generator for codi-engine Tool Trees.
+
+Generates balanced training/evaluation JSONL corpora from ANY standard OpenAI
+`tools_schema.json` in any language (`es`, `en`, `pt`, etc.) using either:
+  1. An OpenAI-compatible teacher LLM endpoint (`--api-base`, `--api-key`, `--model`), OR
+  2. Deterministic `--offline-template` mode (zero API key required, ideal for tests
+     and instant scaffolding).
+
+Generated categories (all with 0 `<tools>` and 0 default system prompt):
+  - Exact tool calls (`<tool_call>\\n<function=...>\\n<parameter=...>...</parameter>\\n</function>\\n</tool_call><|im_end|>`)
+    with dynamic `Estado: {...}` / `State: {...}` context.
+  - Missing-parameter clarification cases (`--missing-param-fn falta_dato` / `ask_clarification`)
+    tagged with `"tool": "<original_tool>"` so `split-tree` assigns them to the right leaf branch.
+  - Derivation / escalation cases (`--escalate-fn derivar` / `escalate`).
+  - General prose negatives (`kind="prose"`, `branch="prose"`).
+
+Includes n-gram Jaccard near-duplicate filtering and mandatory linear `@@TP` progress reporting.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.train.corpus_tools import deduplicate_by_jaccard
+from tools.train.dataset import CHATML_IM_END, CHATML_IM_START
+
+
+def _tp(msg: str) -> None:
+    print(f"@@TP {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# OpenAI tools_schema.json loader
+# ---------------------------------------------------------------------------
+
+
+def load_tools_schema(path: str | Path) -> list[dict[str, Any]]:
+    """Load an OpenAI-style `tools_schema.json` into normalized function definitions.
+
+    Accepts:
+      - `[{"type": "function", "function": {"name": ..., "description": ..., "parameters": {...}}}]`
+      - `{"tools": [...]}`
+      - `[{"name": ..., "description": ..., "parameters": {...}}]`
+    """
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Tools schema file not found: {p}")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("tools"), list):
+        raw_list = raw["tools"]
+    elif isinstance(raw, list):
+        raw_list = raw
+    else:
+        raise ValueError("tools_schema.json must be a list of tool definitions or {'tools': [...]}")
+
+    tools: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_list):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid tool entry at index {idx}: expected dict")
+        fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"Tool entry at index {idx} is missing 'name'")
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        required = [str(r) for r in (params.get("required") or []) if str(r) in props]
+        tools.append(
+            {
+                "name": name,
+                "description": str(fn.get("description") or "").strip(),
+                "properties": props,
+                "required": required,
+            }
+        )
+    if not tools:
+        raise ValueError("tools_schema.json contains no tool definitions")
+    return tools
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+
+
+def format_tool_call(fn_name: str, params: dict[str, Any]) -> str:
+    """Format a deterministic `<tool_call>` XML completion ending with `<|im_end|>`."""
+    lines = ["<tool_call>", f"<function={fn_name}>"]
+    for k, v in params.items():
+        if v is None:
+            continue
+        if isinstance(v, bool):
+            val_str = "true" if v else "false"
+        elif isinstance(v, (dict, list)):
+            val_str = json.dumps(v, ensure_ascii=False)
+        else:
+            val_str = str(v)
+        lines.append(f"<parameter={k}>{val_str}</parameter>")
+    lines.append("</function>")
+    lines.append(f"</tool_call>{CHATML_IM_END}")
+    return "\n".join(lines)
+
+
+def _state_label(language: str) -> str:
+    lang = (language or "en").strip().lower().split("-")[0]
+    return "Estado" if lang in ("es", "pt") else "State"
+
+
+def format_chatml_prompt(user_message: str, state: Optional[dict[str, Any]], language: str) -> str:
+    """Build a clean ChatML user prompt (0 `<tools>`, 0 default system prompt)."""
+    if state:
+        prefix = f"{_state_label(language)}: {json.dumps(state, ensure_ascii=False)}\n"
+    else:
+        prefix = ""
+    return f"{CHATML_IM_START}user\n{prefix}{user_message.strip()}{CHATML_IM_END}\n{CHATML_IM_START}assistant\n"
+
+
+# ---------------------------------------------------------------------------
+# Schema-driven synthetic value & state generator (100% domain-agnostic)
+# ---------------------------------------------------------------------------
+
+_STRING_POOLS: dict[str, dict[str, list[str]]] = {
+    "en": {
+        "title": [
+            "Design review",
+            "Architecture sync",
+            "Sprint planning",
+            "Budget check-in",
+            "Quarterly roadmap",
+            "Onboarding session",
+            "Release retrospective",
+            "Security audit",
+            "API walkthrough",
+            "Customer demo",
+            "Infra triage",
+            "Weekly standup",
+        ],
+        "date": [
+            "2026-05-01",
+            "2026-05-04",
+            "2026-05-08",
+            "2026-05-12",
+            "2026-05-15",
+            "2026-05-19",
+            "2026-05-22",
+            "tomorrow",
+            "next Monday",
+            "next Thursday",
+            "Friday",
+            "today",
+        ],
+        "time": [
+            "08:30",
+            "09:00",
+            "09:45",
+            "10:15",
+            "11:00",
+            "13:30",
+            "14:00",
+            "15:15",
+            "16:00",
+            "17:30",
+            "18:00",
+            "19:15",
+        ],
+        "channel": ["master", "music", "voice", "alerts", "ambient", "headphones"],
+        "repo": ["api-core", "web-client", "cli-tools", "infra-ops", "docs-site", "worker-svc"],
+        "branch": ["feat/auth", "fix/timeout", "chore/deps", "release/v2", "perf/cache", "docs/guide"],
+        "query": ["open issues", "recent logs", "active alerts", "pending reviews", "build status", "error spike"],
+        "name": ["alpha", "beta", "gamma", "delta", "staging", "canary", "primary", "backup"],
+    },
+    "es": {
+        "title": [
+            "Revisión de diseño",
+            "Sync de arquitectura",
+            "Planificación de sprint",
+            "Control de presupuesto",
+            "Hoja de ruta trimestral",
+            "Sesión de inducción",
+            "Retrospectiva de release",
+            "Auditoría de seguridad",
+            "Recorrido de API",
+            "Demo con cliente",
+            "Triaje de infraestructura",
+            "Daily semanal",
+        ],
+        "date": [
+            "2026-05-01",
+            "2026-05-04",
+            "2026-05-08",
+            "2026-05-12",
+            "2026-05-15",
+            "2026-05-19",
+            "2026-05-22",
+            "mañana",
+            "el lunes",
+            "el próximo jueves",
+            "el viernes",
+            "hoy",
+        ],
+        "time": [
+            "08:30",
+            "09:00",
+            "09:45",
+            "10:15",
+            "11:00",
+            "13:30",
+            "14:00",
+            "15:15",
+            "16:00",
+            "17:30",
+            "18:00",
+            "19:15",
+        ],
+        "channel": ["master", "music", "voice", "alerts", "ambient", "headphones"],
+        "repo": ["api-core", "web-client", "cli-tools", "infra-ops", "docs-site", "worker-svc"],
+        "branch": ["feat/auth", "fix/timeout", "chore/deps", "release/v2", "perf/cache", "docs/guide"],
+        "query": ["incidencias abiertas", "logs recientes", "alertas activas", "revisiones pendientes", "estado de build", "picos de error"],
+        "name": ["alfa", "beta", "gamma", "delta", "staging", "canary", "principal", "respaldo"],
+    },
+    "pt": {
+        "title": [
+            "Revisão de design",
+            "Sync de arquitetura",
+            "Planejamento de sprint",
+            "Revisão de orçamento",
+            "Roadmap trimestral",
+            "Sessão de integração",
+            "Retrospectiva de release",
+            "Auditoria de segurança",
+            "Revisão de API",
+            "Demo para cliente",
+            "Triagem de infra",
+            "Daily semanal",
+        ],
+        "date": [
+            "2026-05-01",
+            "2026-05-04",
+            "2026-05-08",
+            "2026-05-12",
+            "amanhã",
+            "segunda-feira",
+            "próxima quinta",
+            "sexta-feira",
+            "hoje",
+        ],
+        "time": ["08:30", "09:00", "10:15", "11:00", "14:00", "15:30", "16:45", "18:00"],
+        "channel": ["master", "music", "voice", "alerts", "ambient", "headphones"],
+        "repo": ["api-core", "web-client", "cli-tools", "infra-ops", "docs-site", "worker-svc"],
+        "branch": ["feat/auth", "fix/timeout", "chore/deps", "release/v2", "perf/cache", "docs/guide"],
+        "query": ["issues abertas", "logs recentes", "alertas ativos", "revisões pendentes", "status de build"],
+        "name": ["alfa", "beta", "gama", "delta", "staging", "canary", "principal", "reserva"],
+    },
+}
+
+_LANG_TEMPLATES: dict[str, dict[str, Any]] = {
+    "en": {
+        "tool_phrasings": [
+            "Please run {action} with {kv_text}.",
+            "Can you handle {action} using {kv_text}?",
+            "Go ahead and {action}: {kv_text}.",
+            "I need to {action} ({kv_text}).",
+            "Execute {action} right now — {kv_text}.",
+            "Could you take care of {action} for {kv_text}?",
+            "Quick request: {action} with {kv_text}.",
+            "Update via {action} setting {kv_text}.",
+            "Apply {action} now using {kv_text}.",
+            "Perform {action} with parameters {kv_text}.",
+            "Help me {action}: {kv_text}.",
+            "Trigger {action} — details are {kv_text}.",
+            "Switch/configure {action} so that {kv_text}.",
+            "Schedule or apply {action} with {kv_text}.",
+            "Do {action} immediately with {kv_text}.",
+            "Let's {action}, specifically {kv_text}.",
+        ],
+        "missing_phrasings": [
+            "Please {action} with {kv_text}, thanks.",
+            "Can you {action} ({kv_text})?",
+            "I want to {action} right now, using {kv_text}.",
+            "Go ahead and {action} for {kv_text}.",
+            "Could you trigger {action} — {kv_text}?",
+            "Quick task: {action} with {kv_text}.",
+            "Run {action} for me ({kv_text}).",
+            "Help me {action} using {kv_text}.",
+        ],
+        "missing_no_other": [
+            "Please {action} for me.",
+            "Can you run {action} right now?",
+            "I need to {action}.",
+            "Go ahead and trigger {action}.",
+            "Could you handle {action}?",
+            "Help me execute {action}.",
+        ],
+        "missing_question": "Which value should I use for '{param}' in {tool}?",
+        "escalate_prompts": [
+            ("Compare our last three architecture proposals and draft a risk mitigation plan.", "multi_step_analysis"),
+            ("Design a complete disaster-recovery strategy across three cloud regions with cost estimates.", "complex_planning"),
+            ("Audit our microservice dependencies and recommend an incremental migration roadmap.", "deep_reasoning"),
+            ("Write a formal post-mortem summarizing root causes, timeline, and organizational action items.", "long_form_synthesis"),
+            ("Analyze quarterly capacity trends and forecast hardware procurement for next year.", "forecasting_required"),
+            ("Review this compliance checklist and produce an executive summary for legal counsel.", "policy_review"),
+            ("Evaluate trade-offs between event sourcing and CRUD for our billing ledger.", "architecture_tradeoff"),
+            ("Draft a multi-team rollout checklist covering feature flags, canary metrics, and rollback criteria.", "cross_team_plan"),
+            ("Investigate why latency spikes only during end-of-month batch settlements and propose fixes.", "root_cause_investigation"),
+            ("Prepare an RFC comparing zero-trust mesh solutions with latency and operational overhead.", "rfc_authoring"),
+            ("Synthesize customer feedback from support tickets into prioritized product themes.", "qualitative_synthesis"),
+            ("Build a negotiation brief outlining SLA tiers, escalation paths, and renewal terms.", "business_strategy"),
+            ("Design an A/B testing framework with statistical power calculations and guardrail metrics.", "experimental_design"),
+            ("Create a training curriculum for new backend engineers spanning four weeks.", "curriculum_design"),
+            ("Formulate a benchmark methodology to compare three distributed storage engines.", "benchmark_design"),
+            ("Diagnose recurring memory fragmentation across worker pods and outline a profiling plan.", "deep_diagnostics"),
+            ("Draft a vendor evaluation matrix with weighted scoring for observability platforms.", "vendor_evaluation"),
+            ("Propose a data retention and anonymization policy compliant with international standards.", "governance_policy"),
+            ("Refactor this legacy monolith decomposition plan into quarterly deliverables.", "roadmap_decomposition"),
+            ("Explain how to align SLO budgets across product, platform, and incident-response teams.", "org_slo_alignment"),
+        ],
+        "prose_pairs": [
+            ("What is the difference between TCP and UDP?", "TCP is connection-oriented and guarantees ordered, reliable delivery, whereas UDP is connectionless and prioritizes low latency over reliability."),
+            ("Why is the sky blue during a clear day?", "Short blue wavelengths of sunlight scatter more strongly off air molecules in the atmosphere than longer red wavelengths, a process called Rayleigh scattering."),
+            ("Explain what a hash table does in one sentence.", "A hash table maps keys to array buckets via a hash function to provide average O(1) lookup, insertion, and deletion."),
+            ("What is the capital of Japan?", "The capital of Japan is Tokyo."),
+            ("How does binary search achieve logarithmic time complexity?", "Binary search halves the remaining sorted search interval on every comparison, completing in at most log2(N) steps."),
+            ("Give me a concise definition of idempotency in APIs.", "An operation is idempotent if executing it multiple times produces the same final state as executing it once."),
+            ("What does ACID stand for in databases?", "ACID stands for Atomicity, Consistency, Isolation, and Durability."),
+            ("How many bytes are in a kibibyte?", "One kibibyte equals 1,024 bytes."),
+            ("Briefly explain what a deadlock is.", "A deadlock occurs when two or more processes wait indefinitely for resources held by each other."),
+            ("What is the boiling point of water at sea level?", "At standard sea-level atmospheric pressure, water boils at 100 degrees Celsius (212 degrees Fahrenheit)."),
+            ("Why do we use version control systems like Git?", "Version control tracks history, enables parallel branching and collaboration, and lets teams revert safely when bugs appear."),
+            ("What is the difference between concurrency and parallelism?", "Concurrency structures multiple tasks to make progress over overlapping periods, while parallelism executes multiple tasks simultaneously on separate hardware cores."),
+            ("Name three common lossless compression algorithms.", "Common lossless algorithms include DEFLATE (gzip), Zstandard (zstd), and LZMA."),
+            ("What is a foreign key in a relational database?", "A foreign key is a column or set of columns referencing the primary key of another table to enforce referential integrity."),
+            ("Why is HTTPS preferred over plain HTTP?", "HTTPS encrypts traffic with TLS, authenticating the server and preventing eavesdropping or tampering in transit."),
+            ("Explain big-O notation briefly.", "Big-O notation describes an upper bound on how an algorithm's time or memory usage grows as input size increases."),
+            ("What is a unit test?", "A unit test verifies the behavior of a small, isolated piece of code such as a single function or class."),
+            ("How does garbage collection help programmers?", "Garbage collection automatically reclaims heap memory that is no longer reachable, reducing memory leaks and dangling pointers."),
+            ("What is the role of DNS on the internet?", "DNS translates human-readable domain names into IP addresses that network routers use to deliver packets."),
+            ("What makes a prime number special?", "A prime number is an integer greater than 1 whose only positive divisors are 1 and itself."),
+            ("Why do solid-state drives outperform spinning hard disks?", "SSDs use flash memory with no moving mechanical parts, providing much lower seek latency and higher random I/O throughput."),
+            ("What is a RESTful API?", "A RESTful API exposes resources over HTTP using stateless requests and standard verbs such as GET, POST, PUT, and DELETE."),
+            ("How does memoization speed up recursive functions?", "Memoization caches results of previous function calls so repeated subproblems are returned directly instead of recomputed."),
+            ("What is the purpose of an index in SQL?", "An index maintains an auxiliary lookup structure that speeds up queries and joins at the cost of extra storage and write overhead."),
+            ("Explain latency versus throughput.", "Latency measures the time taken to complete a single operation, while throughput measures how many operations finish per unit of time."),
+            ("What is a container image?", "A container image is a lightweight, immutable package bundling an application with its libraries, runtime, and configuration."),
+            ("Why do floating-point numbers sometimes show rounding errors?", "Binary IEEE-754 floating-point cannot represent every base-10 fraction exactly, introducing tiny rounding differences."),
+            ("What is the Fibonacci sequence?", "The Fibonacci sequence starts with 0 and 1, and each subsequent term equals the sum of the two preceding terms."),
+            ("How does a CDN improve website performance?", "A CDN caches static and edge assets on servers geographically close to users, reducing round-trip latency."),
+            ("What is semantic versioning?", "Semantic versioning uses MAJOR.MINOR.PATCH numbers to signal breaking changes, backward-compatible features, and bug fixes."),
+            ("What does CPU cache locality mean?", "Cache locality refers to accessing memory addresses close in time (temporal) or space (spatial) so data stays in fast CPU caches."),
+            ("Why are cryptographic hash functions one-way?", "They are designed to be computationally infeasible to invert, meaning you cannot recover the original input from the digest alone."),
+            ("What is a webhook?", "A webhook is an HTTP callback triggered automatically by an event in one system to notify another system in real time."),
+            ("How do you describe a directed acyclic graph?", "A directed acyclic graph (DAG) is a graph with directed edges and no cycles, commonly used for build pipelines and schedulers."),
+            ("What is rate limiting used for?", "Rate limiting caps the number of requests a client can make in a time window to protect services from overload or abuse."),
+            ("What is the difference between a process and a thread?", "A process has its own isolated memory space, whereas threads within the same process share memory and file descriptors."),
+            ("Explain what JSON is.", "JSON (JavaScript Object Notation) is a lightweight, text-based data interchange format built on key-value objects and ordered arrays."),
+            ("What is the purpose of a load balancer?", "A load balancer distributes incoming client traffic across multiple backend servers to improve availability and throughput."),
+            ("Why do compilers perform dead-code elimination?", "Removing unreachable or unused code shrinks binary size and can unlock further optimization passes."),
+            ("What is a regular expression?", "A regular expression is a concise pattern syntax used to match, extract, or replace structured substrings within text."),
+        ],
+    },
+    "es": {
+        "tool_phrasings": [
+            "Por favor ejecutá {action} con {kv_text}.",
+            "¿Podés hacer {action} usando {kv_text}?",
+            "Dale, aplicá {action}: {kv_text}.",
+            "Necesito {action} ({kv_text}).",
+            "Corré {action} ahora mismo — {kv_text}.",
+            "¿Te encargás de {action} para {kv_text}?",
+            "Pedido rápido: {action} con {kv_text}.",
+            "Actualizá mediante {action} fijando {kv_text}.",
+            "Aplicá {action} ahora usando {kv_text}.",
+            "Realizá {action} con parámetros {kv_text}.",
+            "Ayudame a {action}: {kv_text}.",
+            "Dispará {action}, los datos son {kv_text}.",
+            "Configurá {action} dejando {kv_text}.",
+            "Registrá o aplicá {action} con {kv_text}.",
+            "Hacé {action} de inmediato con {kv_text}.",
+            "Vamos a {action}, puntualmente {kv_text}.",
+        ],
+        "missing_phrasings": [
+            "Por favor {action} con {kv_text}, gracias.",
+            "¿Podés {action} ({kv_text})?",
+            "Quiero {action} ahora mismo usando {kv_text}.",
+            "Dale, ejecutá {action} para {kv_text}.",
+            "¿Podrías disparar {action} — {kv_text}?",
+            "Tarea rápida: {action} con {kv_text}.",
+            "Corré {action} por mí ({kv_text}).",
+            "Ayudame a {action} con {kv_text}.",
+        ],
+        "missing_no_other": [
+            "Por favor ejecutá {action}.",
+            "¿Podés correr {action} ahora?",
+            "Necesito hacer {action}.",
+            "Dale, dispará {action}.",
+            "¿Te encargás de {action}?",
+            "Ayudame a ejecutar {action}.",
+        ],
+        "missing_question": "¿Qué valor querés usar para '{param}' en {tool}?",
+        "escalate_prompts": [
+            ("Compará nuestras últimas tres propuestas de arquitectura y redactá un plan de mitigación de riesgos.", "analisis_multietapa"),
+            ("Diseñá una estrategia completa de recuperación ante desastres en tres regiones con estimación de costos.", "planificacion_compleja"),
+            ("Auditá las dependencias entre microservicios y proponé una hoja de ruta de migración gradual.", "razonamiento_profundo"),
+            ("Escribí un post-mortem formal resumiendo causa raíz, línea de tiempo y acciones por equipo.", "sintesis_extensa"),
+            ("Analizá la tendencia trimestral de capacidad y proyectá compras de hardware para el año próximo.", "proyeccion_capacidad"),
+            ("Revisá este checklist de cumplimiento y prepará un resumen ejecutivo para legales.", "revision_politicas"),
+            ("Evaluá ventajas y desventajas entre event sourcing y CRUD para nuestro libro contable.", "tradeoff_arquitectura"),
+            ("Armá un checklist multi-equipo de despliegue con feature flags, métricas canary y rollback.", "plan_transversal"),
+            ("Investigá por qué la latencia sube solo en cierres de fin de mes y proponé correcciones.", "investigacion_causa_raiz"),
+            ("Prepará un RFC comparando soluciones de red zero-trust con su costo operativo.", "redaccion_rfc"),
+            ("Sintetizá los reclamos de soporte del trimestre en temas priorizados de producto.", "sintesis_cualitativa"),
+            ("Redactá un documento de negociación con niveles de SLA, escalamiento y renovación.", "estrategia_comercial"),
+            ("Diseñá un framework de pruebas A/B con cálculo de potencia estadística y métricas de resguardo.", "diseno_experimental"),
+            ("Creá un plan de capacitación de cuatro semanas para nuevos ingenieros backend.", "diseno_curricular"),
+            ("Formulá una metodología de benchmark para comparar tres motores de almacenamiento distribuido.", "diseno_benchmark"),
+            ("Diagnosticá la fragmentación de memoria recurrente en workers y armá un plan de profiling.", "diagnostico_profundo"),
+            ("Armá una matriz ponderada de evaluación de proveedores de observabilidad.", "evaluacion_proveedores"),
+            ("Proponé una política de retención y anonimización de datos acorde a estándares internacionales.", "politica_gobernanza"),
+            ("Dividí este plan de descomposición de monolito en entregables trimestrales.", "planificacion_roadmap"),
+            ("Explicá cómo alinear presupuestos de SLO entre producto, plataforma y respuesta a incidentes.", "alineacion_slo"),
+        ],
+        "prose_pairs": [
+            ("¿Cuál es la diferencia entre TCP y UDP?", "TCP está orientado a conexión y garantiza entrega ordenada y confiable, mientras que UDP es sin conexión y prioriza baja latencia."),
+            ("¿Por qué el cielo se ve azul en un día despejado?", "Las longitudes de onda cortas (azules) de la luz solar se dispersan mucho más en las moléculas del aire que las rojas, fenómeno llamado dispersión de Rayleigh."),
+            ("Explicá qué hace una tabla hash en una oración.", "Una tabla hash asigna claves a posiciones de un arreglo mediante una función hash para lograr búsquedas e inserciones en O(1) promedio."),
+            ("¿Cuál es la capital de Japón?", "La capital de Japón es Tokio."),
+            ("¿Cómo logra la búsqueda binaria complejidad logarítmica?", "La búsqueda binaria descarta la mitad del intervalo ordenado en cada comparación, terminando en a lo sumo log2(N) pasos."),
+            ("Definí brevemente idempotencia en APIs.", "Una operación es idempotente si ejecutarla varias veces produce el mismo estado final que ejecutarla una sola vez."),
+            ("¿Qué significan las siglas ACID en bases de datos?", "ACID significa Atomicidad, Consistencia, Aislamiento y Durabilidad."),
+            ("¿Cuántos bytes tiene un kibibyte?", "Un kibibyte equivale a 1.024 bytes."),
+            ("Explicá brevemente qué es un deadlock.", "Un deadlock ocurre cuando dos o más procesos esperan indefinidamente recursos bloqueados entre sí."),
+            ("¿A qué temperatura hierve el agua al nivel del mar?", "A presión atmosférica estándar al nivel del mar, el agua hierve a 100 grados Celsius."),
+            ("¿Por qué usamos control de versiones como Git?", "El control de versiones registra el historial, facilita el trabajo en ramas paralelas y permite revertir cambios de forma segura."),
+            ("¿Qué diferencia hay entre concurrencia y paralelismo?", "La concurrencia organiza múltiples tareas para avanzar en intervalos superpuestos; el paralelismo las ejecuta simultáneamente en núcleos distintos."),
+            ("Nombrá tres algoritmos comunes de compresión sin pérdida.", "Tres algoritmos habituales sin pérdida son DEFLATE (gzip), Zstandard (zstd) y LZMA."),
+            ("¿Qué es una clave foránea en una base relacional?", "Es una columna o conjunto de columnas que referencia la clave primaria de otra tabla para garantizar integridad referencial."),
+            ("¿Por qué se prefiere HTTPS sobre HTTP?", "HTTPS cifra el tráfico con TLS, autentica al servidor y evita interceptación o modificación en tránsito."),
+            ("Explicá brevemente la notación Big-O.", "La notación Big-O expresa una cota superior del crecimiento en tiempo o memoria de un algoritmo al crecer la entrada."),
+            ("¿Qué es una prueba unitaria?", "Una prueba unitaria verifica el comportamiento de una unidad pequeña y aislada de código, como una función o clase."),
+            ("¿Cómo ayuda la recolección de basura a los programadores?", "Libera automáticamente memoria del heap que dejó de ser alcanzable, reduciendo fugas y punteros colgantes."),
+            ("¿Qué función cumple el DNS en Internet?", "El DNS traduce nombres de dominio legibles por humanos a direcciones IP usadas por la red."),
+            ("¿Qué define a un número primo?", "Un número primo es un entero mayor que 1 cuyos únicos divisores positivos son 1 y sí mismo."),
+            ("¿Por qué un SSD es más rápido que un disco rígido mecánico?", "Los SSD usan memoria flash sin partes móviles, ofreciendo latencias de acceso mucho menores y mayor I/O aleatorio."),
+            ("¿Qué es una API RESTful?", "Es una API que expone recursos sobre HTTP con peticiones sin estado y verbos estándar como GET, POST, PUT y DELETE."),
+            ("¿Cómo acelera la memoización a una función recursiva?", "Guarda en caché los resultados ya calculados para devolver subproblemas repetidos sin volver a computarlos."),
+            ("¿Para qué sirve un índice en SQL?", "Un índice mantiene una estructura auxiliar de búsqueda que acelera consultas y joins a cambio de espacio adicional."),
+            ("Explicá latencia frente a throughput.", "La latencia mide cuánto tarda una operación individual; el throughput mide cuántas operaciones se completan por unidad de tiempo."),
+            ("¿Qué es una imagen de contenedor?", "Es un paquete liviano e inmutable que agrupa una aplicación junto con sus librerías, runtime y configuración."),
+            ("¿Por qué los números de punto flotante muestran pequeños errores de redondeo?", "El formato binario IEEE-754 no puede representar exactamente todas las fracciones decimales."),
+            ("¿Qué es la sucesión de Fibonacci?", "Comienza con 0 y 1, y cada término siguiente es la suma de los dos anteriores."),
+            ("¿Cómo mejora una CDN el rendimiento de un sitio web?", "Cachea recursos cerca geográficamente de los usuarios, reduciendo la latencia de red."),
+            ("¿Qué es el versionado semántico?", "Usa números MAYOR.MENOR.PARCHE para indicar cambios incompatibles, nuevas funciones compatibles y correcciones."),
+            ("¿Qué significa localidad de caché en CPU?", "Es el acceso a datos cercanos en tiempo o memoria para maximizar los aciertos en las cachés rápidas del procesador."),
+            ("¿Por qué las funciones hash criptográficas son unidireccionales?", "Están diseñadas para que resulte computacionalmente inviable reconstruir la entrada original a partir del resumen."),
+            ("¿Qué es un webhook?", "Es una llamada HTTP automática disparada por un evento en un sistema para notificar a otro en tiempo real."),
+            ("¿Qué es un grafo acíclico dirigido (DAG)?", "Es un grafo con aristas dirigidas y sin ciclos, muy usado en pipelines y planificadores de tareas."),
+            ("¿Para qué sirve el rate limiting?", "Limita cuántas solicitudes puede hacer un cliente en una ventana de tiempo para proteger el servicio."),
+            ("¿En qué se diferencian un proceso y un hilo?", "Un proceso tiene espacio de memoria aislado, mientras que los hilos de un mismo proceso comparten memoria."),
+            ("Explicá qué es JSON.", "JSON es un formato ligero de intercambio de datos basado en texto con objetos clave-valor y listas ordenadas."),
+            ("¿Cuál es la función de un balanceador de carga?", "Distribuye el tráfico entrante entre varios servidores backend para mejorar disponibilidad y capacidad."),
+            ("¿Por qué los compiladores eliminan código muerto?", "Quitar código inalcanzable reduce el tamaño del binario y habilita más optimizaciones."),
+            ("¿Qué es una expresión regular?", "Es una sintaxis compacta de patrones para buscar, extraer o reemplazar subcadenas estructuradas en texto."),
+        ],
+    },
+    "pt": {
+        "tool_phrasings": [
+            "Por favor execute {action} com {kv_text}.",
+            "Você pode fazer {action} usando {kv_text}?",
+            "Aplique {action}: {kv_text}.",
+            "Preciso {action} ({kv_text}).",
+            "Dispare {action} agora — {kv_text}.",
+            "Pode cuidar de {action} para {kv_text}?",
+            "Pedido rápido: {action} com {kv_text}.",
+            "Atualize via {action} definindo {kv_text}.",
+        ],
+        "missing_phrasings": [
+            "Por favor {action} com {kv_text}.",
+            "Pode fazer {action} ({kv_text})?",
+            "Quero {action} agora usando {kv_text}.",
+            "Execute {action} para {kv_text}.",
+        ],
+        "missing_no_other": [
+            "Por favor execute {action}.",
+            "Pode rodar {action} agora?",
+            "Preciso fazer {action}.",
+        ],
+        "missing_question": "Qual valor devo usar para '{param}' em {tool}?",
+        "escalate_prompts": [
+            ("Compare nossas três propostas de arquitetura e escreva um plano de mitigação de riscos.", "analise_multietapa"),
+            ("Desenhe uma estratégia completa de recuperação de desastres em três regiões com custos.", "planejamento_complexo"),
+            ("Audite dependências de microsserviços e proponha um roadmap incremental de migração.", "raciocinio_profundo"),
+            ("Escreva um post-mortem formal com causa raiz, linha do tempo e ações por equipe.", "sintese_extensa"),
+            ("Analise tendências trimestrais de capacidade e projete compras de hardware.", "projecao_capacidade"),
+            ("Prepare um RFC comparando soluções zero-trust com latência e custo operacional.", "redacao_rfc"),
+        ],
+        "prose_pairs": [
+            ("Qual é a diferença entre TCP e UDP?", "TCP é orientado a conexão e garante entrega ordenada e confiável; UDP não tem conexão e prioriza baixa latência."),
+            ("Qual é a capital do Japão?", "A capital do Japão é Tóquio."),
+            ("O que significa ACID em bancos de dados?", "ACID significa Atomicidade, Consistência, Isolamento e Durabilidade."),
+            ("Quantos bytes existem em um kibibyte?", "Um kibibyte equivale a 1.024 bytes."),
+            ("Explique brevemente o que é um deadlock.", "Um deadlock ocorre quando dois ou mais processos aguardam indefinidamente recursos retidos uns pelos outros."),
+            ("O que é uma API RESTful?", "Uma API RESTful expõe recursos via HTTP usando requisições sem estado e verbos como GET, POST, PUT e DELETE."),
+        ],
+    },
+}
+
+
+def _lang_pack(language: str) -> tuple[str, dict[str, Any], dict[str, list[str]]]:
+    code = (language or "en").strip().lower().split("-")[0]
+    if code not in _LANG_TEMPLATES:
+        code = "en"
+    return code, _LANG_TEMPLATES[code], _STRING_POOLS.get(code, _STRING_POOLS["en"])
+
+
+def _synthesize_param_value(
+    pname: str,
+    pspec: dict[str, Any],
+    rng: random.Random,
+    pools: dict[str, list[str]],
+    variant_idx: int,
+) -> Any:
+    if isinstance(pspec.get("enum"), list) and pspec["enum"]:
+        choices = pspec["enum"]
+        return choices[(variant_idx + rng.randint(0, len(choices) - 1)) % len(choices)]
+
+    ptype = str(pspec.get("type") or "string").lower()
+    if ptype == "boolean":
+        return bool((variant_idx + rng.randint(0, 1)) % 2 == 0)
+    if ptype == "integer":
+        lo = int(pspec.get("minimum", 1))
+        hi = int(pspec.get("maximum", 100))
+        if hi < lo:
+            hi = lo + 10
+        return rng.randint(lo, hi)
+    if ptype == "number":
+        lo = float(pspec.get("minimum", 0.0))
+        hi = float(pspec.get("maximum", 100.0))
+        if hi < lo:
+            hi = lo + 10.0
+        return round(rng.uniform(lo, hi), 1)
+    if ptype == "array":
+        item_spec = pspec.get("items") if isinstance(pspec.get("items"), dict) else {"type": "string"}
+        n_items = rng.randint(1, 2)
+        return [_synthesize_param_value(pname, item_spec, rng, pools, variant_idx + j) for j in range(n_items)]
+
+    # String synthesis matched loosely by common parameter name stems
+    low = pname.lower()
+    for key, pool in pools.items():
+        if key in low:
+            return pool[(variant_idx + rng.randint(0, len(pool) - 1)) % len(pool)]
+    if "id" in low:
+        return f"{low}-{rng.randint(100, 999)}"
+    if "path" in low or "file" in low:
+        return f"/workspace/{low}_{rng.randint(1, 30)}.txt"
+    return f"{pname}_{rng.randint(10, 999)}"
+
+
+def _synthesize_dynamic_state(
+    tools: Sequence[dict[str, Any]],
+    focus_tool: Optional[dict[str, Any]],
+    rng: random.Random,
+    pools: dict[str, list[str]],
+    step_idx: int,
+) -> dict[str, Any]:
+    """Build a small realistic dynamic `State`/`Estado` JSON object from the schema."""
+    state: dict[str, Any] = {}
+    candidate_tools = [focus_tool] if focus_tool else list(tools[:2])
+    for t in candidate_tools:
+        if not t:
+            continue
+        props = t["properties"]
+        keys = list(props.keys())[:3]
+        for k in keys:
+            ps = props[k]
+            if isinstance(ps.get("enum"), list) and ps["enum"]:
+                state[f"active_{k}"] = rng.choice(ps["enum"])
+            elif str(ps.get("type") or "").lower() == "boolean":
+                state[k] = bool(rng.randint(0, 1))
+            elif str(ps.get("type") or "").lower() in ("integer", "number"):
+                lo = int(ps.get("minimum", 0))
+                hi = int(ps.get("maximum", 100))
+                state[f"current_{k}"] = rng.randint(lo, max(lo, hi))
+            else:
+                state[f"last_{k}"] = _synthesize_param_value(k, ps, rng, pools, step_idx + 3)
+        if len(state) >= 3:
+            break
+    if not state:
+        state = {"session_id": f"s-{rng.randint(100, 999)}", "mode": rng.choice(["normal", "focus", "quiet"])}
+    return state
+
+
+def _humanize_tool_name(name: str) -> str:
+    return re.sub(r"[_\-]+", " ", name).strip()
+
+
+def _format_kv_natural(params: dict[str, Any], language: str) -> str:
+    sep = " y " if language == "es" else (" e " if language == "pt" else " and ")
+    parts = []
+    for k, v in params.items():
+        if isinstance(v, bool):
+            v_str = ("true" if v else "false") if language == "en" else ("sí" if v else "no")
+        else:
+            v_str = str(v)
+        parts.append(f"{_humanize_tool_name(k)} {v_str}")
+    if len(parts) <= 1:
+        return parts[0] if parts else ""
+    return ", ".join(parts[:-1]) + sep + parts[-1]
+
+
+# ---------------------------------------------------------------------------
+# Offline template generators
+# ---------------------------------------------------------------------------
+
+
+def _generate_tool_examples_offline(
+    tools: Sequence[dict[str, Any]],
+    per_tool: int,
+    language: str,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    lang, pack, pools = _lang_pack(language)
+    phrasings: list[str] = pack["tool_phrasings"]
+    rows: list[dict[str, Any]] = []
+    total = max(1, len(tools) * per_tool)
+    done = 0
+    for tool in tools:
+        tname = tool["name"]
+        props = tool["properties"]
+        req = list(tool["required"])
+        opt = [k for k in props if k not in req]
+        action_variants = [_humanize_tool_name(tname)]
+        if tool["description"]:
+            short_desc = tool["description"].rstrip(".").split(".")[0].strip()
+            if 4 <= len(short_desc) <= 64:
+                action_variants.append(short_desc[0].lower() + short_desc[1:])
+
+        for i in range(per_tool):
+            params: dict[str, Any] = {}
+            for k in req:
+                params[k] = _synthesize_param_value(k, props[k], rng, pools, i)
+            # Include optional params on ~45% of examples for schema diversity
+            for k in opt:
+                if (i + rng.randint(0, 2)) % 3 == 0:
+                    params[k] = _synthesize_param_value(k, props[k], rng, pools, i + 1)
+
+            state = _synthesize_dynamic_state(tools, tool, rng, pools, i)
+            action = action_variants[i % len(action_variants)]
+            kv_text = _format_kv_natural(params, lang) if params else action
+            tmpl = phrasings[i % len(phrasings)]
+            utterance = tmpl.format(action=action, kv_text=kv_text)
+            prompt = format_chatml_prompt(utterance, state, lang)
+            completion = format_tool_call(tname, params)
+            rows.append(
+                {
+                    "prompt": prompt,
+                    "completion": completion,
+                    "kind": "tool",
+                    "tool": tname,
+                    "category": "tool",
+                    "user_text": f"{_state_label(lang)}: {json.dumps(state, ensure_ascii=False)}\n{utterance}",
+                    "state": state,
+                }
+            )
+            done += 1
+            if done % max(1, total // 20) == 0 or done == total:
+                _tp(f'hecho={done} total={total} unidad=items detalle="{tname} ({i + 1}/{per_tool})"')
+    return rows
+
+
+def _generate_missing_examples_offline(
+    tools: Sequence[dict[str, Any]],
+    missing_per_tool: int,
+    missing_param_fn: str,
+    language: str,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    if missing_per_tool <= 0 or not missing_param_fn:
+        _tp('hecho=1 total=1 unidad=items detalle="Missing-param generation skipped"')
+        return []
+
+    lang, pack, pools = _lang_pack(language)
+    phrasings: list[str] = pack["missing_phrasings"]
+    no_other_phrasings: list[str] = pack["missing_no_other"]
+    q_tmpl: str = pack["missing_question"]
+
+    eligible = [t for t in tools if t["required"] or t["properties"]]
+    total = max(1, len(eligible) * missing_per_tool)
+    done = 0
+    rows: list[dict[str, Any]] = []
+
+    for tool in eligible:
+        tname = tool["name"]
+        props = tool["properties"]
+        req = list(tool["required"]) or list(props.keys())
+        action = _humanize_tool_name(tname)
+
+        for i in range(missing_per_tool):
+            omitted = req[i % len(req)]
+            kept_params = {
+                k: _synthesize_param_value(k, props[k], rng, pools, i + 7)
+                for k in req
+                if k != omitted
+            }
+            state = _synthesize_dynamic_state(tools, tool, rng, pools, i + 11)
+            if kept_params:
+                kv_text = _format_kv_natural(kept_params, lang)
+                utterance = phrasings[i % len(phrasings)].format(action=action, kv_text=kv_text)
+            else:
+                utterance = no_other_phrasings[i % len(no_other_phrasings)].format(action=action)
+
+            question = q_tmpl.format(param=omitted, tool=tname)
+            completion = format_tool_call(
+                missing_param_fn,
+                {"missing": omitted, "question": question},
+            )
+            prompt = format_chatml_prompt(utterance, state, lang)
+            rows.append(
+                {
+                    "prompt": prompt,
+                    "completion": completion,
+                    "kind": "tool",
+                    "tool": tname,
+                    "called_function": missing_param_fn,
+                    "category": "missing_param",
+                    "user_text": f"{_state_label(lang)}: {json.dumps(state, ensure_ascii=False)}\n{utterance}",
+                    "state": state,
+                }
+            )
+            done += 1
+            if done % max(1, total // 10) == 0 or done == total:
+                _tp(f'hecho={done} total={total} unidad=items detalle="missing({tname})"')
+    if not eligible:
+        _tp('hecho=1 total=1 unidad=items detalle="No tools with parameters"')
+    return rows
+
+
+def _generate_escalate_examples_offline(
+    tools: Sequence[dict[str, Any]],
+    escalate_count: int,
+    escalate_fn: str,
+    language: str,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    if escalate_count <= 0 or not escalate_fn:
+        _tp('hecho=1 total=1 unidad=items detalle="Escalation generation skipped"')
+        return []
+
+    lang, pack, pools = _lang_pack(language)
+    base_items: list[tuple[str, str]] = list(pack["escalate_prompts"])
+    suffix_en = ["Please include concrete milestones.", "Summarize trade-offs clearly.", "Highlight top risks first.", "Provide an executive view."]
+    suffix_es = ["Incluí hitos concretos.", "Resumí compromisos claramente.", "Destacá los riesgos principales.", "Agregá una vista ejecutiva."]
+    suffix_pt = ["Inclua marcos concretos.", "Resuma os trade-offs.", "Destaque os principais riscos.", "Adicione uma visão executiva."]
+    suffixes = suffix_es if lang == "es" else (suffix_pt if lang == "pt" else suffix_en)
+
+    rows: list[dict[str, Any]] = []
+    for i in range(escalate_count):
+        utt, reason = base_items[i % len(base_items)]
+        if i >= len(base_items):
+            utt = f"{utt} {suffixes[(i // len(base_items) - 1) % len(suffixes)]}"
+        state = _synthesize_dynamic_state(tools, None, rng, pools, i + 23)
+        prompt = format_chatml_prompt(utt, state, lang)
+        completion = format_tool_call(escalate_fn, {"reason": reason})
+        rows.append(
+            {
+                "prompt": prompt,
+                "completion": completion,
+                "kind": "tool",
+                "tool": escalate_fn,
+                "called_function": escalate_fn,
+                "category": "escalate",
+                "user_text": f"{_state_label(lang)}: {json.dumps(state, ensure_ascii=False)}\n{utt}",
+                "state": state,
+            }
+        )
+        if (i + 1) % max(1, escalate_count // 10) == 0 or (i + 1) == escalate_count:
+            _tp(f'hecho={i + 1} total={escalate_count} unidad=items detalle="{escalate_fn}"')
+    return rows
+
+
+def _generate_prose_examples_offline(
+    tools: Sequence[dict[str, Any]],
+    prose_count: int,
+    language: str,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    if prose_count <= 0:
+        _tp('hecho=1 total=1 unidad=items detalle="Prose generation skipped"')
+        return []
+
+    lang, pack, pools = _lang_pack(language)
+    pairs: list[tuple[str, str]] = list(pack["prose_pairs"])
+    prefixes_en = ["Briefly: ", "In simple terms, ", "Quick question: ", "Could you clarify: "]
+    prefixes_es = ["Brevemente: ", "En términos simples, ", "Consulta rápida: ", "¿Podés aclarar: "]
+    prefixes_pt = ["Brevemente: ", "Em termos simples, ", "Pergunta rápida: ", "Pode esclarecer: "]
+    prefixes = prefixes_es if lang == "es" else (prefixes_pt if lang == "pt" else prefixes_en)
+
+    rows: list[dict[str, Any]] = []
+    for i in range(prose_count):
+        q, ans = pairs[i % len(pairs)]
+        if i >= len(pairs):
+            pref = prefixes[(i // len(pairs) - 1) % len(prefixes)]
+            q = f"{pref}{q[0].lower() + q[1:]}"
+        # Mix stateful and stateless prose so router handles both cleanly
+        state = _synthesize_dynamic_state(tools, None, rng, pools, i + 41) if (i % 2 == 0) else None
+        prompt = format_chatml_prompt(q, state, lang)
+        user_txt = (
+            f"{_state_label(lang)}: {json.dumps(state, ensure_ascii=False)}\n{q}" if state else q
+        )
+        rows.append(
+            {
+                "prompt": prompt,
+                "completion": f"{ans}{CHATML_IM_END}",
+                "kind": "prose",
+                "branch": "prose",
+                "category": "prose",
+                "user_text": user_txt,
+            }
+        )
+        if (i + 1) % max(1, prose_count // 10) == 0 or (i + 1) == prose_count:
+            _tp(f'hecho={i + 1} total={prose_count} unidad=items detalle="prose"')
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible teacher LLM mode
+# ---------------------------------------------------------------------------
+
+
+def _call_openai_chat(
+    *,
+    api_base: str,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.7,
+    max_tokens: int = 2048,
+    timeout: float = 60.0,
+    retries: int = 2,
+) -> str:
+    url = api_base.rstrip("/") + "/chat/completions"
+    payload = {
+        "model": model,
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    last_err: Optional[Exception] = None
+    for _attempt in range(max(1, int(retries) + 1)):
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                return str(body["choices"][0]["message"]["content"] or "")
+        except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
+            last_err = exc
+    raise RuntimeError(f"OpenAI-compatible teacher request failed ({url}): {last_err}")
+
+
+def _extract_json_array(text: str) -> list[dict[str, Any]]:
+    text = text.strip()
+    m = re.search(r"\[.*\]", text, re.DOTALL)
+    if not m:
+        raise ValueError("Teacher response did not contain a JSON array")
+    parsed = json.loads(m.group(0))
+    if not isinstance(parsed, list):
+        raise ValueError("Parsed teacher JSON is not a list")
+    return [x for x in parsed if isinstance(x, dict)]
+
+
+def _generate_with_teacher_api(
+    *,
+    tools: Sequence[dict[str, Any]],
+    per_tool: int,
+    missing_per_tool: int,
+    escalate_count: int,
+    prose_count: int,
+    missing_param_fn: str,
+    escalate_fn: str,
+    language: str,
+    api_base: str,
+    api_key: str,
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    timeout: float,
+    retries: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    sys_msg = (
+        "You generate diverse, realistic, high-quality synthetic training data in strict JSON array format. "
+        "Return ONLY a valid JSON array with no markdown commentary."
+    )
+    lang = (language or "en").strip()
+    state_lbl = _state_label(lang)
+
+    # 1. Exact tool calls
+    _tp(f'fase=generar_tools detalle="Generating {len(tools) * per_tool} exact tool examples via {model}"')
+    tool_rows: list[dict[str, Any]] = []
+    for idx, tool in enumerate(tools, start=1):
+        prompt = (
+            f"Language: {lang}.\n"
+            f"Generate {per_tool} diverse user commands for tool `{tool['name']}`.\n"
+            f"Description: {tool['description']}\n"
+            f"Parameters schema: {json.dumps({'properties': tool['properties'], 'required': tool['required']}, ensure_ascii=False)}\n"
+            f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"parameters\": {{...}}}}."
+        )
+        raw = _call_openai_chat(
+            api_base=api_base, api_key=api_key, model=model,
+            system_prompt=sys_msg, user_prompt=prompt,
+            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
+        )
+        for item in _extract_json_array(raw)[:per_tool]:
+            st = item.get("state") if isinstance(item.get("state"), dict) else {}
+            utt = str(item.get("user_message") or "").strip()
+            params = item.get("parameters") if isinstance(item.get("parameters"), dict) else {}
+            if not utt:
+                continue
+            tool_rows.append(
+                {
+                    "prompt": format_chatml_prompt(utt, st, lang),
+                    "completion": format_tool_call(tool["name"], params),
+                    "kind": "tool",
+                    "tool": tool["name"],
+                    "category": "tool",
+                    "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
+                    "state": st,
+                }
+            )
+        _tp(f'hecho={idx} total={len(tools)} unidad=herramientas detalle="{tool["name"]}"')
+    _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples"')
+
+    # 2. Missing parameter cases
+    _tp(f'fase=generar_missing detalle="Generating missing-parameter examples ({missing_param_fn})"')
+    missing_rows: list[dict[str, Any]] = []
+    eligible = [t for t in tools if t["required"]] if (missing_per_tool > 0 and missing_param_fn) else []
+    for idx, tool in enumerate(eligible, start=1):
+        prompt = (
+            f"Language: {lang}.\n"
+            f"Generate {missing_per_tool} incomplete user requests for tool `{tool['name']}` where one required "
+            f"parameter from {tool['required']} is genuinely missing.\n"
+            f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", "
+            f"\"missing\": \"<param_name>\", \"question\": \"<concise clarification question>\"}}."
+        )
+        raw = _call_openai_chat(
+            api_base=api_base, api_key=api_key, model=model,
+            system_prompt=sys_msg, user_prompt=prompt,
+            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
+        )
+        for item in _extract_json_array(raw)[:missing_per_tool]:
+            st = item.get("state") if isinstance(item.get("state"), dict) else {}
+            utt = str(item.get("user_message") or "").strip()
+            miss = str(item.get("missing") or tool["required"][0]).strip()
+            q = str(item.get("question") or "").strip()
+            if not utt:
+                continue
+            missing_rows.append(
+                {
+                    "prompt": format_chatml_prompt(utt, st, lang),
+                    "completion": format_tool_call(missing_param_fn, {"missing": miss, "question": q}),
+                    "kind": "tool",
+                    "tool": tool["name"],
+                    "called_function": missing_param_fn,
+                    "category": "missing_param",
+                    "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
+                    "state": st,
+                }
+            )
+        _tp(f'hecho={idx} total={max(1, len(eligible))} unidad=herramientas detalle="{tool["name"]}"')
+    if not eligible:
+        _tp('hecho=1 total=1 unidad=herramientas detalle="Skipped"')
+    _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples"')
+
+    # 3. Escalation cases
+    _tp(f'fase=generar_escalate detalle="Generating {escalate_count} escalation examples ({escalate_fn})"')
+    escalate_rows: list[dict[str, Any]] = []
+    if escalate_count > 0 and escalate_fn:
+        tool_names = [t["name"] for t in tools]
+        prompt = (
+            f"Language: {lang}.\n"
+            f"Generate {escalate_count} complex, multi-step, or out-of-scope requests that CANNOT be solved by "
+            f"any single tool in {tool_names} and should be escalated via `{escalate_fn}`.\n"
+            f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"reason\": \"<short_snake_case_reason>\"}}."
+        )
+        raw = _call_openai_chat(
+            api_base=api_base, api_key=api_key, model=model,
+            system_prompt=sys_msg, user_prompt=prompt,
+            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
+        )
+        for item in _extract_json_array(raw)[:escalate_count]:
+            st = item.get("state") if isinstance(item.get("state"), dict) else {}
+            utt = str(item.get("user_message") or "").strip()
+            reason = str(item.get("reason") or "complex_request").strip()
+            if not utt:
+                continue
+            escalate_rows.append(
+                {
+                    "prompt": format_chatml_prompt(utt, st, lang),
+                    "completion": format_tool_call(escalate_fn, {"reason": reason}),
+                    "kind": "tool",
+                    "tool": escalate_fn,
+                    "called_function": escalate_fn,
+                    "category": "escalate",
+                    "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
+                    "state": st,
+                }
+            )
+    _tp(f'hecho=1 total=1 unidad=lotes detalle="escalate={len(escalate_rows)}"')
+    _tp(f'resultado="ok generar_escalate: {len(escalate_rows)} examples"')
+
+    # 4. General prose negatives
+    _tp(f'fase=generar_prosa detalle="Generating {prose_count} general prose negative examples"')
+    prose_rows: list[dict[str, Any]] = []
+    if prose_count > 0:
+        prompt = (
+            f"Language: {lang}.\n"
+            f"Generate {prose_count} diverse general-knowledge or conversational Q&A pairs unrelated to tool calling.\n"
+            f"Return a JSON array of objects: {{\"user_message\": \"...\", \"answer\": \"<concise 1-2 sentence answer>\"}}."
+        )
+        raw = _call_openai_chat(
+            api_base=api_base, api_key=api_key, model=model,
+            system_prompt=sys_msg, user_prompt=prompt,
+            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
+        )
+        for item in _extract_json_array(raw)[:prose_count]:
+            utt = str(item.get("user_message") or "").strip()
+            ans = str(item.get("answer") or "").strip()
+            if not utt or not ans:
+                continue
+            prose_rows.append(
+                {
+                    "prompt": format_chatml_prompt(utt, None, lang),
+                    "completion": f"{ans}{CHATML_IM_END}",
+                    "kind": "prose",
+                    "branch": "prose",
+                    "category": "prose",
+                    "user_text": utt,
+                }
+            )
+    _tp(f'hecho=1 total=1 unidad=lotes detalle="prose={len(prose_rows)}"')
+    _tp(f'resultado="ok generar_prosa: {len(prose_rows)} examples"')
+
+    return tool_rows, missing_rows, escalate_rows, prose_rows
+
+
+# ---------------------------------------------------------------------------
+# Main orchestration
+# ---------------------------------------------------------------------------
+
+
+def generate_corpus(
+    *,
+    tools_schema_path: str | Path,
+    output_path: str | Path,
+    eval_output_path: Optional[str | Path] = None,
+    eval_ratio: float = 0.0,
+    language: str = "en",
+    offline_template: bool = False,
+    api_base: str = "https://api.openai.com/v1",
+    api_key: str = "",
+    model: str = "gpt-4o-mini",
+    temperature: float = 0.7,
+    max_tokens: int = 2048,
+    timeout: float = 60.0,
+    retries: int = 2,
+    per_tool: int = 20,
+    missing_per_tool: int = 4,
+    escalate_count: int = 20,
+    prose_count: int = 40,
+    missing_param_fn: str = "falta_dato",
+    escalate_fn: str = "derivar",
+    dedup_threshold: float = 0.85,
+    dedup_ngram: int = 3,
+    dedup_mode: str = "char",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Generate a balanced, deduplicated JSONL corpus for any `tools_schema.json`."""
+    rng = random.Random(int(seed))
+    _tp("pasos=cargar_schema,generar_tools,generar_missing,generar_escalate,generar_prosa,deduplicar,escribir")
+
+    # Stage 1: Load schema
+    _tp(f'fase=cargar_schema detalle="Loading {Path(tools_schema_path).name}"')
+    tools = load_tools_schema(tools_schema_path)
+    _tp(f'hecho=1 total=1 unidad=archivos detalle="{len(tools)} tools loaded"')
+    _tp(f'resultado="ok cargar_schema: {len(tools)} tools"')
+
+    # Stages 2..5: Generate categories
+    if offline_template:
+        _tp(f'fase=generar_tools detalle="Synthesizing {len(tools) * per_tool} exact tool examples (offline)"')
+        tool_rows = _generate_tool_examples_offline(tools, per_tool, language, rng)
+        _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples"')
+
+        _tp(f'fase=generar_missing detalle="Synthesizing missing-param examples ({missing_param_fn})"')
+        missing_rows = _generate_missing_examples_offline(tools, missing_per_tool, missing_param_fn, language, rng)
+        _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples"')
+
+        _tp(f'fase=generar_escalate detalle="Synthesizing {escalate_count} escalation examples ({escalate_fn})"')
+        escalate_rows = _generate_escalate_examples_offline(tools, escalate_count, escalate_fn, language, rng)
+        _tp(f'resultado="ok generar_escalate: {len(escalate_rows)} examples"')
+
+        _tp(f'fase=generar_prosa detalle="Synthesizing {prose_count} prose negative examples"')
+        prose_rows = _generate_prose_examples_offline(tools, prose_count, language, rng)
+        _tp(f'resultado="ok generar_prosa: {len(prose_rows)} examples"')
+    else:
+        resolved_key = api_key or os.environ.get("OPENAI_API_KEY", "")
+        is_local = any(h in api_base for h in ("127.0.0.1", "localhost", "0.0.0.0"))
+        if not resolved_key and not is_local:
+            raise SystemExit(
+                "Missing --api-key (or OPENAI_API_KEY). Pass --offline-template to generate without an API key."
+            )
+        tool_rows, missing_rows, escalate_rows, prose_rows = _generate_with_teacher_api(
+            tools=tools,
+            per_tool=per_tool,
+            missing_per_tool=missing_per_tool,
+            escalate_count=escalate_count,
+            prose_count=prose_count,
+            missing_param_fn=missing_param_fn,
+            escalate_fn=escalate_fn,
+            language=language,
+            api_base=api_base,
+            api_key=resolved_key,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            retries=retries,
+        )
+
+    combined = tool_rows + missing_rows + escalate_rows + prose_rows
+
+    # Stage 6: Deduplicate with n-gram Jaccard
+    _tp(f'fase=deduplicar detalle="Deduplicating {len(combined)} examples (Jaccard >= {dedup_threshold})"')
+    kept, dedup_stats = deduplicate_by_jaccard(
+        combined,
+        threshold=dedup_threshold,
+        ngram_size=dedup_ngram,
+        mode=dedup_mode,
+        strip_state=False,
+        emit_progress=True,
+    )
+    _tp(
+        f'resultado="ok deduplicar: kept={dedup_stats["kept"]}/{dedup_stats["input"]} '
+        f'(exact={dedup_stats["removed_exact"]}, near={dedup_stats["removed_near"]})"'
+    )
+
+    # Stage 7: Write train (and optional stratified eval split)
+    _tp('fase=escribir detalle="Writing output JSONL file(s)"')
+    out_p = Path(output_path).expanduser()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    train_out_rows: list[dict[str, Any]]
+    eval_out_rows: list[dict[str, Any]] = []
+
+    if eval_output_path:
+        eff_ratio = eval_ratio if eval_ratio > 0.0 else 0.2
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for r in kept:
+            key = f"{r.get('category', 'other')}::{r.get('tool', r.get('branch', ''))}"
+            buckets.setdefault(key, []).append(r)
+        train_out_rows = []
+        for bkey in sorted(buckets.keys()):
+            items = buckets[bkey]
+            rng.shuffle(items)
+            if len(items) >= 2:
+                n_ev = max(1, int(round(len(items) * eff_ratio)))
+                n_ev = min(n_ev, len(items) - 1)
+                eval_out_rows.extend(items[:n_ev])
+                train_out_rows.extend(items[n_ev:])
+            else:
+                train_out_rows.extend(items)
+        rng.shuffle(train_out_rows)
+        rng.shuffle(eval_out_rows)
+    else:
+        train_out_rows = list(kept)
+        rng.shuffle(train_out_rows)
+
+    total_files = 2 if eval_output_path else 1
+    with out_p.open("w", encoding="utf-8") as fh:
+        for r in train_out_rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    _tp(f'hecho=1 total={total_files} unidad=archivos detalle="{out_p.name} ({len(train_out_rows)})"')
+
+    if eval_output_path:
+        ev_p = Path(eval_output_path).expanduser()
+        ev_p.parent.mkdir(parents=True, exist_ok=True)
+        with ev_p.open("w", encoding="utf-8") as fh:
+            for r in eval_out_rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        _tp(f'hecho=2 total={total_files} unidad=archivos detalle="{ev_p.name} ({len(eval_out_rows)})"')
+
+    _tp(
+        f'resultado="ok escribir: train={len(train_out_rows)}'
+        + (f', eval={len(eval_out_rows)}' if eval_output_path else '')
+        + '"'
+    )
+
+    by_category: dict[str, int] = {}
+    for r in kept:
+        cat = str(r.get("category") or "other")
+        by_category[cat] = by_category.get(cat, 0) + 1
+
+    return {
+        "output": str(out_p),
+        "eval_output": str(Path(eval_output_path).expanduser()) if eval_output_path else None,
+        "language": language,
+        "mode": "offline_template" if offline_template else "teacher_api",
+        "num_tools": len(tools),
+        "train_count": len(train_out_rows),
+        "eval_count": len(eval_out_rows),
+        "by_category": by_category,
+        "dedup": dedup_stats,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="gen_corpus.py",
+        description=(
+            "Generic, domain-agnostic JSONL corpus generator for codi-engine Tool Trees. "
+            "Supports OpenAI-compatible teacher endpoints and deterministic --offline-template mode."
+        ),
+    )
+    ap.add_argument("--tools-schema", required=True, help="Path to OpenAI-format tools_schema.json.")
+    ap.add_argument("--output", required=True, help="Output JSONL file path (e.g. train.jsonl).")
+    ap.add_argument("--eval-out", default=None, help="Optional disjoint stratified eval JSONL file path.")
+    ap.add_argument("--eval-ratio", type=float, default=0.2, help="Eval split fraction when --eval-out is set (default: 0.2).")
+    ap.add_argument("--language", default="en", help="Language code: es, en, pt, etc. (default: en).")
+    ap.add_argument(
+        "--offline-template",
+        action="store_true",
+        help="Generate deterministically from JSON Schema templates with zero API calls.",
+    )
+    ap.add_argument(
+        "--api-base",
+        default=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        help="OpenAI-compatible API base URL.",
+    )
+    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""), help="API key for teacher endpoint.")
+    ap.add_argument("--model", default="gpt-4o-mini", help="Teacher model ID (default: gpt-4o-mini).")
+    ap.add_argument("--temperature", type=float, default=0.7, help="Teacher sampling temperature (default: 0.7).")
+    ap.add_argument("--max-tokens", type=int, default=2048, help="Teacher max tokens per batch (default: 2048).")
+    ap.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout in seconds (default: 60).")
+    ap.add_argument("--retries", type=int, default=2, help="HTTP retry count (default: 2).")
+    ap.add_argument("--per-tool", type=int, default=20, help="Exact tool-call examples per tool (default: 20).")
+    ap.add_argument("--missing-per-tool", type=int, default=4, help="Missing-parameter examples per tool (default: 4).")
+    ap.add_argument("--escalate-count", type=int, default=20, help="Escalation/derivation examples (default: 20).")
+    ap.add_argument("--prose-count", type=int, default=40, help="General prose negative examples (default: 40).")
+    ap.add_argument(
+        "--missing-param-fn",
+        default="falta_dato",
+        help="Function name for missing-parameter clarification (e.g. falta_dato, ask_clarification).",
+    )
+    ap.add_argument(
+        "--escalate-fn",
+        default="derivar",
+        help="Function name for escalation/derivation (e.g. derivar, escalate).",
+    )
+    ap.add_argument(
+        "--dedup-threshold",
+        type=float,
+        default=0.85,
+        help="N-gram Jaccard near-duplicate cutoff in (0, 1]; 0 disables near-dedup (default: 0.85).",
+    )
+    ap.add_argument("--dedup-ngram", type=int, default=3, help="N-gram length for Jaccard dedup (default: 3).")
+    ap.add_argument("--dedup-mode", choices=["char", "word"], default="char", help="N-gram mode (default: char).")
+    ap.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="Print generation summary as JSON.")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    summary = generate_corpus(
+        tools_schema_path=args.tools_schema,
+        output_path=args.output,
+        eval_output_path=args.eval_out,
+        eval_ratio=args.eval_ratio,
+        language=args.language,
+        offline_template=args.offline_template,
+        api_base=args.api_base,
+        api_key=args.api_key,
+        model=args.model,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        timeout=args.timeout,
+        retries=args.retries,
+        per_tool=args.per_tool,
+        missing_per_tool=args.missing_per_tool,
+        escalate_count=args.escalate_count,
+        prose_count=args.prose_count,
+        missing_param_fn=args.missing_param_fn,
+        escalate_fn=args.escalate_fn,
+        dedup_threshold=args.dedup_threshold,
+        dedup_ngram=args.dedup_ngram,
+        dedup_mode=args.dedup_mode,
+        seed=args.seed,
+    )
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(
+            f"[gen_corpus] mode={summary['mode']} lang={summary['language']} "
+            f"tools={summary['num_tools']} train={summary['train_count']} eval={summary['eval_count']} "
+            f"kept={summary['dedup']['kept']}/{summary['dedup']['input']}",
+            flush=True,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

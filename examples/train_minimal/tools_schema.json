@@ -1,0 +1,108 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "audio_set",
+      "description": "Set the volume level of an audio channel.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "string",
+            "enum": ["master", "music", "voice", "alerts"],
+            "description": "Target audio channel."
+          },
+          "level": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Volume level from 0 to 100."
+          },
+          "fade_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5000,
+            "description": "Optional smooth fade duration in milliseconds."
+          }
+        },
+        "required": ["channel", "level"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "audio_mute",
+      "description": "Mute or unmute an audio channel.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "string",
+            "enum": ["master", "music", "voice", "alerts"],
+            "description": "Target audio channel."
+          },
+          "muted": {
+            "type": "boolean",
+            "description": "True to mute the channel, false to unmute."
+          }
+        },
+        "required": ["channel", "muted"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "calendar_add",
+      "description": "Schedule a new event in the calendar.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Short event title."
+          },
+          "date": {
+            "type": "string",
+            "description": "Event date (YYYY-MM-DD or natural date)."
+          },
+          "time": {
+            "type": "string",
+            "description": "Start time in HH:MM format."
+          },
+          "duration_min": {
+            "type": "integer",
+            "minimum": 15,
+            "maximum": 240,
+            "description": "Optional event duration in minutes."
+          }
+        },
+        "required": ["title", "date", "time"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "calendar_list",
+      "description": "List scheduled calendar events for a given date.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "description": "Target date (YYYY-MM-DD or natural date)."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Optional maximum number of events to return."
+          }
+        },
+        "required": ["date"]
+      }
+    }
+  }
+]

@@ -1,8 +1,34 @@
 # Tool Tree Training & Instrumentation Guide
 
-> Language: **English** | [Versión en Español](../../es/tools/train.md) | [Full English Docs](../README.md) | [Architecture](../architecture.md) | [Hugging Face Hub](../huggingface-hub.md)
+> Language: **English** | [Versión en Español](../../es/tools/train.md) | [Corpus & CDNV Guide](corpus.md) | [Full English Docs](../README.md) | [Architecture](../architecture.md) | [Hugging Face Hub](../huggingface-hub.md)
 
-This guide explains how to format corpora, design a hierarchical **Tool Tree** (1..4 levels), train modular **`.toolpack`** adapters (`CODITP01`), calibrate **`MlpRouterTree`** routers (`CODIRT01`), recalibrate individual sub-branches locally, and publish versioned bundles to Hugging Face Hub using [`tools/train/codi_train.py`](../../../tools/train/codi_train.py).
+This guide explains how to format corpora, design a hierarchical **Tool Tree** (1..4 levels), audit branch separability, train modular **`.toolpack`** adapters (`CODITP01`), calibrate **`MlpRouterTree`** routers (`CODIRT01`), recalibrate individual sub-branches locally, and publish versioned bundles to Hugging Face Hub using [`tools/train/codi_train.py`](../../../tools/train/codi_train.py).
+
+For generating synthetic corpora from `tools_schema.json`, deduplicating with n-gram Jaccard, zero-leakage partitioning (`split-tree`), and pre-training directional CDNV audits (`cdnv`), see the dedicated **[Corpus & CDNV Guide](corpus.md)** and the CPU-runnable example in [`examples/train_minimal/`](../../../examples/train_minimal/).
+
+---
+
+## End-to-End Tool Tree Workflow
+
+```mermaid
+flowchart LR
+    SCHEMA["tools_schema.json"]
+    GEN["gen_corpus.py (generate + dedup)"]
+    SPLIT["codi_train.py split-tree (0 leakage)"]
+    CDNV["codi_train.py cdnv (audit collisions)"]
+    FIX["Adjust prompts or tree_spec.json"]
+    PB["prepare-base (.bacodi)"]
+    TP["toolpack (per-branch LoRA)"]
+    RT["router (router_cal.jsonl)"]
+    EVAL["eval_tooltree_detailed.py"]
+    HUB["manifest / publish-hf"]
+
+    SCHEMA --> GEN --> SPLIT --> CDNV
+    CDNV -. "CDNV_dir >= 0.15 (iterate pre-GPU)" .-> FIX -. "re-split & re-measure" .-> SPLIT
+    CDNV -- "well separated" --> PB --> TP --> RT --> EVAL --> HUB
+```
+
+> **Iterate pre-GPU with `cdnv`:** Before training any `.toolpack` on GPU, run `codi_train.py cdnv` on the frozen base latents $z_{K-1}$ to detect overlapping branches or tools ($\mathrm{CDNV}_{\mathrm{dir}} \ge 0.15$). Loop `cdnv -> adjust prompts or tree_spec.json -> split-tree -> cdnv` until separation is clean — saving hours of GPU training.
 
 ---
 

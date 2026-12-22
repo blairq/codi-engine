@@ -3,6 +3,8 @@
 
 Subcommands:
   inspect       Analyze a JSONL corpus file or directory (counts, kinds, common prefix).
+  split-tree    Partition train/eval JSONL corpora by tree_spec.json (0 data leakage).
+  cdnv          Audit branch/tool latent collisions via directional CDNV before training.
   train         Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).
   export        Export one or more .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).
   mtp           Train an experimental recursive MTP prose head (opt-in).
@@ -35,6 +37,11 @@ from codi_runtime.hub import (
     CodiHubClient,
     build_codi_manifest,
     build_hf_model_card,
+)
+from tools.train.corpus_tools import (
+    format_cdnv_report,
+    run_cdnv_diagnostic,
+    split_corpus_for_tree,
 )
 from tools.train.dataset import inspect_corpus
 from tools.train.exporter_bacodi import ExportConfig, export_bacodi_profiles
@@ -237,6 +244,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ins.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON instead of human-readable report.")
 
+    # split-tree
+    p_st = sub.add_parser(
+        "split-tree",
+        help="Partition train/eval JSONL corpora by tree_spec.json into per-branch, prose, router_cal, and eval_holdout files (0 leakage).",
+    )
+    p_st.add_argument("--config", default=None, help="Path to JSON config file.")
+    p_st.add_argument("--train", dest="train_jsonl", default=None, help="Training JSONL file path.")
+    p_st.add_argument("--eval", dest="eval_jsonl", default=None, help="Optional hold-out evaluation JSONL file path.")
+    p_st.add_argument("--tree-spec", dest="tree_spec_json", default=None, help="Path to tree_spec.json defining branches and tools.")
+    p_st.add_argument("--output", "--output-dir", dest="output_dir", default=None, help="Output directory for partitioned JSONL files.")
+    p_st.add_argument("--prose-neg-max", type=int, default=None, help="Max prose negatives written to prosa_neg.jsonl (default: 400).")
+    p_st.add_argument("--router-cal-per-branch", type=int, default=None, help="Max train examples per branch for router_cal.jsonl (default: 100).")
+    p_st.add_argument("--missing-param-fn", default=None, help="Missing-parameter clarification function name (default: falta_dato).")
+    p_st.add_argument("--missing-param-max-ratio", type=float, default=None, help="Max fraction of missing-param examples per leaf branch (default: 0.15).")
+    p_st.add_argument("--seed", type=int, default=None, help="Random seed (default: 42).")
+    p_st.add_argument("--json", dest="as_json", action="store_true", help="Print split summary as JSON.")
+
+    # cdnv
+    p_cd = sub.add_parser(
+        "cdnv",
+        help="Run directional CDNV (Class-Distance Normalized Variance) to detect branch/tool collisions before GPU training.",
+    )
+    p_cd.add_argument("--config", default=None, help="Path to JSON config file.")
+    p_cd.add_argument("--latents", dest="latents_npz", default=None, help="Pre-extracted .npz file containing arrays 'X' and 'y' (CPU, < 1s).")
+    p_cd.add_argument("--base", dest="base_model", default=None, help="Base HF model ID or local path (when extracting live z_{K-1}).")
+    p_cd.add_argument("--bacodi", dest="bacodi_path", default=None, help="Frozen base .bacodi file (when extracting live z_{K-1}).")
+    p_cd.add_argument("--data", dest="data_path", default=None, help="Labeled JSONL corpus (when extracting live z_{K-1}).")
+    p_cd.add_argument("--label-field", default=None, help="JSONL field used as class label: 'branch' or 'tool' (default: branch).")
+    p_cd.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
+    p_cd.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
+    p_cd.add_argument("--device", default=None, help="CUDA device for live latent extraction (default: cuda:0).")
+    p_cd.add_argument("--cdnv-warn", type=float, default=None, help="Moderate overlap threshold (default: 0.03).")
+    p_cd.add_argument("--cdnv-high", type=float, default=None, help="High collision / merge suggestion threshold (default: 0.15).")
+    p_cd.add_argument("--out-json", dest="out_json", default=None, help="Optional path to write full JSON CDNV report.")
+    p_cd.add_argument("--save-latents", dest="save_latents", default=None, help="Optional .npz output path to cache extracted z_{K-1} latents.")
+    p_cd.add_argument("--top-k", type=int, default=None, help="Max worst pairs printed in console report (default: 15).")
+    p_cd.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON report to stdout.")
+
     # train
     p_tr = sub.add_parser("train", help="Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).")
     _add_common_args(p_tr)
@@ -403,6 +448,94 @@ def _cmd_inspect(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         print(json.dumps(stats.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(stats.format_report())
+    return 0
+
+
+def _cmd_split_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
+    defaults: dict[str, Any] = {
+        "train_jsonl": "",
+        "eval_jsonl": None,
+        "tree_spec_json": "",
+        "output_dir": "",
+        "prose_neg_max": 400,
+        "router_cal_per_branch": 100,
+        "missing_param_fn": "falta_dato",
+        "missing_param_max_ratio": 0.15,
+        "seed": 42,
+    }
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    merged = merge_config_and_cli(cfg_dict, "split_tree", cli_overrides, defaults)
+    for req_key, flag in (
+        ("train_jsonl", "--train"),
+        ("tree_spec_json", "--tree-spec"),
+        ("output_dir", "--output"),
+    ):
+        if not merged[req_key]:
+            raise SystemExit(f"split-tree: missing {flag} (or {req_key} in --config)")
+    summary = split_corpus_for_tree(
+        train_jsonl=merged["train_jsonl"],
+        eval_jsonl=merged["eval_jsonl"],
+        tree_spec_json=merged["tree_spec_json"],
+        output_dir=merged["output_dir"],
+        prose_neg_max=int(merged["prose_neg_max"]),
+        router_cal_per_branch=int(merged["router_cal_per_branch"]),
+        missing_param_fn=str(merged["missing_param_fn"]),
+        missing_param_max_ratio=float(merged["missing_param_max_ratio"]),
+        seed=int(merged["seed"]),
+    )
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    else:
+        c = summary["counts"]
+        print(
+            f"[split-tree] Wrote {len(summary['branches'])} branch files + prosa_neg ({c['prosa_neg']}) + "
+            f"router_cal ({c['router_cal']}) + eval_holdout ({c['eval_holdout']}, "
+            f"leakage_filtered={c['leakage_filtered']}) -> {summary['output_dir']}",
+            flush=True,
+        )
+    return 0
+
+
+def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
+    defaults: dict[str, Any] = {
+        "latents_npz": None,
+        "base_model": "Qwen/Qwen3.5-4B",
+        "bacodi_path": None,
+        "data_path": None,
+        "label_field": "branch",
+        "codi_k_override": None,
+        "use_chat_template": False,
+        "device": "cuda:0",
+        "cdnv_warn": 0.03,
+        "cdnv_high": 0.15,
+        "out_json": None,
+        "save_latents": None,
+        "top_k": 15,
+    }
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    merged = merge_config_and_cli(cfg_dict, "cdnv", cli_overrides, defaults)
+    if not merged["latents_npz"] and (not merged["bacodi_path"] or not merged["data_path"]):
+        raise SystemExit(
+            "cdnv: specify either --latents <file.npz> (CPU, <1s) OR (--bacodi <base.bacodi> --data <corpus.jsonl>)"
+        )
+    report = run_cdnv_diagnostic(
+        latents_npz=merged["latents_npz"],
+        base_model=merged["base_model"],
+        bacodi_path=merged["bacodi_path"],
+        data_path=merged["data_path"],
+        label_field=str(merged["label_field"]),
+        codi_k_override=merged["codi_k_override"],
+        use_chat_template=bool(merged["use_chat_template"]),
+        device=str(merged["device"]),
+        cdnv_warn=float(merged["cdnv_warn"]),
+        cdnv_high=float(merged["cdnv_high"]),
+        out_json=merged["out_json"],
+        save_latents=merged["save_latents"],
+    )
+    if args.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(format_cdnv_report(report, top_k=int(merged["top_k"])), flush=True)
     return 0
 
 
@@ -709,6 +842,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "inspect":
         return _cmd_inspect(args, cfg_dict)
+
+    if args.command == "split-tree":
+        return _cmd_split_tree(args, cfg_dict)
+
+    if args.command == "cdnv":
+        return _cmd_cdnv(args, cfg_dict)
 
     if args.command == "train":
         tcfg = _build_train_config(args, cfg_dict)
