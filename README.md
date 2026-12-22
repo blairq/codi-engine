@@ -75,10 +75,26 @@ Medidos sobre binarios **release `-O3`** con warmup previo (`30` tool-callings r
 | **CUDA PTX** | RTX 3090 (`sm_86`) | `e8_mlp_w3_gdn` (`1,55 GB`) | `24 tok` | OFF | `453 ms` | `109,5 ms` | `264,1 ms` | `152,6 tok/s` | `22/30` |
 | **CPU AVX-512** | Ryzen 9 7950X (16T) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | ON | **`117 ms`** | **`487 ms`** | **`1.275 ms`** | **`37,1 tok/s`** (`1,89×`) | `29/30` |
 | **CPU AVX-512** | Ryzen 9 7950X (16T) | `e8_mlp_w3_gdn` (`1,55 GB`) | `24 tok` | ON | **`119 ms`** | **`416 ms`** | **`1.055 ms`** | **`45,9 tok/s`** (`1,79×`) | `22/30` |
-| **CPU AVX2** | ThinkPad X13 — Ryzen 7 PRO 4750U (8T) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | ON | `286 ms` | `1.999 ms` | **`4.549 ms`** | **`9,7 tok/s`** (`acc=2,66`) | — |
+| **CPU AVX2** | ThinkPad X13 — Ryzen 7 PRO 4750U (8T) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | ON (`d=3`) | `282 ms` | `1.966 ms` | **`4.473 ms`** | **`9,6 tok/s`** (pico `10,2`, `acc=2,23`) | — |
 | **Vulkan 1.3** | ThinkPad X13 — Vega 6 (6 CUs, Wave64) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | OFF | `806 ms` | `2.168 ms` | `4.644 ms` | **`9,5 tok/s`** | — |
 | **Vulkan 1.3** | ThinkPad X13 — Vega 6 (6 CUs, Wave64) | `e8_mlp_w3_gdn` (`1,55 GB`) | `24 tok` | OFF | `854 ms` | `3.222 ms` | `7.115 ms` | `6,5 tok/s` | — |
 | **Vulkan 1.3** | RADV Raphael (2 CUs, Wave32) | `w4_lm8_g32` (`2,26 GB`) | `24 tok` | OFF | `1.028 ms` | `3.949 ms` | `9.119 ms` | `5,2 tok/s` | — |
+
+### Detalle en notebook gama baja (`ThinkPad X13 Gen 1` — Ryzen 7 PRO 4750U 15W + Radeon RX Vega 6 Wave64)
+
+Suite remota de 10 casos reales (`8` tool calling + `2` prosa español, prefijo cacheado `11.747` tok, ejecutada con [`tools/bench_remote_4750u.py`](tools/bench_remote_4750u.py)):
+
+| Celda | Backend | Modelo | `Open` | `Prefill` | `TTFT` | `Total` | `Decode` | `Acc` |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `cpu_w4_off` | CPU AVX2+F16C (8T) | `w4_lm8_g32` | `295 ms` | `1.579 ms` | `2.017 ms` | `4.766 ms` | `8,6 tok/s` | `1,00` |
+| **`cpu_w4_trie (d=3)`** | **CPU AVX2+F16C (8T) + Trie** | **`w4_lm8_g32`** | **`282 ms`** | **`1.528 ms`** | **`1.966 ms`** | **`4.473 ms`** | **`9,6 tok/s`** (`tool 9,6 / prosa 9,8`) | **`2,23`** |
+| `cpu_w4_trie (d=6)` | CPU AVX2+F16C (8T) + Trie | `w4_lm8_g32` | `286 ms` | `1.557 ms` | `1.999 ms` | `4.549 ms` | `9,7 tok/s` | `2,66` |
+| `cpu_e8_off` | CPU AVX2+F16C (8T) | `e8_mlp_w3_gdn` | `288 ms` | `3.234 ms` | `4.424 ms` | `12.258 ms` | `3,2 tok/s` | `1,00` |
+| `cpu_e8_trie (d=6)` | CPU AVX2+F16C (8T) + Trie | `e8_mlp_w3_gdn` | `289 ms` | `3.320 ms` | `4.533 ms` | `11.136 ms` | `4,0 tok/s` | `2,74` |
+| **`vk_w4_vega`** | **Vulkan `RADV RENOIR` (`wave=64`)** | **`w4_lm8_g32`** | `806 ms` | `1.774 ms` | `2.168 ms` | `4.644 ms` | **`9,5 tok/s`** | `1,00` |
+| `vk_e8_vega` | Vulkan `RADV RENOIR` (`wave=64`) | `e8_mlp_w3_gdn` | `854 ms` | `2.636 ms` | `3.222 ms` | `7.115 ms` | `6,5 tok/s` | `1,00` |
+
+> **Nota Zen 2 (15W) vs Zen 4 (AVX-512):** En Ryzen 9 7950X (AVX-512), el Trie acelera el decode **`1,89×`** (`19,6 → 37,1 tok/s`) porque sobra cómputo SIMD. En la 4750U (Zen 2 AVX2 a 15W), la CPU ya está cerca de su techo de cómputo AVX2 con `B=1`, por lo que el Trie aporta **`+12–13%`** neto (`8,6 → 9,6–9,7 tok/s`, bajando el total de `4,77 s` a `4,47 s` con `d=3`). Además, en Zen 2/Vega, **`w4_lm8_g32` es `1,5×–2,4×` más rápido** que `e8_mlp_w3_gdn`.
 
 *Contexto corto en RTX 3090 (`w4_lm8_g32`): **`257–261 tok/s`**, **`CODI K=4 + lm_head + argmax = 15,1 ms`**.*
 

@@ -154,7 +154,7 @@ def propose_from_table(trie_tbl: dict[str, list[int]], history: list[int], max_d
     return draft
 
 
-def run_cell(cell_name: str, lib_path: str, model_path: str, data: dict, use_trie: bool, dev_idx: int, threads: int) -> dict:
+def run_cell(cell_name: str, lib_path: str, model_path: str, data: dict, use_trie: bool, dev_idx: int, threads: int, max_draft: int = 3) -> dict:
     eos_ids = set(data["eos_ids"])
     trie_tbl = data["trie_table"]
     cases = data["cases"]
@@ -168,6 +168,7 @@ def run_cell(cell_name: str, lib_path: str, model_path: str, data: dict, use_tri
         eng.decode1(wt)
 
         pre_ms_l, ttft_ms_l, tot_ms_l, tps_l = [], [], [], []
+        tool_tps_l, tool_tot_l, prosa_tps_l = [], [], []
         tot_steps, tot_toks = 0, 0
         for idx, c in enumerate(cases, start=1):
             ids = c["short_ids"]
@@ -183,7 +184,7 @@ def run_cell(cell_name: str, lib_path: str, model_path: str, data: dict, use_tri
             cur = first
             while len(gen) < max_toks and cur not in eos_ids:
                 if use_trie:
-                    d = propose_from_table(trie_tbl, gen, max_draft=6)
+                    d = propose_from_table(trie_tbl, gen, max_draft=max_draft)
                     acc = eng.verify([cur] + d)
                     tot_steps += 1
                     tot_toks += len(acc)
@@ -211,16 +212,25 @@ def run_cell(cell_name: str, lib_path: str, model_path: str, data: dict, use_tri
             ttft_ms_l.append(ttft_ms)
             tot_ms_l.append(tot_ms)
             tps_l.append(tps)
-            print(f'@@TP hecho={idx} total={len(cases)} unidad=casos detalle="{cell_name} ({idx}/{len(cases)}) TTFT={ttft_ms:.0f}ms tot={tot_ms:.0f}ms {tps:.1f}t/s"', flush=True)
+            if c["tipo"] == "herramienta":
+                tool_tps_l.append(tps)
+                tool_tot_l.append(tot_ms)
+            else:
+                prosa_tps_l.append(tps)
+            print(f'@@TP hecho={idx} total={len(cases)} unidad=casos detalle="{cell_name} [{c["tipo"][:4]}] ({idx}/{len(cases)}) TTFT={ttft_ms:.0f}ms tot={tot_ms:.0f}ms {tps:.1f}t/s"', flush=True)
 
         return {
             "cell": cell_name,
             "device": eng.dev_desc,
+            "max_draft": max_draft if use_trie else 0,
             "open_ms": round(eng.open_ms, 1),
             "prefill_ms": round(statistics.mean(pre_ms_l), 1),
             "ttft_ms": round(statistics.mean(ttft_ms_l), 1),
             "total_ms": round(statistics.mean(tot_ms_l), 1),
+            "tool_total_ms": round(statistics.mean(tool_tot_l), 1) if tool_tot_l else 0.0,
             "decode_tps": round(statistics.mean(tps_l), 1),
+            "tool_decode_tps": round(statistics.mean(tool_tps_l), 1) if tool_tps_l else 0.0,
+            "prosa_decode_tps": round(statistics.mean(prosa_tps_l), 1) if prosa_tps_l else 0.0,
             "avg_acc": round(tot_toks / max(1, tot_steps), 2),
         }
     finally:
@@ -231,6 +241,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=str(Path.home() / "codi-bench"))
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--max-draft", type=int, default=3)
     ap.add_argument("--only-cell", default=None)
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--skip-existing", action="store_true")
@@ -254,7 +265,7 @@ def main() -> int:
 
     if args.only_cell:
         row = [p for p in plan if p[0] == args.only_cell][0]
-        res = run_cell(*row[:1], *row[1:3], data, *row[3:])
+        res = run_cell(*row[:1], *row[1:3], data, *row[3:], max_draft=args.max_draft)
         Path(args.out_json).write_text(json.dumps(res, indent=2))
         return 0
 
@@ -278,6 +289,7 @@ def main() -> int:
         rc = subprocess.run([
             sys.executable, str(Path(__file__).resolve()),
             "--dir", str(d), "--threads", str(args.threads),
+            "--max-draft", str(args.max_draft),
             "--only-cell", cname, "--out-json", str(cj),
         ]).returncode
         if rc != 0:
