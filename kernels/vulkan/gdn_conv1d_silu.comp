@@ -1,0 +1,43 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer MixedQkvBuf { float mixed_qkv[]; };
+layout(set = 0, binding = 1) readonly buffer ConvWBuf    { float conv_w[]; };
+layout(set = 0, binding = 2) readonly buffer ConvBBuf    { float conv_b[]; };
+layout(set = 0, binding = 3) buffer ConvStateBuf         { float conv_state[]; };
+layout(set = 0, binding = 4) writeonly buffer ConvOutBuf { float conv_out[]; };
+
+layout(push_constant) uniform PC {
+    uint conv_dim;
+    uint conv_k;
+    uint has_bias;
+} pc;
+
+float silu_f32(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.conv_dim) return;
+
+    uint km1 = pc.conv_k - 1u;
+    uint st_base = c * km1;
+    uint cw_base = c * pc.conv_k;
+
+    float x_new = mixed_qkv[c];
+    float acc = (pc.has_bias != 0u) ? conv_b[c] : 0.0;
+    for (uint j = 0u; j < km1; ++j) {
+        acc = fma(conv_state[st_base + j], conv_w[cw_base + j], acc);
+    }
+    acc = fma(x_new, conv_w[cw_base + km1], acc);
+
+    for (uint j = 0u; j + 1u < km1; ++j) {
+        conv_state[st_base + j] = conv_state[st_base + j + 1u];
+    }
+    if (km1 > 0u) {
+        conv_state[st_base + km1 - 1u] = x_new;
+    }
+
+    conv_out[c] = silu_f32(acc);
+}

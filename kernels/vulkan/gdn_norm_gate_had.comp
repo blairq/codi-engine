@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Qwen3_5RMSNormGated(o, z): rrms(o) * norm_w * SiLU(z) (direct weight, NO 1+!) + H_out FWHT
+// grid = (num_v_heads, 1, 1), local_size_x = 128 -> works for head_v_dim in {32, 64, 128, 256}.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer OutBuf         { float out_buf[]; };
+layout(set = 0, binding = 1) readonly buffer QkvzBuf { float qkvz[]; };
+layout(set = 0, binding = 2) readonly buffer NormWBuf { float norm_w[]; };
+
+layout(push_constant) uniform PC {
+    uint  head_v_dim;
+    uint  z_offset;       // conv_dim offset into qkvz
+    uint  had_out_block;
+    float eps;
+} pc;
+
+shared float s_o[256];
+shared float s_red[32];
+
+float silu_f32(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = hv * pc.head_v_dim;
+
+    float sq = 0.0;
+    for (uint i = tid; i < pc.head_v_dim; i += 128u) {
+        float v = out_buf[base + i];
+        s_o[i] = v;
+        sq = fma(v, v, sq);
+    }
+
+    float sg = subgroupAdd(sq);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red[gl_SubgroupID] = sg;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            tot += s_red[s];
+        }
+        s_red[0] = inversesqrt(tot / float(pc.head_v_dim) + pc.eps);
+    }
+    barrier();
+
+    float rrms = s_red[0];
+    for (uint i = tid; i < pc.head_v_dim; i += 128u) {
+        float z = qkvz[pc.z_offset + base + i];
+        s_o[i] = s_o[i] * rrms * norm_w[i] * silu_f32(z);
+    }
+    barrier();
+
+    if (pc.had_out_block > 0u && pc.had_out_block == pc.head_v_dim) {
+        uint n = pc.head_v_dim;
+        for (uint len = 1u; len < n; len <<= 1u) {
+            uint step = len << 1u;
+            for (uint idx = tid; idx < (n >> 1u); idx += 128u) {
+                uint blk = idx / len;
+                uint off = idx - blk * len;
+                uint i0 = blk * step + off;
+                uint i1 = i0 + len;
+                float a = s_o[i0];
+                float b = s_o[i1];
+                s_o[i0] = a + b;
+                s_o[i1] = a - b;
+            }
+            barrier();
+        }
+        float inv_sqrt_n = inversesqrt(float(n));
+        for (uint i = tid; i < n; i += 128u) {
+            s_o[i] *= inv_sqrt_n;
+        }
+        barrier();
+    }
+
+    for (uint i = tid; i < pc.head_v_dim; i += 128u) {
+        out_buf[base + i] = s_o[i];
+    }
+}

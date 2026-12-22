@@ -1,0 +1,159 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// QSA Split-K Attention Decode: grid = (num_q_heads, 32, 1), local_size_x = 64.
+// Supports head_dim in {64, 128, 256} and both KV INT8 and KV FP32.
+// Wave32 & Wave64 portable (zero hardcoded subgroupSize == 32).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QWorkBuf  { float q_work[]; };
+layout(set = 0, binding = 1) readonly buffer KCacheBuf { uint  k_cache[]; };
+layout(set = 0, binding = 2) readonly buffer KScaleBuf { float k_scales[]; };
+layout(set = 0, binding = 3) readonly buffer VCacheBuf { uint  v_cache[]; };
+layout(set = 0, binding = 4) readonly buffer VScaleBuf { float v_scales[]; };
+layout(set = 0, binding = 5) readonly buffer PosBuf    { int   cur_pos[]; };
+layout(set = 0, binding = 6) writeonly buffer PartOBuf { float part_o[]; };
+layout(set = 0, binding = 7) writeonly buffer PartMLBuf { float part_ml[]; };
+
+layout(push_constant) uniform PC {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint num_splits;
+    uint kv_int8;
+} pc;
+
+shared float s_red[16];
+
+float wg_sum64(float val, uint tx) {
+    float sg = subgroupAdd(val);
+    if (gl_SubgroupSize >= 64u) {
+        return sg;
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+        tot += s_red[s];
+    }
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint split = gl_WorkGroupID.y;
+    uint tx = gl_LocalInvocationID.x; // 0..63
+
+    uint rep = pc.num_q_heads / pc.num_kv_heads;
+    uint hkv = hq / rep;
+    uint E = pc.head_dim >> 6u; // 1 (D=64), 2 (D=128), 4 (D=256)
+
+    uint seq_len = uint(cur_pos[0] + 1);
+    uint chunk = (seq_len + pc.num_splits - 1u) / pc.num_splits;
+    uint t_start = split * chunk;
+    uint t_end = min(seq_len, t_start + chunk);
+
+    uint ml_idx = (hq * pc.num_splits + split) * 2u;
+    uint o_base = (hq * pc.num_splits + split) * pc.head_dim;
+
+    if (t_start >= t_end) {
+        if (tx == 0u) {
+            part_ml[ml_idx + 0u] = -1e30;
+            part_ml[ml_idx + 1u] = 0.0;
+        }
+        for (uint e = 0u; e < E; ++e) {
+            part_o[o_base + tx * E + e] = 0.0;
+        }
+        return;
+    }
+
+    float scale = inversesqrt(float(pc.head_dim));
+    float q_reg[4];
+    float o_acc[4];
+    uint q_base = hq * pc.head_dim + tx * E;
+    for (uint e = 0u; e < E; ++e) {
+        q_reg[e] = q_work[q_base + e] * scale;
+        o_acc[e] = 0.0;
+    }
+
+    float m_run = -1e30;
+    float l_run = 0.0;
+
+    if (pc.kv_int8 != 0u) {
+        uint d4 = pc.head_dim >> 2u;
+        for (uint t = t_start; t < t_end; ++t) {
+            uint sc_off = t * pc.num_kv_heads + hkv;
+            float k_sc = k_scales[sc_off];
+            float v_sc = v_scales[sc_off];
+            uint kv_u32_base = sc_off * d4;
+
+            float dot_local = 0.0;
+            if (E == 4u) {
+                int kw = int(k_cache[kv_u32_base + tx]);
+                dot_local = fma(q_reg[0], float(bitfieldExtract(kw, 0, 8)), dot_local);
+                dot_local = fma(q_reg[1], float(bitfieldExtract(kw, 8, 8)), dot_local);
+                dot_local = fma(q_reg[2], float(bitfieldExtract(kw, 16, 8)), dot_local);
+                dot_local = fma(q_reg[3], float(bitfieldExtract(kw, 24, 8)), dot_local);
+            } else {
+                for (uint e = 0u; e < E; ++e) {
+                    uint elem = tx * E + e;
+                    int kw = int(k_cache[kv_u32_base + (elem >> 2u)]);
+                    int shift = int((elem & 3u) * 8u);
+                    dot_local = fma(q_reg[e], float(bitfieldExtract(kw, shift, 8)), dot_local);
+                }
+            }
+
+            float score = wg_sum64(dot_local, tx) * k_sc;
+            float m_new = max(m_run, score);
+            float alpha = exp(m_run - m_new);
+            float p = exp(score - m_new);
+            float pv_sc = p * v_sc;
+
+            if (E == 4u) {
+                int vw = int(v_cache[kv_u32_base + tx]);
+                o_acc[0] = fma(pv_sc, float(bitfieldExtract(vw, 0, 8)), o_acc[0] * alpha);
+                o_acc[1] = fma(pv_sc, float(bitfieldExtract(vw, 8, 8)), o_acc[1] * alpha);
+                o_acc[2] = fma(pv_sc, float(bitfieldExtract(vw, 16, 8)), o_acc[2] * alpha);
+                o_acc[3] = fma(pv_sc, float(bitfieldExtract(vw, 24, 8)), o_acc[3] * alpha);
+            } else {
+                for (uint e = 0u; e < E; ++e) {
+                    uint elem = tx * E + e;
+                    int vw = int(v_cache[kv_u32_base + (elem >> 2u)]);
+                    int shift = int((elem & 3u) * 8u);
+                    o_acc[e] = fma(pv_sc, float(bitfieldExtract(vw, shift, 8)), o_acc[e] * alpha);
+                }
+            }
+
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+        }
+    } else {
+        for (uint t = t_start; t < t_end; ++t) {
+            uint kv_base = (t * pc.num_kv_heads + hkv) * pc.head_dim + tx * E;
+            float dot_local = 0.0;
+            for (uint e = 0u; e < E; ++e) {
+                dot_local = fma(q_reg[e], uintBitsToFloat(k_cache[kv_base + e]), dot_local);
+            }
+            float score = wg_sum64(dot_local, tx);
+            float m_new = max(m_run, score);
+            float alpha = exp(m_run - m_new);
+            float p = exp(score - m_new);
+            for (uint e = 0u; e < E; ++e) {
+                o_acc[e] = fma(p, uintBitsToFloat(v_cache[kv_base + e]), o_acc[e] * alpha);
+            }
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+        }
+    }
+
+    if (tx == 0u) {
+        part_ml[ml_idx + 0u] = m_run;
+        part_ml[ml_idx + 1u] = l_run;
+    }
+    for (uint e = 0u; e < E; ++e) {
+        part_o[o_base + tx * E + e] = o_acc[e];
+    }
+}

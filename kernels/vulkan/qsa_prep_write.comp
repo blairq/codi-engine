@@ -1,0 +1,190 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// QSA Prep + Write KV: q/k RMSNorm (already 1+w in .bacodi) + partial mRoPE + H_D + KV INT8/FP32 write.
+// grid = (num_q_heads + 2 * num_kv_heads, 1, 1), local_size_x = 64 -> Wave32 & Wave64 portable.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QkvgBuf   { float qkvg[]; };
+layout(set = 0, binding = 1) readonly buffer QNormBuf  { float q_norm_w[]; };
+layout(set = 0, binding = 2) readonly buffer KNormBuf  { float k_norm_w[]; };
+layout(set = 0, binding = 3) readonly buffer PosBuf    { int   cur_pos[]; };
+layout(set = 0, binding = 4) writeonly buffer QWorkBuf { float q_work[]; };
+layout(set = 0, binding = 5) writeonly buffer GateBuf  { float gate_out[]; };
+layout(set = 0, binding = 6) writeonly buffer KCache   { uint  k_cache[]; };
+layout(set = 0, binding = 7) writeonly buffer KScales  { float k_scales[]; };
+layout(set = 0, binding = 8) writeonly buffer VCache   { uint  v_cache[]; };
+layout(set = 0, binding = 9) writeonly buffer VScales  { float v_scales[]; };
+
+layout(push_constant) uniform PC {
+    uint  num_q_heads;
+    uint  num_kv_heads;
+    uint  head_dim;
+    uint  attn_output_gate;
+    uint  rotary_dim;
+    float rope_theta;
+    float eps;
+    uint  kv_int8;
+} pc;
+
+shared float s_vec[256];
+shared float s_red[16];
+
+void fwht_norm(uint n, uint tid) {
+    for (uint len = 1u; len < n; len <<= 1u) {
+        uint step = len << 1u;
+        for (uint idx = tid; idx < (n >> 1u); idx += 64u) {
+            uint blk = idx / len;
+            uint off = idx - blk * len;
+            uint i0 = blk * step + off;
+            uint i1 = i0 + len;
+            float a = s_vec[i0];
+            float b = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+        barrier();
+    }
+    float inv_sqrt_n = inversesqrt(float(n));
+    for (uint i = tid; i < n; i += 64u) {
+        s_vec[i] *= inv_sqrt_n;
+    }
+    barrier();
+}
+
+void main() {
+    uint bid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint q_proj_out = ((pc.attn_output_gate != 0u) ? 2u : 1u) * pc.num_q_heads * pc.head_dim;
+    uint kv_dim = pc.num_kv_heads * pc.head_dim;
+    uint pos = uint(cur_pos[0]);
+
+    bool is_q = (bid < pc.num_q_heads);
+    bool is_k = (!is_q && bid < pc.num_q_heads + pc.num_kv_heads);
+    uint h = is_q ? bid : (is_k ? (bid - pc.num_q_heads) : (bid - pc.num_q_heads - pc.num_kv_heads));
+
+    // 1. Load vector into shared memory
+    if (is_q) {
+        if (pc.attn_output_gate != 0u) {
+            uint base = h * (2u * pc.head_dim);
+            for (uint i = tid; i < pc.head_dim; i += 64u) {
+                s_vec[i] = qkvg[base + i];
+                gate_out[h * pc.head_dim + i] = qkvg[base + pc.head_dim + i];
+            }
+        } else {
+            for (uint i = tid; i < pc.head_dim; i += 64u) {
+                s_vec[i] = qkvg[h * pc.head_dim + i];
+            }
+        }
+    } else if (is_k) {
+        uint base = q_proj_out + h * pc.head_dim;
+        for (uint i = tid; i < pc.head_dim; i += 64u) {
+            s_vec[i] = qkvg[base + i];
+        }
+    } else {
+        uint base = q_proj_out + kv_dim + h * pc.head_dim;
+        for (uint i = tid; i < pc.head_dim; i += 64u) {
+            s_vec[i] = qkvg[base + i];
+        }
+    }
+    barrier();
+
+    // 2. Q & K: RMSNorm + partial mRoPE (NeoX rotate_half)
+    if (is_q || is_k) {
+        float sq = 0.0;
+        for (uint i = tid; i < pc.head_dim; i += 64u) {
+            sq = fma(s_vec[i], s_vec[i], sq);
+        }
+        float sg = subgroupAdd(sq);
+        if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += s_red[s];
+            s_red[0] = inversesqrt(tot / float(pc.head_dim) + pc.eps);
+        }
+        barrier();
+        float rrms = s_red[0];
+        if (is_q) {
+            for (uint i = tid; i < pc.head_dim; i += 64u) {
+                s_vec[i] = s_vec[i] * rrms * q_norm_w[i];
+            }
+        } else {
+            for (uint i = tid; i < pc.head_dim; i += 64u) {
+                s_vec[i] = s_vec[i] * rrms * k_norm_w[i];
+            }
+        }
+        barrier();
+
+        uint half_r = pc.rotary_dim >> 1u;
+        for (uint i = tid; i < half_r; i += 64u) {
+            float inv_freq = pow(pc.rope_theta, -float(2u * i) / float(pc.rotary_dim));
+            float ang = float(pos) * inv_freq;
+            float c = cos(ang);
+            float s = sin(ang);
+            float x1 = s_vec[i];
+            float x2 = s_vec[i + half_r];
+            s_vec[i] = x1 * c - x2 * s;
+            s_vec[i + half_r] = x2 * c + x1 * s;
+        }
+        barrier();
+    }
+
+    // 3. If kv_int8: rotate Q, K, V with H_{head_dim}
+    if (pc.kv_int8 != 0u) {
+        fwht_norm(pc.head_dim, tid);
+    }
+
+    // 4. Write result
+    if (is_q) {
+        for (uint i = tid; i < pc.head_dim; i += 64u) {
+            q_work[h * pc.head_dim + i] = s_vec[i];
+        }
+        return;
+    }
+
+    uint scale_idx = pos * pc.num_kv_heads + h;
+    if (pc.kv_int8 != 0u) {
+        float av = 0.0;
+        for (uint i = tid; i < pc.head_dim; i += 64u) {
+            av = max(av, abs(s_vec[i]));
+        }
+        float sg = subgroupMax(av);
+        if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+        barrier();
+        if (tid == 0u) {
+            float mx = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) mx = max(mx, s_red[s]);
+            float raw_sc = max(mx / 127.0, 6.103515625e-5); // 2^-14
+            // Exact FP16 scale quantization for bit-parity with CodiOracle / CUDA
+            float sc_f16 = unpackHalf2x16(packHalf2x16(vec2(raw_sc, 0.0))).x;
+            s_red[0] = sc_f16;
+            if (is_k) k_scales[scale_idx] = sc_f16;
+            else      v_scales[scale_idx] = sc_f16;
+        }
+        barrier();
+        float inv_sc = 1.0 / s_red[0];
+        uint d4 = pc.head_dim >> 2u;
+        uint cache_u32_base = scale_idx * d4;
+        for (uint j = tid; j < d4; j += 64u) {
+            int q0 = clamp(int(roundEven(s_vec[j * 4u + 0u] * inv_sc)), -127, 127);
+            int q1 = clamp(int(roundEven(s_vec[j * 4u + 1u] * inv_sc)), -127, 127);
+            int q2 = clamp(int(roundEven(s_vec[j * 4u + 2u] * inv_sc)), -127, 127);
+            int q3 = clamp(int(roundEven(s_vec[j * 4u + 3u] * inv_sc)), -127, 127);
+            uint packed = (uint(q0) & 0xFFu)
+                        | ((uint(q1) & 0xFFu) << 8u)
+                        | ((uint(q2) & 0xFFu) << 16u)
+                        | ((uint(q3) & 0xFFu) << 24u);
+            if (is_k) k_cache[cache_u32_base + j] = packed;
+            else      v_cache[cache_u32_base + j] = packed;
+        }
+    } else {
+        uint cache_f32_base = scale_idx * pc.head_dim;
+        for (uint i = tid; i < pc.head_dim; i += 64u) {
+            uint bits = floatBitsToUint(s_vec[i]);
+            if (is_k) k_cache[cache_f32_base + i] = bits;
+            else      v_cache[cache_f32_base + i] = bits;
+        }
+    }
+}

@@ -14,6 +14,7 @@ from codi_dev.format_io import Dtype
 from codi_dev.hadamard import hadamard_pow2
 from codi_dev.quant import (
     dequant_kv_int8_hadamard,
+    gptq_e8_quantize,
     gptq_quantize,
     pack_tensor,
     quant_kv_int8_hadamard,
@@ -70,6 +71,27 @@ class TestQuantRoundtrip(unittest.TestCase):
     def test_w2_and_w3_lloyd_g64_roundtrip(self) -> None:
         self._assert_bit_exact_roundtrip(Dtype.W2_LLOYD_G64)
         self._assert_bit_exact_roundtrip(Dtype.W3_LLOYD_G64)
+
+    def test_w2_e8_g64_roundtrip_and_block_gptq(self) -> None:
+        shape = (64, 256)
+        w = torch.randn(shape, dtype=torch.float32) * 0.15
+        raw, sc_raw, _, group_size = pack_tensor(w, Dtype.W2_E8_G64, H=None)
+        self.assertEqual(group_size, 64)
+        self.assertEqual(len(raw), shape[0] * (shape[1] // 8) * 2)  # 2.0 bpw exactos
+        w_unpacked = unpack_tensor(raw, sc_raw, shape, Dtype.W2_E8_G64)
+        _, _, w_ref = gptq_e8_quantize(w, None, group_size=64)
+        self.assertEqual((w_unpacked - w_ref).abs().max().item(), 0.0)
+
+        # Block-GPTQ E8 con Hessiana correlacionada debe mejorar MSE sobre RTN
+        u = torch.randn(512, shape[1])
+        x = (u + 0.5 * u.roll(1, dims=-1)) * torch.linspace(0.3, 4.0, shape[1])
+        H = x.T @ x
+        raw_g, sc_g, _, _ = pack_tensor(w, Dtype.W2_E8_G64, H=H)
+        w_gptq = unpack_tensor(raw_g, sc_g, shape, Dtype.W2_E8_G64)
+        y_ref = x @ w.T
+        err_rtn = (x @ w_unpacked.T - y_ref).pow(2).mean().item()
+        err_gptq = (x @ w_gptq.T - y_ref).pow(2).mean().item()
+        self.assertLess(err_gptq, err_rtn)
 
     def test_gptq_actorder_beats_rtn_on_correlated_hessian(self) -> None:
         # Activaciones con columnas de distinta varianza (outliers) -> GPTQ+actorder debe reducir MSE de salida

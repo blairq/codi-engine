@@ -61,13 +61,14 @@ PROFILES: dict[str, dict[str, Any]] = {
         "attn_qkvg": Dtype.W4_SYM_G64,
         "attn_o": Dtype.W4_SYM_G64,
         "lm_head": Dtype.W8_SYM_PC,
-        "embed": Dtype.FP16,
+        "embed": Dtype.W8_SYM_PC,
+        "prune_embed": True,
         "sensitive_layers": set(),
         "kv_int8": True,
     },
     "w4_lm8_g32": {
         # Perfil ganador medido en v10-codi-es: W4_SYM_G32 + actorder en capas,
-        # lm_head podado en W8_SYM_PC, in_proj_a/b en W16_FP16, KV INT8 H256
+        # lm_head y embed_tokens podados en W8_SYM_PC, in_proj_a/b en W16_FP16, KV INT8 H256
         "mlp": Dtype.W4_SYM_G32,
         "gdn_qkvz": Dtype.W4_SYM_G32,
         "gdn_ab": Dtype.W16_FP16,
@@ -75,7 +76,8 @@ PROFILES: dict[str, dict[str, Any]] = {
         "attn_qkvg": Dtype.W4_SYM_G32,
         "attn_o": Dtype.W4_SYM_G32,
         "lm_head": Dtype.W8_SYM_PC,
-        "embed": Dtype.FP16,
+        "embed": Dtype.W8_SYM_PC,
+        "prune_embed": True,
         "sensitive_layers": set(),
         "kv_int8": True,
     },
@@ -83,7 +85,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         # Precisión mixta quirúrgica:
         # - MLPs y GDN principales en W4_SYM_G64
         # - in_proj_a / in_proj_b de GDN en FP16 (W16_FP16)
-        # - Full-Attention (q/k/v/o_proj), lm_head podado y capas sensibles (0 y última) en W8_SYM_PC
+        # - Full-Attention (q/k/v/o_proj), lm_head/embed podados y capas sensibles (0 y última) en W8_SYM_PC
         "mlp": Dtype.W4_SYM_G64,
         "gdn_qkvz": Dtype.W4_SYM_G64,
         "gdn_ab": Dtype.W16_FP16,
@@ -91,7 +93,8 @@ PROFILES: dict[str, dict[str, Any]] = {
         "attn_qkvg": Dtype.W8_SYM_PC,
         "attn_o": Dtype.W8_SYM_PC,
         "lm_head": Dtype.W8_SYM_PC,
-        "embed": Dtype.FP16,
+        "embed": Dtype.W8_SYM_PC,
+        "prune_embed": True,
         "sensitive_layers": "first_and_last",
         "kv_int8": True,
     },
@@ -103,8 +106,28 @@ PROFILES: dict[str, dict[str, Any]] = {
         "attn_qkvg": Dtype.W8_SYM_PC,
         "attn_o": Dtype.W8_SYM_PC,
         "lm_head": Dtype.W8_SYM_PC,
-        "embed": Dtype.FP16,
+        "embed": Dtype.W8_SYM_PC,
+        "prune_embed": True,
         "sensitive_layers": "first_and_last",
+        "kv_int8": True,
+    },
+    "e8_mlp_w3_gdn": {
+        # Perfil ultra-liviano (~1.24 GB/tok, FnTop1=98.78%, FnExact=96.30% en PTQ):
+        # - MLPs en retículo vectorial E8 2-bit (W2_E8_G64)
+        # - GDN en W3_LLOYD_G64 + w_ab en W16_FP16
+        # - Full-Attn y capas sensibles (0 y última) en W4_SYM_G64
+        # - lm_head y embed_tokens podados en W8_SYM_PC + KV INT8 H256
+        "mlp": Dtype.W2_E8_G64,
+        "gdn_qkvz": Dtype.W3_LLOYD_G64,
+        "gdn_ab": Dtype.W16_FP16,
+        "gdn_out": Dtype.W3_LLOYD_G64,
+        "attn_qkvg": Dtype.W4_SYM_G64,
+        "attn_o": Dtype.W4_SYM_G64,
+        "lm_head": Dtype.W8_SYM_PC,
+        "embed": Dtype.W8_SYM_PC,
+        "prune_embed": True,
+        "sensitive_layers": "first_and_last",
+        "sensitive_dtype": Dtype.W4_SYM_G64,
         "kv_int8": True,
     },
     "w2mlp": {
@@ -179,6 +202,9 @@ def export_model_to_bacodi(
     prefix_token_ids: list[int] | None = None,
     actorder: bool = True,
     inplace: bool = False,
+    snapshot_device: str = "cpu",
+    progress_cb: Any = None,
+    override_sensitive_layers: set[int] | None = None,
 ) -> dict[str, Any]:
     """Exporta un modelo Qwen3.5 (HF o sintético compatible) a un archivo binario .bacodi."""
     if profile not in PROFILES:
@@ -224,24 +250,33 @@ def export_model_to_bacodi(
             layer_types.append("full_attention")
 
     # Sensibilidad de capas
-    sens_cfg = prof["sensitive_layers"]
-    if sens_cfg == "first_and_last":
-        sensitive_layers = {0, num_layers - 1}
+    if override_sensitive_layers is not None:
+        sensitive_layers = set(override_sensitive_layers)
     else:
-        sensitive_layers = set(sens_cfg)
+        sens_cfg = prof["sensitive_layers"]
+        if sens_cfg == "first_and_last":
+            sensitive_layers = {0, num_layers - 1}
+        else:
+            sensitive_layers = set(sens_cfg)
 
-    # Vocabulario podado
+    # Vocabulario podado (lm_head + opcionalmente embed_tokens)
     pruned = active_vocab_ids is not None
     if pruned:
         act_to_orig = np.ascontiguousarray(active_vocab_ids, dtype="<u4")
         orig_to_act = np.full(full_vocab_size, -1, dtype="<i4")
         for idx_act, idx_orig in enumerate(act_to_orig):
             orig_to_act[int(idx_orig)] = idx_act
-        lm_head_w = base.lm_head.weight.data[torch.from_numpy(act_to_orig.astype(np.int64)).to(base.lm_head.weight.device)]
+        act_idx_t = torch.from_numpy(act_to_orig.astype(np.int64)).to(base.lm_head.weight.device)
+        lm_head_w = base.lm_head.weight.data[act_idx_t]
+        if prof.get("prune_embed", False):
+            embed_w = text.embed_tokens.weight.data[act_idx_t.to(text.embed_tokens.weight.device)]
+        else:
+            embed_w = text.embed_tokens.weight.data
     else:
         act_to_orig = np.arange(full_vocab_size, dtype="<u4")
         orig_to_act = np.arange(full_vocab_size, dtype="<i4")
         lm_head_w = base.lm_head.weight.data
+        embed_w = text.embed_tokens.weight.data
 
     manifest = {
         "architecture": "qwen3_5_hybrid",
@@ -298,13 +333,14 @@ def export_model_to_bacodi(
     hess = hessians or {}
 
     # Embed y lm_head
-    _add_quantized_tensor(writer, "embed_tokens", text.embed_tokens.weight.data, prof["embed"])
+    _add_quantized_tensor(writer, "embed_tokens", embed_w, prof["embed"])
     _add_quantized_tensor(writer, "lm_head", lm_head_w, prof["lm_head"])
     if not rotate_hadamard:
         _add_quantized_tensor(writer, "norm.weight", _effective_rmsnorm_weight(text.norm), Dtype.FP32)
 
     for l, layer in enumerate(text.layers):
         is_sens = l in sensitive_layers
+        sens_dt = prof.get("sensitive_dtype", Dtype.W8_SYM_PC)
         if not rotate_hadamard:
             _add_quantized_tensor(writer, f"layers.{l}.input_layernorm.weight", _effective_rmsnorm_weight(layer.input_layernorm), Dtype.FP32)
             _add_quantized_tensor(writer, f"layers.{l}.post_attention_layernorm.weight", _effective_rmsnorm_weight(layer.post_attention_layernorm), Dtype.FP32)
@@ -314,8 +350,8 @@ def export_model_to_bacodi(
             w_qkvz = torch.cat([gdn.in_proj_qkv.weight.data, gdn.in_proj_z.weight.data], dim=0)
             w_ab = torch.cat([gdn.in_proj_b.weight.data, gdn.in_proj_a.weight.data], dim=0)
 
-            dt_qkvz = Dtype.W8_SYM_PC if (is_sens and prof["gdn_qkvz"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["gdn_qkvz"]
-            dt_out = Dtype.W8_SYM_PC if (is_sens and prof["gdn_out"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["gdn_out"]
+            dt_qkvz = sens_dt if (is_sens and prof["gdn_qkvz"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["gdn_qkvz"]
+            dt_out = sens_dt if (is_sens and prof["gdn_out"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["gdn_out"]
 
             _add_quantized_tensor(writer, f"layers.{l}.gdn.w_qkvz", w_qkvz, dt_qkvz, H=hess.get(f"model.layers.{l}.linear_attn.in_proj_qkv"), actorder=actorder)
             _add_quantized_tensor(writer, f"layers.{l}.gdn.w_ab", w_ab, prof["gdn_ab"])
@@ -331,8 +367,8 @@ def export_model_to_bacodi(
         else:
             attn = layer.self_attn
             w_qkvg = torch.cat([attn.q_proj.weight.data, attn.k_proj.weight.data, attn.v_proj.weight.data], dim=0)
-            dt_qkvg = Dtype.W8_SYM_PC if (is_sens and prof["attn_qkvg"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["attn_qkvg"]
-            dt_o = Dtype.W8_SYM_PC if (is_sens and prof["attn_o"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["attn_o"]
+            dt_qkvg = sens_dt if (is_sens and prof["attn_qkvg"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["attn_qkvg"]
+            dt_o = sens_dt if (is_sens and prof["attn_o"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["attn_o"]
 
             _add_quantized_tensor(writer, f"layers.{l}.attn.w_qkvg", w_qkvg, dt_qkvg, H=hess.get(f"model.layers.{l}.self_attn.q_proj"), actorder=actorder)
             _add_quantized_tensor(writer, f"layers.{l}.attn.q_norm.weight", _effective_rmsnorm_weight(attn.q_norm), Dtype.FP32)
@@ -344,18 +380,21 @@ def export_model_to_bacodi(
         # MLP
         mlp = layer.mlp
         w_gu = _interleave_gate_up(mlp.gate_proj.weight.data, mlp.up_proj.weight.data, eff_down)
-        dt_mlp = Dtype.W8_SYM_PC if (is_sens and prof["mlp"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["mlp"]
+        dt_mlp = sens_dt if (is_sens and prof["mlp"] not in (Dtype.FP32, Dtype.W16_FP16)) else prof["mlp"]
         _add_quantized_tensor(writer, f"layers.{l}.mlp.w_gate_up", w_gu, dt_mlp, H=hess.get(f"model.layers.{l}.mlp.gate_proj"), actorder=actorder)
         _add_quantized_tensor(writer, f"layers.{l}.mlp.down_proj", mlp.down_proj.weight.data, dt_mlp, H=hess.get(f"model.layers.{l}.mlp.down_proj"), actorder=actorder)
         if mlp.down_proj.bias is not None:
             _add_quantized_tensor(writer, f"layers.{l}.mlp.down_proj.bias", mlp.down_proj.bias.data, Dtype.FP32)
+
+        if progress_cb is not None:
+            progress_cb(l + 1, num_layers)
 
     out_path = Path(out_path)
     header = writer.write(out_path)
 
     # Si se pidió snapshot de prefijo, correr CodiOracle sobre el archivo recién escrito y re-escribir con Sección 5
     if prefix_token_ids:
-        with CodiOracle(out_path, mode="float_ref", device="cpu") as oracle:
+        with CodiOracle(out_path, mode="float_ref", device=snapshot_device) as oracle:
             st = oracle.new_empty_state()
             oracle.prefill(prefix_token_ids, st)
             writer.set_snapshot_prefix(prefix_token_ids)

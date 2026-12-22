@@ -202,7 +202,7 @@ class MiniQwen35(nn.Module):
     def __init__(self):
         super().__init__()
         self.config = SimpleNamespace(
-            hidden_size=160,  # 20 * 8 -> ejercita H_20 Paley (no simétrica) ⊗ H_8!
+            hidden_size=320,  # 20 * 16 -> ejercita H_20 Paley (no simétrica) ⊗ H_16 y es múltiplo de 64!
             intermediate_size=256,  # múltiplo de 64 y 128
             num_layers=2,
             layer_types=["linear_attention", "full_attention"],

@@ -31,9 +31,10 @@ class Dtype(IntEnum):
     W8_SYM_PC = 6
     W4_SYM_G64 = 10
     W4_TC_G128 = 11
-    W2_LLOYD_G64 = 12
+    W2_E8_G64 = 12
     W3_LLOYD_G64 = 13
     W4_SYM_G32 = 14
+    W2_LLOYD_G64 = 15
 
 
 class Flags(IntFlag):

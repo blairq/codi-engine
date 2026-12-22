@@ -1,0 +1,54 @@
+#version 450
+
+// Deterministic Argmax Stage 1 (tie-break by smallest index, zero atomicAdd, subgroup-size independent).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogitsBuf  { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer ValsBuf   { float block_vals[]; };
+layout(set = 0, binding = 2) writeonly buffer IdxsBuf   { uint  block_idxs[]; };
+
+layout(push_constant) uniform PC {
+    uint vocab_size;
+    uint num_blocks;
+} pc;
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint bid = gl_WorkGroupID.x;
+    uint stride = 256u * pc.num_blocks;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = bid * 256u + tid; i < pc.vocab_size; i += stride) {
+        float v = logits[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint  oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        block_vals[bid] = s_val[0];
+        block_idxs[bid] = s_idx[0];
+    }
+}

@@ -1,0 +1,53 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Canonical .bacodi FP32 GEMV.
+// 4 rows per workgroup, 64 threads per row -> Wave32 & Wave64 portable.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf    { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf    { vec4 w4[]; };
+layout(set = 0, binding = 2) readonly buffer BiasBuf { float bias[]; };
+layout(set = 0, binding = 3) buffer YBuf             { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint out_f;
+    uint in_f;
+    uint has_bias;
+    uint add_residual;
+} pc;
+
+shared float s_row[4][16];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.x * 4u + ty;
+
+    float acc = 0.0;
+    if (row < pc.out_f) {
+        uint k4 = pc.in_f >> 2u;
+        uint row_base = row * k4;
+        for (uint i = tx; i < k4; i += 64u) {
+            acc += dot(w4[row_base + i], x4[i]);
+        }
+    }
+
+    float sg = subgroupAdd(acc);
+    uint sg_size = min(gl_SubgroupSize, 64u);
+    uint sub_in_row = tx / sg_size;
+    if ((tx % sg_size) == 0u) {
+        s_row[ty][sub_in_row] = sg;
+    }
+    barrier();
+
+    if (tx == 0u && row < pc.out_f) {
+        uint n_sub = 64u / sg_size;
+        float tot = 0.0;
+        for (uint s = 0u; s < n_sub; ++s) {
+            tot += s_row[ty][s];
+        }
+        if (pc.has_bias != 0u) tot += bias[row];
+        y[row] = (pc.add_residual != 0u) ? (y[row] + tot) : tot;
+    }
+}

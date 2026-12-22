@@ -1,0 +1,53 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf   { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf    { vec4 w4[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { vec4 out4[]; };
+
+layout(push_constant) uniform PC {
+    uint  hidden_size;
+    float eps;
+    uint  has_weight;
+} pc;
+
+shared float s_red[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint d4 = pc.hidden_size >> 2u;
+
+    float sum_sq = 0.0;
+    for (uint i = tid; i < d4; i += 256u) {
+        vec4 v = x4[i];
+        sum_sq += dot(v, v);
+    }
+
+    float sg = subgroupAdd(sum_sq);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red[gl_SubgroupID] = sg;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            tot += s_red[s];
+        }
+        s_red[0] = inversesqrt(tot / float(pc.hidden_size) + pc.eps);
+    }
+    barrier();
+
+    float rrms = s_red[0];
+    if (pc.has_weight != 0u) {
+        for (uint i = tid; i < d4; i += 256u) {
+            out4[i] = x4[i] * rrms * w4[i];
+        }
+    } else {
+        for (uint i = tid; i < d4; i += 256u) {
+            out4[i] = x4[i] * rrms;
+        }
+    }
+}

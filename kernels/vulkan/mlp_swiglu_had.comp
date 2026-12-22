@@ -1,0 +1,62 @@
+#version 450
+
+// MLP SwiGLU + optional Hadamard H_blk (blk <= 512) in shared memory.
+// If do_hadamard != 0: grid = (intermediate_size / blk, 1, 1), gate_up interleaved by 2*blk.
+// If do_hadamard == 0: grid = ((intermediate_size + 255) / 256, 1, 1), gate_up = [gate(inter), up(inter)].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer GateUpBuf { float gate_up[]; };
+layout(set = 0, binding = 1) writeonly buffer ActBuf   { float mlp_act[]; };
+
+layout(push_constant) uniform PC {
+    uint blk;          // had_down_block if do_hadamard != 0, else intermediate_size
+    uint do_hadamard;
+} pc;
+
+shared float s_act[512];
+
+float silu_f32(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.do_hadamard == 0u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < pc.blk) {
+            mlp_act[i] = silu_f32(gate_up[i]) * gate_up[pc.blk + i];
+        }
+        return;
+    }
+
+    uint b_idx = gl_WorkGroupID.x;
+    uint g_base = b_idx * (2u * pc.blk);
+    uint u_base = g_base + pc.blk;
+
+    for (uint i = tid; i < pc.blk; i += 256u) {
+        s_act[i] = silu_f32(gate_up[g_base + i]) * gate_up[u_base + i];
+    }
+    barrier();
+
+    uint n = pc.blk;
+    for (uint len = 1u; len < n; len <<= 1u) {
+        uint step = len << 1u;
+        for (uint idx = tid; idx < (n >> 1u); idx += 256u) {
+            uint b = idx / len;
+            uint off = idx - b * len;
+            uint i0 = b * step + off;
+            uint i1 = i0 + len;
+            float va = s_act[i0];
+            float vb = s_act[i1];
+            s_act[i0] = va + vb;
+            s_act[i1] = va - vb;
+        }
+        barrier();
+    }
+
+    float inv_sqrt_n = inversesqrt(float(n));
+    uint out_base = b_idx * pc.blk;
+    for (uint i = tid; i < n; i += 256u) {
+        mlp_act[out_base + i] = s_act[i] * inv_sqrt_n;
+    }
+}

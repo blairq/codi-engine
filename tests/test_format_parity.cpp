@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
               << "    \"W8_SYM_PC\": " << static_cast<uint16_t>(Dtype::W8_SYM_PC) << ",\n"
               << "    \"W4_SYM_G64\": " << static_cast<uint16_t>(Dtype::W4_SYM_G64) << ",\n"
               << "    \"W4_TC_G128\": " << static_cast<uint16_t>(Dtype::W4_TC_G128) << ",\n"
+              << "    \"W2_E8_G64\": " << static_cast<uint16_t>(Dtype::W2_E8_G64) << ",\n"
               << "    \"W2_LLOYD_G64\": " << static_cast<uint16_t>(Dtype::W2_LLOYD_G64) << ",\n"
               << "    \"W3_LLOYD_G64\": " << static_cast<uint16_t>(Dtype::W3_LLOYD_G64) << ",\n"
               << "    \"W4_SYM_G32\": " << static_cast<uint16_t>(Dtype::W4_SYM_G32) << "\n"

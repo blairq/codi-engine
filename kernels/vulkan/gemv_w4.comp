@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Canonical .bacodi W4_SYM_G32 / W4_SYM_G64 GEMV (zero repacking!).
+// 4 rows per workgroup, 64 threads per row -> works identically on Wave32 & Wave64.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf     { vec4 x4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf     { uint w_u32[]; };
+layout(set = 0, binding = 2) readonly buffer ScaleBuf { uint s_u32[]; };
+layout(set = 0, binding = 3) readonly buffer BiasBuf  { float bias[]; };
+layout(set = 0, binding = 4) buffer YBuf              { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint out_f;
+    uint in_f;
+    uint group_size;   // 32 or 64
+    uint has_bias;
+    uint add_residual;
+} pc;
+
+shared float s_row[4][16];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x; // 0..63
+    uint ty = gl_LocalInvocationID.y; // 0..3
+    uint row = gl_WorkGroupID.x * 4u + ty;
+
+    float acc = 0.0;
+    if (row < pc.out_f) {
+        uint words_per_row = pc.in_f >> 3u;           // 8 weights (4 bytes) per uint32
+        uint words_per_g   = pc.group_size >> 3u;     // 4 for G32, 8 for G64
+        uint n_groups      = pc.in_f / pc.group_size;
+        uint half_v4       = pc.group_size >> 3u;     // (group_size / 2) / 4 = 4 for G32, 8 for G64
+        uint row_w_base    = row * words_per_row;
+        uint row_s_base    = row * n_groups;
+
+        for (uint w = tx; w < words_per_row; w += 64u) {
+            uint word = w_u32[row_w_base + w];
+            uint g = w / words_per_g;
+            uint w_in_g = w - g * words_per_g;
+
+            uint s_idx = row_s_base + g;
+            vec2 sh = unpackHalf2x16(s_u32[s_idx >> 1u]);
+            float sc = ((s_idx & 1u) == 0u) ? sh.x : sh.y;
+
+            uint x4_lo_idx = (g * (pc.group_size >> 2u)) + w_in_g;
+            vec4 x_lo = x4[x4_lo_idx];
+            vec4 x_hi = x4[x4_lo_idx + half_v4];
+
+            vec4 q_lo = vec4(
+                float(int(word & 0xFu) - 8),
+                float(int((word >> 8u) & 0xFu) - 8),
+                float(int((word >> 16u) & 0xFu) - 8),
+                float(int((word >> 24u) & 0xFu) - 8)
+            );
+            vec4 q_hi = vec4(
+                float(int((word >> 4u) & 0xFu) - 8),
+                float(int((word >> 12u) & 0xFu) - 8),
+                float(int((word >> 20u) & 0xFu) - 8),
+                float(int((word >> 28u) & 0xFu) - 8)
+            );
+
+            float p = dot(q_lo, x_lo) + dot(q_hi, x_hi);
+            acc = fma(p, sc, acc);
+        }
+    }
+
+    float sg = subgroupAdd(acc);
+    uint sg_size = min(gl_SubgroupSize, 64u);
+    uint sub_in_row = tx / sg_size;
+    if ((tx % sg_size) == 0u) {
+        s_row[ty][sub_in_row] = sg;
+    }
+    barrier();
+
+    if (tx == 0u && row < pc.out_f) {
+        uint n_sub = 64u / sg_size;
+        float tot = 0.0;
+        for (uint s = 0u; s < n_sub; ++s) {
+            tot += s_row[ty][s];
+        }
+        if (pc.has_bias != 0u) tot += bias[row];
+        y[row] = (pc.add_residual != 0u) ? (y[row] + tot) : tot;
+    }
+}

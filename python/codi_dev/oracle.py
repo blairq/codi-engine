@@ -534,8 +534,16 @@ class CodiOracle:
         state: SessionState,
         dump_dir: str | Path | None = None,
     ) -> torch.Tensor:
-        ids = torch.as_tensor(token_ids, dtype=torch.long, device=self.device)
-        embeds = self._weights["embed_tokens"][ids]
+        emb = self._weights["embed_tokens"]
+        ids_list = token_ids.tolist() if isinstance(token_ids, torch.Tensor) else list(token_ids)
+        if self.vocab is not None and (self.flags & Flags.PRUNED_LM_HEAD) and emb.shape[0] == self.vocab.act_to_orig.size:
+            o2a = self.vocab.orig_to_act
+            fb = int(o2a[220]) if (o2a.size > 220 and o2a[220] >= 0) else 0
+            mapped = [int(o2a[t]) if (0 <= t < o2a.size and o2a[t] >= 0) else fb for t in ids_list]
+            ids = torch.as_tensor(mapped, dtype=torch.long, device=self.device)
+        else:
+            ids = torch.as_tensor(ids_list, dtype=torch.long, device=self.device)
+        embeds = emb[ids]
         return self.forward_embeds(embeds, state, dump_dir=dump_dir)
 
     @torch.no_grad()

@@ -1,0 +1,117 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Split-V Delta Rule in FP32: grid = (num_v_heads, head_v_dim / 32, 1), local_size_x = 32.
+// Works identically on Wave32 & Wave64. Keeps S tile [head_k_dim][32] in shared memory -> 1 read + 1 write VRAM!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ConvOutBuf { float conv_out[]; };
+layout(set = 0, binding = 1) readonly buffer AbBuf      { float ab_all[]; };
+layout(set = 0, binding = 2) readonly buffer ALogBuf    { float A_log[]; };
+layout(set = 0, binding = 3) readonly buffer DtBiasBuf  { float dt_bias[]; };
+layout(set = 0, binding = 4) buffer StateBuf            { float S_all[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf    { float out_raw[]; };
+
+layout(push_constant) uniform PC {
+    uint num_k_heads;
+    uint num_v_heads;
+    uint head_k_dim;
+    uint head_v_dim;
+} pc;
+
+shared float s_q[128];
+shared float s_k[128];
+shared float s_S[128 * 32];
+shared float s_red_q[8];
+shared float s_red_k[8];
+
+float sigmoid_f32(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float softplus_f32(float x) {
+    return (x > 20.0) ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint v_tile = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x; // 0..31
+    uint v_idx = v_tile * 32u + lane;
+
+    uint rep = pc.num_v_heads / pc.num_k_heads;
+    uint hk = hv / rep;
+    uint key_dim = pc.num_k_heads * pc.head_k_dim;
+
+    uint q_base = hk * pc.head_k_dim;
+    uint k_base = key_dim + hk * pc.head_k_dim;
+    uint v_base = 2u * key_dim + hv * pc.head_v_dim;
+
+    // 1. L2-norm of q (with 1/sqrt(Dk)) and k
+    float q_sq = 0.0;
+    float k_sq = 0.0;
+    for (uint i = lane; i < pc.head_k_dim; i += 32u) {
+        float qv = conv_out[q_base + i];
+        float kv = conv_out[k_base + i];
+        s_q[i] = qv;
+        s_k[i] = kv;
+        q_sq = fma(qv, qv, q_sq);
+        k_sq = fma(kv, kv, k_sq);
+    }
+
+    float sg_q = subgroupAdd(q_sq);
+    float sg_k = subgroupAdd(k_sq);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_red_q[gl_SubgroupID] = sg_q;
+        s_red_k[gl_SubgroupID] = sg_k;
+    }
+    barrier();
+
+    if (lane == 0u) {
+        float tq = 0.0;
+        float tk = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            tq += s_red_q[s];
+            tk += s_red_k[s];
+        }
+        s_red_q[0] = inversesqrt(tq + 1e-6) * inversesqrt(float(pc.head_k_dim));
+        s_red_k[0] = inversesqrt(tk + 1e-6);
+    }
+    barrier();
+
+    float q_scale = s_red_q[0];
+    float k_scale = s_red_k[0];
+    for (uint i = lane; i < pc.head_k_dim; i += 32u) {
+        s_q[i] *= q_scale;
+        s_k[i] *= k_scale;
+    }
+    barrier();
+
+    float b_val = ab_all[hv];
+    float a_val = ab_all[pc.num_v_heads + hv];
+    float beta = sigmoid_f32(b_val);
+    float g = -exp(A_log[hv]) * softplus_f32(a_val + dt_bias[hv]);
+    float decay = exp(g);
+
+    uint S_base = hv * pc.head_k_dim * pc.head_v_dim;
+
+    // 2. Pass 1: read S from VRAM -> decay -> store in smem & accumulate kv_mem
+    float kv_mem = 0.0;
+    for (uint k_idx = 0u; k_idx < pc.head_k_dim; ++k_idx) {
+        float s_val = S_all[S_base + k_idx * pc.head_v_dim + v_idx] * decay;
+        s_S[k_idx * 32u + lane] = s_val;
+        kv_mem = fma(s_val, s_k[k_idx], kv_mem);
+    }
+
+    float delta = (conv_out[v_base + v_idx] - kv_mem) * beta;
+
+    // 3. Pass 2: update S in smem -> write once to VRAM & accumulate o_val
+    float o_val = 0.0;
+    for (uint k_idx = 0u; k_idx < pc.head_k_dim; ++k_idx) {
+        float s_new = fma(s_k[k_idx], delta, s_S[k_idx * 32u + lane]);
+        S_all[S_base + k_idx * pc.head_v_dim + v_idx] = s_new;
+        o_val = fma(s_new, s_q[k_idx], o_val);
+    }
+
+    out_raw[hv * pc.head_v_dim + v_idx] = o_val;
+}

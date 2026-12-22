@@ -23,9 +23,10 @@ enum class Dtype : uint16_t {
     W8_SYM_PC    = 6,   // INT8 simétrico per-channel [-127, 127] + escala FP16/FP32 por fila
     W4_SYM_G64   = 10,  // uint4 (+8 bias), group_size=64, escala FP16 por grupo
     W4_TC_G128   = 11,  // Formato SK-60 / Marlin s8 (m16n8k32), group_size=128
-    W2_LLOYD_G64 = 12,  // 2-bit índices {0..3} sobre C_2b, group_size=64, std FP16 por grupo
+    W2_E8_G64    = 12,  // Retículo vectorial E8P 2-bit (uint16 = cb8 | signs8 cada 8 pesos), group_size=64
     W3_LLOYD_G64 = 13,  // 3-bit planar (lo2 + hi1) sobre C_3b, group_size=64, std FP16 por grupo
     W4_SYM_G32   = 14,  // uint4 (+8 bias), group_size=32, escala FP16 por grupo
+    W2_LLOYD_G64 = 15,  // 2-bit escalar Lloyd-Max {0..3} sobre C_2b, group_size=64 (experimental)
 };
 
 enum Flags : uint32_t {

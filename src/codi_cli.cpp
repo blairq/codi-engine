@@ -13,6 +13,7 @@ int main(int argc, char** argv) {
     int device = 0;
     int bench_decode = 0;
     int bench_codi = 0;
+    bool do_profile = false;
 
     for (int i = 1; i < argc; ++i) {
         if ((std::strcmp(argv[i], "-m") == 0 || std::strcmp(argv[i], "--model") == 0) && i + 1 < argc) {
@@ -23,6 +24,8 @@ int main(int argc, char** argv) {
             bench_decode = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--bench-codi") == 0 && i + 1 < argc) {
             bench_codi = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--profile") == 0) {
+            do_profile = true;
         }
     }
 
@@ -84,6 +87,17 @@ int main(int argc, char** argv) {
         double total_s = std::chrono::duration<double>(d1 - d0).count();
         double tok_s = bench_decode / total_s;
         std::printf(",\"decode_tok_per_s\":%.2f,\"decode_ms_per_tok\":%.3f", tok_s, (total_s * 1000.0) / bench_decode);
+    }
+
+    if (do_profile) {
+        codi_profile_breakdown_t pr{};
+        codi_engine_profile_step(eng, &pr);
+        std::printf(
+            ",\"profile\":{\"gemv_w4_ms\":%.3f,\"gemv_w8_lm_ms\":%.3f,\"gemv_fp16_ms\":%.3f,"
+            "\"gdn_ms\":%.3f,\"qsa_ms\":%.3f,\"mlp_act_ms\":%.3f,\"rmsnorm_ms\":%.3f,"
+            "\"codi_bridge_ms\":%.3f,\"sum_ms\":%.3f}",
+            pr.gemv_w4_ms, pr.gemv_w8_lm_ms, pr.gemv_fp16_ms,
+            pr.gdn_ms, pr.qsa_ms, pr.mlp_act_ms, pr.rmsnorm_ms, pr.codi_bridge_ms, pr.total_ms);
     }
 
     std::printf("}\n");

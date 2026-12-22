@@ -1,0 +1,100 @@
+#version 450
+
+// QSA Split-K Reduction + H_D inverse (if kv_int8) + sigmoid(gate) + H_o FWHT.
+// grid = (num_q_heads, 1, 1), local_size_x = 64 -> works for head_dim in {64, 128, 256}.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PartOBuf  { float part_o[]; };
+layout(set = 0, binding = 1) readonly buffer PartMLBuf { float part_ml[]; };
+layout(set = 0, binding = 2) readonly buffer GateBuf   { float gate_in[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf   { float attn_out[]; };
+
+layout(push_constant) uniform PC {
+    uint head_dim;
+    uint num_splits;
+    uint has_gate;
+    uint had_o_block;
+    uint kv_int8;
+} pc;
+
+shared float s_vec[256];
+
+float sigmoid_f32(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+void fwht_norm(uint n, uint tid) {
+    for (uint len = 1u; len < n; len <<= 1u) {
+        uint step = len << 1u;
+        for (uint idx = tid; idx < (n >> 1u); idx += 64u) {
+            uint blk = idx / len;
+            uint off = idx - blk * len;
+            uint i0 = blk * step + off;
+            uint i1 = i0 + len;
+            float a = s_vec[i0];
+            float b = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+        barrier();
+    }
+    float inv_sqrt_n = inversesqrt(float(n));
+    for (uint i = tid; i < n; i += 64u) {
+        s_vec[i] *= inv_sqrt_n;
+    }
+    barrier();
+}
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    // 1. Deterministic online-softmax reduction across splits
+    float m_tot = -1e30;
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+        uint ml_idx = (hq * pc.num_splits + s) * 2u;
+        float l_s = part_ml[ml_idx + 1u];
+        if (l_s > 0.0) {
+            m_tot = max(m_tot, part_ml[ml_idx + 0u]);
+        }
+    }
+
+    for (uint i = tid; i < pc.head_dim; i += 64u) {
+        float l_tot = 0.0;
+        float o_tot = 0.0;
+        for (uint s = 0u; s < pc.num_splits; ++s) {
+            uint ml_idx = (hq * pc.num_splits + s) * 2u;
+            float l_s = part_ml[ml_idx + 1u];
+            if (l_s > 0.0) {
+                float w = exp(part_ml[ml_idx + 0u] - m_tot);
+                l_tot += l_s * w;
+                uint o_idx = (hq * pc.num_splits + s) * pc.head_dim + i;
+                o_tot = fma(part_o[o_idx], w, o_tot);
+            }
+        }
+        s_vec[i] = (l_tot > 0.0) ? (o_tot / l_tot) : 0.0;
+    }
+    barrier();
+
+    // 2. Inverse H_{head_dim} before gate if kv_int8
+    if (pc.kv_int8 != 0u) {
+        fwht_norm(pc.head_dim, tid);
+    }
+
+    // 3. Qwen3.5 attn_output_gate
+    if (pc.has_gate != 0u) {
+        for (uint i = tid; i < pc.head_dim; i += 64u) {
+            s_vec[i] *= sigmoid_f32(gate_in[hq * pc.head_dim + i]);
+        }
+        barrier();
+    }
+
+    // 4. Online Hadamard H_o before o_proj
+    if (pc.had_o_block > 0u && pc.had_o_block == pc.head_dim) {
+        fwht_norm(pc.head_dim, tid);
+    }
+
+    for (uint i = tid; i < pc.head_dim; i += 64u) {
+        attn_out[hq * pc.head_dim + i] = s_vec[i];
+    }
+}

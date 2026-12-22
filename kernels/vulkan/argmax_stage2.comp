@@ -1,0 +1,46 @@
+#version 450
+
+// Deterministic Argmax Stage 2 + optional act_to_orig remapping.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ValsBuf    { float block_vals[]; };
+layout(set = 0, binding = 1) readonly buffer IdxsBuf    { uint  block_idxs[]; };
+layout(set = 0, binding = 2) readonly buffer MapBuf     { uint  act_to_orig[]; };
+layout(set = 0, binding = 3) writeonly buffer OutTokBuf { uint  out_token[]; };
+
+layout(push_constant) uniform PC {
+    uint num_blocks;
+    uint has_act_to_orig;
+} pc;
+
+shared float s_val[64];
+shared uint  s_idx[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < pc.num_blocks) {
+        s_val[tid] = block_vals[tid];
+        s_idx[tid] = block_idxs[tid];
+    } else {
+        s_val[tid] = -3.402823466e+38;
+        s_idx[tid] = 0xFFFFFFFFu;
+    }
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            uint  oi = s_idx[tid + s];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint fi = s_idx[0];
+        out_token[0] = (pc.has_act_to_orig != 0u) ? act_to_orig[fi] : fi;
+    }
+}

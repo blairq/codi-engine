@@ -8,7 +8,7 @@
 
 namespace codi::cuda_kernels {
 
-inline constexpr int kQsaNumSplits = 16;
+inline constexpr int kQsaNumSplits = 32;
 
 #ifdef __CUDACC__
 
@@ -66,11 +66,25 @@ __device__ __forceinline__ void fwht_smem_norm(float* smem, int n, int tid, int 
 
 #endif // __CUDACC__
 
-// 1) Super-Kernel GEMV + RMSNorm + Embed Lookup
+// 1) Super-Kernel GEMV + RMSNorm + Embed Lookup + Repacking GPU W4 transpuesto por warp (<3 ms en open)
+void launch_repack_w4_for_gpu(
+    const uint8_t* d_src_canonical,
+    const __half* d_src_scales,
+    uint32_t* d_dst_repacked,
+    __half* d_dst_scales,
+    int out_f,
+    int in_f,
+    int group_size,
+    cudaStream_t stream);
+
 void launch_embed_lookup(
     const void* embed_w,
+    const __half* embed_scales_or_null,
     codi::fmt::Dtype embed_dtype,
     const uint32_t* d_token_id,
+    const int32_t* d_orig_to_act_or_null,
+    uint32_t full_vocab_size,
+    uint32_t fallback_act_id,
     float* d_out_x,
     int hidden_size,
     cudaStream_t stream);

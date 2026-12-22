@@ -1,0 +1,52 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbedBuf      { uint embed_u32[]; };
+layout(set = 0, binding = 1) readonly buffer EmbedScaleBuf { uint embed_scales_u32[]; };
+layout(set = 0, binding = 2) readonly buffer OrigToActBuf  { int  orig_to_act[]; };
+layout(set = 0, binding = 3) readonly buffer TokenBuf      { uint in_token[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf       { float out_x[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden_size;
+    uint mode;            // 0 = FP32, 1 = FP16/W16_FP16, 2 = W8_SYM_PC
+    uint is_pruned;       // 1 if embed_tokens is pruned to [V_act, D] using orig_to_act
+    uint num_rows;        // embed_tokens.out_f
+    uint full_vocab_size; // length of orig_to_act
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.hidden_size) return;
+
+    uint tok = in_token[0];
+    uint row = tok;
+    if (pc.is_pruned != 0u) {
+        int mapped = (tok < pc.full_vocab_size) ? orig_to_act[tok] : -1;
+        if (mapped < 0 || uint(mapped) >= pc.num_rows) {
+            out_x[i] = 0.0;
+            return;
+        }
+        row = uint(mapped);
+    } else if (row >= pc.num_rows) {
+        out_x[i] = 0.0;
+        return;
+    }
+
+    if (pc.mode == 0u) {
+        uint idx = row * pc.hidden_size + i;
+        out_x[i] = uintBitsToFloat(embed_u32[idx]);
+    } else if (pc.mode == 1u) {
+        uint elem = row * pc.hidden_size + i;
+        uint word = embed_u32[elem >> 1u];
+        vec2 h = unpackHalf2x16(word);
+        out_x[i] = ((elem & 1u) == 0u) ? h.x : h.y;
+    } else {
+        uint elem = row * pc.hidden_size + i;
+        int word = int(embed_u32[elem >> 2u]);
+        int q = bitfieldExtract(word, int((elem & 3u) * 8u), 8);
+        vec2 sh = unpackHalf2x16(embed_scales_u32[row >> 1u]);
+        float sc = ((row & 1u) == 0u) ? sh.x : sh.y;
+        out_x[i] = float(q) * sc;
+    }
+}

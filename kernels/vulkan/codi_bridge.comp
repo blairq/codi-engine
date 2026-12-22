@@ -1,0 +1,170 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Exact Kronecker CODI Bridge (handles asymmetric H20 Paley!):
+//   ((rrms(x) @ Q_res^T) * gamma_final) @ Q_res
+// Also supports power-of-2 hidden_size (h_outer_dim == 0) and non-rotated models.
+// grid = (1, 1, 1), local_size_x = 256 -> Wave32 & Wave64 portable.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer XResBuf           { float x_res[]; };
+layout(set = 0, binding = 1) readonly buffer HOutBuf  { float h_outer[]; };
+layout(set = 0, binding = 2) readonly buffer GammaBuf { float gamma_final[]; };
+
+layout(push_constant) uniform PC {
+    uint  hidden_size;
+    uint  h_outer_dim;
+    float eps;
+    uint  is_rotated;
+    uint  has_gamma;
+} pc;
+
+shared float s_a[4096];
+shared float s_b[4096];
+shared float s_red[64];
+
+void fwht_sa_norm(uint n, uint tid) {
+    for (uint len = 1u; len < n; len <<= 1u) {
+        uint step = len << 1u;
+        for (uint idx = tid; idx < (n >> 1u); idx += 256u) {
+            uint blk = idx / len;
+            uint off = idx - blk * len;
+            uint i0 = blk * step + off;
+            uint i1 = i0 + len;
+            float a = s_a[i0];
+            float b = s_a[i1];
+            s_a[i0] = a + b;
+            s_a[i1] = a - b;
+        }
+        barrier();
+    }
+    float inv_sqrt_n = inversesqrt(float(n));
+    for (uint i = tid; i < n; i += 256u) {
+        s_a[i] *= inv_sqrt_n;
+    }
+    barrier();
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.hidden_size;
+
+    // 1. Unit RMSNorm of x_res
+    float sq = 0.0;
+    for (uint i = tid; i < D; i += 256u) {
+        float v = x_res[i];
+        s_a[i] = v;
+        sq = fma(v, v, sq);
+    }
+
+    float sg = subgroupAdd(sq);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = sg;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += s_red[s];
+        s_red[0] = inversesqrt(tot / float(D) + pc.eps);
+    }
+    barrier();
+    float rrms = s_red[0];
+
+    for (uint i = tid; i < D; i += 256u) {
+        s_a[i] *= rrms;
+    }
+    barrier();
+
+    if (pc.is_rotated == 0u) {
+        for (uint i = tid; i < D; i += 256u) {
+            x_res[i] = (pc.has_gamma != 0u) ? (s_a[i] * gamma_final[i]) : s_a[i];
+        }
+        return;
+    }
+
+    if (pc.h_outer_dim == 0u) {
+        fwht_sa_norm(D, tid);
+        for (uint i = tid; i < D; i += 256u) {
+            s_a[i] *= gamma_final[i];
+        }
+        barrier();
+        fwht_sa_norm(D, tid);
+        for (uint i = tid; i < D; i += 256u) {
+            x_res[i] = s_a[i];
+        }
+        return;
+    }
+
+    // Kronecker case: D = M * N (e.g., 2560 = 20 * 128, or 320 = 20 * 16)
+    uint M = pc.h_outer_dim;
+    uint N = D / M;
+    uint pairs_per_row = N >> 1u;
+    uint total_pairs = M * pairs_per_row;
+    float inv_sqrt_n = inversesqrt(float(N));
+
+    // 2a. Apply H_inner to each of the M rows of length N
+    for (uint len = 1u; len < N; len <<= 1u) {
+        uint step = len << 1u;
+        for (uint idx = tid; idx < total_pairs; idx += 256u) {
+            uint row = idx / pairs_per_row;
+            uint p = idx - row * pairs_per_row;
+            uint blk = p / len;
+            uint off = p - blk * len;
+            uint i0 = row * N + blk * step + off;
+            uint i1 = i0 + len;
+            float a = s_a[i0];
+            float b = s_a[i1];
+            s_a[i0] = a + b;
+            s_a[i1] = a - b;
+        }
+        barrier();
+    }
+    for (uint i = tid; i < D; i += 256u) {
+        s_a[i] *= inv_sqrt_n;
+    }
+    barrier();
+
+    // 2b. Un-rotate H_outer @ s_a (H_outer NOT transposed!) and multiply by gamma_final
+    for (uint idx = tid; idx < D; idx += 256u) {
+        uint r = idx / N;
+        uint c = idx - r * N;
+        float acc = 0.0;
+        uint ho_base = r * M;
+        for (uint k = 0u; k < M; ++k) {
+            acc = fma(h_outer[ho_base + k], s_a[k * N + c], acc);
+        }
+        s_b[idx] = acc * gamma_final[idx];
+    }
+    barrier();
+
+    // 3a. Re-rotate H_outer^T @ s_b (H_outer TRANSPOSED!)
+    for (uint idx = tid; idx < D; idx += 256u) {
+        uint r = idx / N;
+        uint c = idx - r * N;
+        float acc = 0.0;
+        for (uint k = 0u; k < M; ++k) {
+            acc = fma(h_outer[k * M + r], s_b[k * N + c], acc);
+        }
+        s_a[idx] = acc;
+    }
+    barrier();
+
+    // 3b. Apply H_inner to each of the M rows of length N
+    for (uint len = 1u; len < N; len <<= 1u) {
+        uint step = len << 1u;
+        for (uint idx = tid; idx < total_pairs; idx += 256u) {
+            uint row = idx / pairs_per_row;
+            uint p = idx - row * pairs_per_row;
+            uint blk = p / len;
+            uint off = p - blk * len;
+            uint i0 = row * N + blk * step + off;
+            uint i1 = i0 + len;
+            float a = s_a[i0];
+            float b = s_a[i1];
+            s_a[i0] = a + b;
+            s_a[i1] = a - b;
+        }
+        barrier();
+    }
+    for (uint i = tid; i < D; i += 256u) {
+        x_res[i] = s_a[i] * inv_sqrt_n;
+    }
+}

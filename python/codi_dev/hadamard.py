@@ -216,7 +216,12 @@ def rotate_qwen35_model(
     if base.lm_head.weight.data_ptr() == text.embed_tokens.weight.data_ptr():
         base.lm_head.weight = nn.Parameter(base.lm_head.weight.data.clone())
 
-    text.embed_tokens.weight.data.copy_((text.embed_tokens.weight.data.to(torch.float64) @ q).to(dtype))
+    # Rotar embed_tokens por chunks en FP64 para evitar picos de VRAM (>4.7 GB en V=248k)
+    emb_w = text.embed_tokens.weight.data
+    chunk_v = 16384
+    for i0 in range(0, emb_w.shape[0], chunk_v):
+        i1 = min(i0 + chunk_v, emb_w.shape[0])
+        emb_w[i0:i1].copy_((emb_w[i0:i1].to(torch.float64) @ q).to(dtype))
 
     h_down = hadamard_pow2(had_down_block, dtype=torch.float64, device=dev) if had_down_block > 0 else None
     h_o = hadamard_pow2(had_o_block, dtype=torch.float64, device=dev) if had_o_block > 0 else None
@@ -275,8 +280,11 @@ def rotate_qwen35_model(
 
     g_fin = _rmsnorm_scale(text.norm).to(dev)
     _set_rmsnorm_identity(text.norm)
-    w_lm = base.lm_head.weight.data.to(torch.float64) * g_fin.unsqueeze(0)
-    base.lm_head.weight.data.copy_((w_lm @ q).to(dtype))
+    lm_w = base.lm_head.weight.data
+    for i0 in range(0, lm_w.shape[0], chunk_v):
+        i1 = min(i0 + chunk_v, lm_w.shape[0])
+        w_chunk = lm_w[i0:i1].to(torch.float64) * g_fin.unsqueeze(0)
+        lm_w[i0:i1].copy_((w_chunk @ q).to(dtype))
 
     return {
         "hidden_size": hidden_size,

@@ -224,8 +224,8 @@ def _kl_div(p_logits: np.ndarray, q_logits: np.ndarray) -> float:
 def stage_paridad_e2e_codi(lib_path: Path, device_index: int) -> dict[str, Any]:
     from test_hadamard_codi_oracle import MiniQwen35
 
-    tp('fase=paridad_e2e_codi tope=180 detalle="Paridad CUDA release vs CodiOracle dev (fp16_ref y w4_lm8_g32)"')
-    profiles = ["fp16_ref", "w4_lm8_g32"]
+    tp('fase=paridad_e2e_codi tope=180 detalle="Paridad CUDA release vs CodiOracle dev (fp16_ref, w4_lm8_g32 y e8_mlp_w3_gdn)"')
+    profiles = ["fp16_ref", "w4_lm8_g32", "e8_mlp_w3_gdn"]
     prompts = [
         [1, 7, 13, 42, 99, 3, 18],
         [5, 11, 22, 33, 44, 55],
@@ -246,7 +246,9 @@ def stage_paridad_e2e_codi(lib_path: Path, device_index: int) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         for prof in profiles:
             bacodi_path = Path(tmp) / f"mini_{prof}.bacodi"
-            active_ids = list(range(128)) if prof == "w4_lm8_g32" else None
+            active_ids = list(range(128)) if prof in ("w4_lm8_g32", "e8_mlp_w3_gdn") else None
+            # En MiniQwen35 (2 capas), desactivar sensitive_layers para ejercitar W2_E8_G64 y W3_LLOYD_G64 reales
+            override_sens = set() if prof == "e8_mlp_w3_gdn" else None
             export_model_to_bacodi(
                 model,
                 out_path=bacodi_path,
@@ -258,7 +260,14 @@ def stage_paridad_e2e_codi(lib_path: Path, device_index: int) -> dict[str, Any]:
                 had_out_block=32,
                 active_vocab_ids=active_ids,
                 prefix_token_ids=prefix,
+                override_sensitive_layers=override_sens,
             )
+            if prof in ("w4_lm8_g32", "e8_mlp_w3_gdn"):
+                from codi_dev.format_io import BacodiFile
+                with BacodiFile(bacodi_path, verify_sha256=True) as bf:
+                    emb_e = bf.get_entry("embed_tokens")
+                    if emb_e.dtype != Dtype.W8_SYM_PC or emb_e.logical_shape()[0] != len(active_ids):
+                        raise RuntimeError(f"embed_tokens no quedó podado+W8_SYM_PC en {prof}: {emb_e}")
 
             cos_list, kl_list, top1_hits = [], [], 0
             with CodiOracle(bacodi_path, mode="float_ref", device="cpu") as oracle, CudaCodiEngine(
@@ -314,7 +323,11 @@ def stage_paridad_e2e_codi(lib_path: Path, device_index: int) -> dict[str, Any]:
                 "snapshot_kl": kl_s,
             }
 
-    tp(f'resultado="ok paridad_e2e_codi: fp16_ref cos={report["fp16_ref"]["cos_min"]:.6f}, w4_lm8_g32 cos={report["w4_lm8_g32"]["cos_min"]:.6f}"')
+    tp(
+        f'resultado="ok paridad_e2e_codi: fp16_ref cos={report["fp16_ref"]["cos_min"]:.6f}, '
+        f'w4_lm8_g32 cos={report["w4_lm8_g32"]["cos_min"]:.6f}, '
+        f'e8_mlp_w3_gdn cos={report["e8_mlp_w3_gdn"]["cos_min"]:.6f}"'
+    )
     return report
 
 
@@ -494,6 +507,7 @@ def stage_bench_puerta(cli_path: Path, device_index: int) -> dict[str, Any]:
             "--device", str(device_index),
             "--bench-codi", "20",
             "--bench-decode", "64",
+            "--profile",
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:

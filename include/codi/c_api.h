@@ -56,6 +56,20 @@ void codi_engine_hibernate(codi_engine_t* eng);
 int  codi_engine_wake(codi_engine_t* eng, char* err_buf, size_t err_cap);
 int  codi_engine_is_hibernated(codi_engine_t* eng);
 
+typedef struct codi_profile_breakdown {
+    double gemv_w4_ms;
+    double gemv_w8_lm_ms;
+    double gemv_fp16_ms;
+    double gdn_ms;
+    double qsa_ms;
+    double mlp_act_ms;
+    double rmsnorm_ms;
+    double codi_bridge_ms;
+    double total_ms;
+} codi_profile_breakdown_t;
+
+int codi_engine_profile_step(codi_engine_t* eng, codi_profile_breakdown_t* out_prof);
+
 #ifdef __cplusplus
 }
 #endif
