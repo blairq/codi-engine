@@ -1385,6 +1385,25 @@
             <div class="code-preview" id="s6-srv-logs" style="max-height:160px;">codi-server idle.</div>
           </div>
         </div>
+
+        <!-- INTERACTIVE 1-CLICK TOOL TESTER -->
+        <div class="panel-box section-block" style="margin-top:16px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <h2 class="section-heading" style="margin:0;">🧪 Probador Interactivo de Herramientas (1-Click)</h2>
+              <div style="font-size:12px;color:var(--text-2);margin-top:2px;">Hacé click en cualquier herramienta para generar un texto de prueba y enviarlo en vivo a <span class="mono">codi-server</span>. Volvé a hacer click para rotar frases distintas.</div>
+            </div>
+            <span class="chip" id="s6-tester-status">Listo</span>
+          </div>
+          <div id="s6-tool-buttons" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+            <div class="empty-state" style="padding:12px;">Cargá o definí herramientas en el Paso 2 para probarlas acá.</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+            <input type="text" id="s6-test-prompt" style="flex:1;min-width:240px;" placeholder="Escribí una frase o hacé click en una herramienta arriba..." onkeydown="if(event.key==='Enter')runLiveToolTest()" />
+            <button type="button" class="btn btn-primary btn-sm" id="btn-s6-send" onclick="runLiveToolTest()">Probar texto →</button>
+          </div>
+          <div id="s6-test-result" style="display:none;padding:12px 14px;border-radius:8px;background:var(--bg,#0b1017);border:1px solid var(--border);font-size:12.5px;"></div>
+        </div>
       </section>
 
       <!-- ==================== STEP 7: PUBLISH TO HF HUB ==================== -->
@@ -2015,6 +2034,7 @@ function renderWorkspace() {
   // Step 6 eval & server
   renderEval(ws.eval_report);
   renderServerStatus(ws.test_server);
+  renderLiveToolTester();
 
   // Step 7 manifest
   if (ws.state) {
@@ -3444,6 +3464,167 @@ async function stopTestServer() {
     renderServerStatus(st);
     showToast("codi-server stopped");
   } catch (e) { showToast(e.message, "err"); }
+}
+
+/* ---------- Step 6: Interactive 1-Click Tool Tester ---------- */
+state._samplePrompts = {};
+state._samplePromptIdx = {};
+state._expectedTool = null;
+
+async function ensureSamplePrompts() {
+  try {
+    const res = await api("/api/tools/sample-prompts");
+    state._samplePrompts = res.prompts || {};
+  } catch (_) {}
+}
+
+function renderLiveToolTester() {
+  const wrap = document.getElementById("s6-tool-buttons");
+  if (!wrap) return;
+  const branches = (state.treeSpec && state.treeSpec.branches) || {};
+  const bNames = Object.keys(branches);
+  if (!bNames.length) {
+    wrap.innerHTML = `<div class="empty-state" style="padding:12px;">Cargá o definí herramientas en el Paso 2 para probarlas acá.</div>`;
+    return;
+  }
+  const rows = bNames.map(b => {
+    const tools = (branches[b] && branches[b].tools) || [];
+    const btns = tools.map(t => `<button type="button" class="btn btn-sm mono" style="font-size:11.5px;" onclick="clickTestTool('${esc(b)}','${esc(t)}')">${esc(t)}</button>`).join("");
+    return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      <span class="chip" style="min-width:84px;justify-content:center;">${esc(b)}</span>
+      ${btns || `<span style="font-size:11.5px;color:var(--muted);">(sin tools)</span>`}
+    </div>`;
+  }).join("");
+  wrap.innerHTML = rows + `
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:4px;border-top:1px dashed var(--border);">
+      <span class="chip ok" style="min-width:84px;justify-content:center;">prosa</span>
+      <button type="button" class="btn btn-sm" style="font-size:11.5px;" onclick="clickTestTool('prose','__prose__')">💬 Probar conversación normal (sin tool)</button>
+    </div>`;
+}
+
+function _fallbackPromptForTool(branch, toolName) {
+  if (toolName === "__prose__") {
+    const samples = [
+      "Hola, ¿cómo estás? Contame un chiste corto.",
+      "¿Cuál es la capital de Argentina?",
+      "Explicame en una frase qué es la gravedad."
+    ];
+    const i = (state._samplePromptIdx.__prose__ || 0) % samples.length;
+    state._samplePromptIdx.__prose__ = i + 1;
+    return samples[i];
+  }
+  const schemaObj = (state.toolsSchema || []).find(x => x.function && x.function.name === toolName);
+  const fn = schemaObj && schemaObj.function;
+  const desc = (fn && fn.description) || toolName.replace(/_/g, " ");
+  const props = (fn && fn.parameters && fn.parameters.properties) || {};
+  const argsHint = Object.entries(props).slice(0, 2).map(([k, meta]) => {
+    if (meta.enum && meta.enum.length) return `${k}=${meta.enum[0]}`;
+    if (meta.type === "integer" || meta.type === "number") return `${k}=50`;
+    if (meta.type === "boolean") return `${k}=true`;
+    return `${k}="principal"`;
+  }).join(", ");
+  return argsHint
+    ? `Por favor ejecutá ${desc.replace(/\.$/, "")} (${argsHint}).`
+    : `Necesito ${desc.replace(/\.$/, "")}.`;
+}
+
+async function clickTestTool(branch, toolName) {
+  if (!Object.keys(state._samplePrompts || {}).length) {
+    await ensureSamplePrompts();
+  }
+  const pool = state._samplePrompts[toolName] || [];
+  let promptTxt = "";
+  if (pool.length) {
+    const idx = (state._samplePromptIdx[toolName] || 0) % pool.length;
+    state._samplePromptIdx[toolName] = idx + 1;
+    promptTxt = pool[idx];
+  } else {
+    promptTxt = _fallbackPromptForTool(branch, toolName);
+  }
+  state._expectedTool = { branch, tool: toolName };
+  document.getElementById("s6-test-prompt").value = promptTxt;
+  await runLiveToolTest();
+}
+
+async function runLiveToolTest() {
+  const promptEl = document.getElementById("s6-test-prompt");
+  const resEl = document.getElementById("s6-test-result");
+  const stChip = document.getElementById("s6-tester-status");
+  const btn = document.getElementById("btn-s6-send");
+  const text = (promptEl && promptEl.value || "").trim();
+  if (!text) { showToast("Escribí un texto o tocá una herramienta.", "err"); return; }
+
+  // Auto-start codi-server if offline
+  const srvChip = document.getElementById("s6-srv-chip");
+  if (srvChip && srvChip.textContent !== "RUNNING") {
+    if (stChip) { stChip.textContent = "Iniciando servidor..."; stChip.className = "chip warn"; }
+    await startTestServer();
+    await new Promise(r => setTimeout(r, 2500));
+  }
+
+  if (btn) btn.disabled = true;
+  if (stChip) { stChip.textContent = "Ejecutando..."; stChip.className = "chip warn"; }
+  const t0 = performance.now();
+  try {
+    const apiKey = document.getElementById("srv-key").value.trim() || "codi-dev-key";
+    const resp = await fetch("/test-server/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: "codi",
+        messages: [{ role: "user", content: text }],
+        max_tokens: 96,
+        temperature: 0.0
+      })
+    });
+    const dtMs = Math.round(performance.now() - t0);
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+
+    const msg = (data.choices && data.choices[0] && data.choices[0].message) || {};
+    const content = String(msg.content || "").trim();
+    const tcs = msg.tool_calls || [];
+    const routedBranch = (data.codi && (data.codi.branch || data.codi.routed_branch)) || (data.codi_routing && data.codi_routing.branch) || "";
+    const fnMatch = content.match(/<function=([^>\s]+)>/);
+    const calledTool = tcs.length ? (tcs[0].function && tcs[0].function.name) : (fnMatch ? fnMatch[1] : "__prose__");
+    const callPreview = tcs.length
+      ? `${tcs[0].function.name}(${tcs[0].function.arguments || ""})`
+      : (content || "(vacío)");
+
+    let verdictHtml = "";
+    if (state._expectedTool) {
+      const exp = state._expectedTool;
+      const ok = exp.tool === calledTool;
+      verdictHtml = ok
+        ? `<span class="chip ok">✓ MATCH (${esc(exp.tool === "__prose__" ? "prosa" : exp.tool)})</span>`
+        : `<span class="chip err">⚠ Esperado: ${esc(exp.tool === "__prose__" ? "prosa" : exp.tool)} · Obtenido: ${esc(calledTool === "__prose__" ? "prosa" : calledTool)}</span>`;
+    }
+
+    if (resEl) {
+      resEl.style.display = "block";
+      resEl.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          ${verdictHtml}
+          ${routedBranch ? `<span class="chip">Rama: ${esc(routedBranch)}</span>` : ""}
+          <span class="chip">${dtMs} ms</span>
+        </div>
+        <div style="color:var(--muted);font-size:11.5px;margin-bottom:4px;">Prompt: ${esc(text)}</div>
+        <pre class="mono" style="margin:0;white-space:pre-wrap;color:#e2e8f0;background:rgba(15,23,42,0.7);padding:8px 10px;border-radius:6px;">${esc(callPreview)}</pre>
+      `;
+    }
+    if (stChip) { stChip.textContent = `OK (${dtMs} ms)`; stChip.className = "chip ok"; }
+  } catch (e) {
+    if (resEl) {
+      resEl.style.display = "block";
+      resEl.innerHTML = `<span class="chip err">Error</span> ${esc(e.message)}`;
+    }
+    if (stChip) { stChip.textContent = "Error"; stChip.className = "chip err"; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function runManifest() {

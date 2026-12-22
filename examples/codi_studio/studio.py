@@ -1887,6 +1887,41 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 self._send_json(app.test_server.status())
                 return
 
+            if path == "/api/tools/sample-prompts":
+                by_tool: dict[str, list[str]] = {}
+                for cand in (
+                    app.workdir / "split" / "eval_holdout.jsonl",
+                    app.workdir / "raw" / "eval.jsonl",
+                    app.workdir / "raw" / "train.jsonl",
+                ):
+                    if not cand.is_file():
+                        continue
+                    try:
+                        for line in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+                            line = line.strip()
+                            if not line:
+                                continue
+                            row = json.loads(line)
+                            msgs = row.get("messages") or []
+                            u_txt = ""
+                            a_txt = ""
+                            for m in msgs:
+                                if m.get("role") == "user" and not u_txt:
+                                    u_txt = str(m.get("content") or "").strip()
+                                elif m.get("role") == "assistant" and not a_txt:
+                                    a_txt = str(m.get("content") or "").strip()
+                            if not u_txt:
+                                continue
+                            fn_m = re.search(r"<function=([^>\s]+)>", a_txt)
+                            key = fn_m.group(1) if fn_m else (str(row.get("tool") or "").strip() or "__prose__")
+                            lst = by_tool.setdefault(key, [])
+                            if u_txt not in lst and len(lst) < 6:
+                                lst.append(u_txt)
+                    except Exception:
+                        pass
+                self._send_json({"prompts": by_tool})
+                return
+
             self._send_json({"error": "Not found"}, 404)
 
         def do_POST(self) -> None:
