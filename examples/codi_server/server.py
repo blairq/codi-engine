@@ -86,14 +86,37 @@ class CodiHTTPServer(ThreadingHTTPServer):
         self._engine_compat_cache = info
         return dict(info)
 
-    def register_toolpack_path(self, path: str | Path, branch_name: str | None = None) -> None:
+    @staticmethod
+    def _peek_toolpack_parent(path: Path) -> str:
+        """Read parent_branch from a .toolpack binary header without loading weights."""
+        try:
+            from codi_runtime.hub import inspect_toolpack  # type: ignore
+
+            info = inspect_toolpack(path, verify_sha256=False)
+            return str(info.get("parent_branch") or "").strip()
+        except Exception:
+            return ""
+
+    def register_toolpack_path(
+        self,
+        path: str | Path,
+        branch_name: str | None = None,
+        parent_branch: str | None = None,
+    ) -> None:
         p = Path(path).expanduser().resolve()
         key = str(p)
-        size = p.stat().st_size if p.is_file() else 0
+        prev = self.known_toolpacks.get(key) or {}
+        size = p.stat().st_size if p.is_file() else prev.get("file_bytes", 0)
+        pb = (
+            parent_branch.strip()
+            if parent_branch is not None and parent_branch.strip()
+            else (prev.get("parent_branch") or (self._peek_toolpack_parent(p) if p.is_file() else ""))
+        )
         self.known_toolpacks[key] = {
-            "name": branch_name or p.stem,
+            "name": branch_name or prev.get("name") or p.stem,
             "path": key,
             "file_bytes": size,
+            "parent_branch": pb,
         }
 
     def scan_toolpacks_dir(self) -> None:
@@ -311,7 +334,9 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 if getattr(p, "path", None):
                     rp = str(Path(p.path).expanduser().resolve())
                     loaded_by_path[rp] = p
-                    self.server.register_toolpack_path(rp, branch_name=p.branch_name)
+                    self.server.register_toolpack_path(
+                        rp, branch_name=p.branch_name, parent_branch=getattr(p, "parent_branch", "")
+                    )
             catalog = []
             seen_names: set[str] = set()
             for kpath, meta in sorted(self.server.known_toolpacks.items(), key=lambda kv: kv[1]["name"]):
@@ -325,7 +350,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                         "loaded": lp is not None,
                         "pack_id": lp.pack_id if lp else None,
                         "lora_rank_max": lp.lora_rank_max if lp else 0,
-                        "parent_branch": lp.parent_branch if lp else "",
+                        "parent_branch": (lp.parent_branch if (lp and lp.parent_branch) else meta.get("parent_branch", "")),
                     }
                 )
             for p in packs:
@@ -377,6 +402,12 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._handle_toolpack_load()
             return
 
+        if route == "/v1/toolpacks/group":
+            if not self._check_auth():
+                return
+            self._handle_toolpack_group()
+            return
+
         if route == "/v1/hub/inspect":
             if not self._check_auth():
                 return
@@ -422,6 +453,74 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
+
+    def _handle_toolpack_group(self) -> None:
+        """Cascade-load or cascade-unload all .toolpacks under a parent_branch subtree."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        parent = str(body.get("parent_branch") or "").strip().strip("/")
+        if not parent:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "Field 'parent_branch' is required."}})
+            return
+        want_loaded = bool(body.get("loaded", False))
+        self.server.scan_toolpacks_dir()
+        packs = self.server.runtime.list_toolpacks()
+        for p in packs:
+            if getattr(p, "path", None):
+                self.server.register_toolpack_path(
+                    p.path, branch_name=p.branch_name, parent_branch=getattr(p, "parent_branch", "")
+                )
+
+        def _in_subtree(pb: str) -> bool:
+            c = str(pb or "").strip().strip("/")
+            return c == parent or c.startswith(parent + "/")
+
+        affected: list[str] = []
+        errors: list[str] = []
+        if not want_loaded:
+            for p in packs:
+                rp = str(Path(p.path).expanduser().resolve()) if getattr(p, "path", None) else ""
+                pb = getattr(p, "parent_branch", "") or (self.server.known_toolpacks.get(rp) or {}).get("parent_branch", "")
+                if _in_subtree(pb):
+                    try:
+                        self.server.runtime.unload_toolpack(p.pack_id)
+                        affected.append(p.branch_name)
+                    except Exception as exc:
+                        errors.append(f"{p.branch_name}: {exc}")
+        else:
+            loaded_paths = {
+                str(Path(p.path).expanduser().resolve())
+                for p in packs
+                if getattr(p, "path", None)
+            }
+            loaded_names = {p.branch_name for p in packs}
+            for kpath, meta in sorted(self.server.known_toolpacks.items(), key=lambda kv: kv[1]["name"]):
+                if _in_subtree(meta.get("parent_branch", "")):
+                    if kpath in loaded_paths or meta["name"] in loaded_names:
+                        continue
+                    try:
+                        lp = self.server.runtime.load_toolpack(kpath)
+                        self.server.register_toolpack_path(
+                            kpath, branch_name=lp.branch_name, parent_branch=getattr(lp, "parent_branch", "")
+                        )
+                        affected.append(lp.branch_name)
+                    except Exception as exc:
+                        errors.append(f"{meta['name']}: {exc}")
+
+        now_packs = self.server.runtime.list_toolpacks()
+        self.server.metrics.set_tooltree_loaded_packs(len(now_packs))
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "status": "ok",
+                "parent_branch": parent,
+                "loaded": want_loaded,
+                "affected": affected,
+                "errors": errors,
+                "count": len(now_packs),
+            },
+        )
 
     def _handle_router_config_update(self) -> None:
         body = self._read_json_body()

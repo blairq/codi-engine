@@ -1300,8 +1300,16 @@
         listEl.innerHTML = '<div class="tt-meta">Sin .toolpack disponibles (modo base / prosa)</div>';
         return;
       }
-      listEl.innerHTML = catalog.map(item => {
-        const indent = item.parent_branch ? 'padding-left:14px;' : '';
+      const rootItems = catalog.filter(it => !it.parent_branch);
+      const groups = {};
+      catalog.filter(it => it.parent_branch).forEach(it => {
+        const g = it.parent_branch;
+        if (!groups[g]) groups[g] = [];
+        groups[g].push(it);
+      });
+
+      const renderLeaf = (item, indented) => {
+        const indent = indented ? 'padding-left:20px;border-left:2px solid rgba(167,139,250,0.35);margin-left:8px;' : '';
         const sizeMb = ((item.file_bytes || 0) / (1024 * 1024)).toFixed(1);
         const checked = item.loaded ? 'checked' : '';
         const stateColor = item.loaded ? 'var(--green)' : 'var(--muted)';
@@ -1319,7 +1327,58 @@
             </div>
           </label>
         </div>`;
-      }).join('');
+      };
+
+      let html = rootItems.map(it => renderLeaf(it, false)).join('');
+      Object.entries(groups).sort((a, b) => a[0].localeCompare(b[0])).forEach(([gName, items]) => {
+        const nLoaded = items.filter(it => it.loaded).length;
+        const allOn = nLoaded === items.length;
+        const partial = nLoaded > 0 && nLoaded < items.length;
+        html += `<div class="tt-item" style="background:rgba(139,92,246,0.08);border:1px dashed rgba(167,139,250,0.45);margin-top:6px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
+            <input type="checkbox" class="tt-group-chk" ${allOn ? 'checked' : ''}
+              data-group="${escapeHtml(gName)}"
+              data-partial="${partial ? '1' : '0'}"
+              style="width:15px;height:15px;accent-color:#a78bfa;cursor:pointer;flex-shrink:0;" />
+            <div class="tt-item-info">
+              <span class="tt-branch" style="color:#c4b5fd;">▸ ${escapeHtml(gName)} <span style="font-weight:400;font-size:11px;opacity:.8;">(sub-router)</span></span>
+              <span class="tt-meta" style="color:${nLoaded > 0 ? '#c4b5fd' : 'var(--muted)'}">${nLoaded}/${items.length} hojas activas · clic para ${allOn ? 'bajar' : 'subir'} en cascada</span>
+            </div>
+          </label>
+        </div>`;
+        html += items.map(it => renderLeaf(it, true)).join('');
+      });
+
+      listEl.innerHTML = html;
+      listEl.querySelectorAll('.tt-group-chk').forEach(gchk => {
+        if (gchk.dataset.partial === '1') gchk.indeterminate = true;
+        gchk.addEventListener('change', async (ev) => {
+          const el = ev.currentTarget;
+          const gName = el.dataset.group;
+          const stEl = document.getElementById('ttStatusMsg');
+          el.disabled = true;
+          try {
+            stEl.style.color = 'var(--muted)';
+            stEl.textContent = `${el.checked ? 'Activando' : 'Bajando'} sub-árbol ${gName}...`;
+            const r = await fetch('v1/toolpacks/group', {
+              method: 'POST',
+              headers: authHeaders(),
+              body: JSON.stringify({ parent_branch: gName, loaded: el.checked })
+            });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              stEl.style.color = 'var(--red)';
+              stEl.textContent = `Error: ${d.error?.message || r.statusText}`;
+              return;
+            }
+            stEl.style.color = el.checked ? 'var(--green)' : 'var(--amber)';
+            stEl.textContent = `Sub-árbol ${gName}: ${(d.affected || []).length} hoja(s) ${el.checked ? 'activadas' : 'bajadas'}`;
+          } finally {
+            el.disabled = false;
+            await refreshToolpacks();
+          }
+        });
+      });
       listEl.querySelectorAll('.tt-toggle-chk').forEach(chk => {
         chk.addEventListener('change', async (ev) => {
           const el = ev.currentTarget;
