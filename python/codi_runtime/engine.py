@@ -946,7 +946,10 @@ class CodiRuntime:
         sys_msgs = [m for m in messages if m.get("role") == "system"]
 
         # Fast path: single user turn on top of baked prefix snapshot
-        asst_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n" if int(self.info.codi_k) > 0 else "<|im_start|>assistant\n"
+        # Tool Tree (.toolpack) models are trained on clean ChatML (`<|im_start|>assistant\n`),
+        # without `<think>\n\n</think>\n\n`.
+        use_empty_think = (int(self.info.codi_k) > 0) and (not self.has_toolpacks) and bool(self.info.has_prefix_snapshot)
+        asst_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n" if use_empty_think else "<|im_start|>assistant\n"
         if has_snap and not sys_msgs and len(non_sys) == 1 and non_sys[0].get("role") == "user":
             user_text = non_sys[0].get("content", "").strip()
             if self.prefix_text and self.prefix_text.endswith("<|im_start|>user\n"):
