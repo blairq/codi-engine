@@ -175,6 +175,7 @@ codi-engine/
 │   ├── codi_server/            # Servidor HTTP OpenAI + API key + /metrics + Web UI demo (static/index.html)
 │   └── codi_cli.py             # CLI remoto/local + REPL interactivo
 ├── tools/
+│   ├── train/                  # Pipeline genérico agnóstico: codi_train.py (inspect|train|export|mtp|all) + example_config.json
 │   ├── release.py              # Pipeline automático de release + auditoría ptxas
 │   ├── build_metal.py          # Compilador Metal (.metallib + libcodi_metal.dylib)
 │   ├── build_vulkan.py         # Compilador SPIR-V + libcodi_vulkan.so

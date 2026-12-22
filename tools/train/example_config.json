@@ -1,0 +1,52 @@
+{
+  "_comment": "Generic codi-engine training & export configuration. Copy to your project and adjust paths/hyperparameters. CLI flags always override values in this file.",
+  "base_model": "Qwen/Qwen3.5-4B",
+  "language": "es",
+  "data_path": "./corpus",
+  "output_dir": "./runs/my-model/adapter",
+  "train": {
+    "codi_steps": 4,
+    "codi_distill_weight": 1.0,
+    "codi_teacher_weight": 1.0,
+    "function_weight": 4.0,
+    "per_example_norm": true,
+    "epochs": 2.0,
+    "lr": 0.0002,
+    "lora_r": 32,
+    "lora_dropout": 0.05,
+    "grad_clip": 1.0,
+    "batch_size": 16,
+    "micro_batch": 2,
+    "eval_every": 100,
+    "seed": 7,
+    "max_steps": 0,
+    "fsdp": false,
+    "weights_mode": "auto",
+    "four_bit": false,
+    "grad_checkpoint": true,
+    "fused_ce": true,
+    "offload_ram": false,
+    "resume": false,
+    "keep_checkpoints": false,
+    "save_every_min": 10.0,
+    "initial_adapter": null
+  },
+  "export": {
+    "profiles": ["w4_lm8_g32", "e8_mlp_w3_gdn"],
+    "vocab_max": 32768,
+    "n_calib": 12,
+    "codi_k": null,
+    "verify_live": true,
+    "n_verify_cases": 6,
+    "device": "cuda:0"
+  },
+  "mtp": {
+    "enabled": false,
+    "epochs": 6,
+    "batch_size": 512,
+    "lr": 0.0015,
+    "max_train": 0,
+    "system_prompt": "You are a helpful assistant. Answer clearly and directly.",
+    "device": "cuda:0"
+  }
+}

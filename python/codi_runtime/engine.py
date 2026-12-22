@@ -464,11 +464,8 @@ class CodiRuntime:
         if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_load_mtp"):
             self.has_mtp = False
             return
+        # Solo cargar MTP si se pasó explícitamente mtp_path (opt-in)
         cand: Path | None = self.mtp_path
-        if cand is None and self.model_path is not None:
-            auto_cand = Path(str(self.model_path) + ".mtp")
-            if auto_cand.is_file():
-                cand = auto_cand
         if cand is None or not cand.is_file():
             self.has_mtp = False
             return
