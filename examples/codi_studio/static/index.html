@@ -1390,6 +1390,7 @@
       </div>
     </div>
     <div class="toolbar" onclick="event.stopPropagation()">
+      <button type="button" class="btn btn-primary btn-sm" id="btn-next-step" onclick="goNextStep()" style="display:none;background:#10b981;color:#052e22;border-color:#10b981;font-weight:700;">Siguiente paso →</button>
       <button type="button" class="btn btn-danger btn-sm" id="btn-cancel-job" onclick="cancelActiveJob()" style="display:none;" data-i18n="cancel">Cancelar</button>
       <button type="button" class="btn btn-sm" onclick="clearConsole()" data-i18n="clear">Limpiar</button>
       <button type="button" class="btn btn-sm" id="btn-toggle-console" onclick="toggleConsole()">▲</button>
@@ -2511,11 +2512,21 @@ async function launchJob(kind, payload) {
   }
 }
 
+function goNextStep() {
+  const nb = document.getElementById("btn-next-step");
+  if (nb) nb.style.display = "none";
+  if (state.step < 7) {
+    goStep(state.step + 1);
+  }
+}
+
 function attachJobStream(jobId, title) {
   if (state.sse) state.sse.close();
   state.activeJobId = jobId;
   document.getElementById("console-job-title").textContent = `${title} (#${jobId})`;
   document.getElementById("btn-cancel-job").style.display = "inline-flex";
+  const nextBtn = document.getElementById("btn-next-step");
+  if (nextBtn) nextBtn.style.display = "none";
   updateConsoleProgress({ phase: "running", pct: 0, done: 0, total: 0 }, "running");
 
   const es = new EventSource(`/api/jobs/${jobId}/stream`);
@@ -2538,6 +2549,11 @@ function attachJobStream(jobId, title) {
       appendLog(`[studio] Finished (rc=${data.rc}, status=${data.status})`);
       showToast(ok ? `${title}: OK` : `${title}: ${data.status} (rc=${data.rc})`, ok ? "ok" : "err");
       await refreshWorkspace();
+      const nb = document.getElementById("btn-next-step");
+      if (nb && ok && state.step < 7) {
+        nb.textContent = state.lang === "es" ? `Siguiente: Paso ${state.step + 1} →` : `Next: Step ${state.step + 1} →`;
+        nb.style.display = "inline-flex";
+      }
     }
   };
   es.onerror = () => {
