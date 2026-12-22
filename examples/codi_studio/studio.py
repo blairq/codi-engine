@@ -649,7 +649,7 @@ class ManagedTestServer:
             cmd.extend(["--model", model_path, "--tokenizer", tokenizer, "--backend", backend])
         if toolpacks_dir and Path(toolpacks_dir).is_dir():
             cmd.extend(["--toolpacks-dir", toolpacks_dir])
-        if router_path and Path(router_path).is_file():
+        if router_path and Path(router_path).exists():
             cmd.extend(["--router", router_path])
         if no_prose:
             cmd.append("--no-prose")
@@ -1238,6 +1238,8 @@ class StudioApp:
         stage_names = [f"train:{b}" for b in branches] + (["router"] if train_router else [])
         job.emit({"type": "progress", "steps": stage_names, "phase": stage_names[0] if stage_names else "train", "done": 0, "total": total_stages, "unit": "branches", "pct": 0.0, "detail": "Starting training"})
 
+        tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+        branches_meta = tree_spec.get("branches") if isinstance(tree_spec.get("branches"), dict) else {}
         negatives_path = self.workdir / "split" / "prosa_neg.jsonl"
         for idx, branch in enumerate(branches):
             if job.cancelled:
@@ -1250,6 +1252,10 @@ class StudioApp:
             out_tp = self.workdir / "toolpacks" / f"{branch}.toolpack"
             job.emit({"type": "progress", "phase": f"train:{branch}", "done": idx, "total": total_stages, "unit": "branches", "pct": round(100.0 * idx / max(1, total_stages), 1), "detail": f"Training {branch}.toolpack"})
 
+            b_meta = branches_meta.get(str(branch)) if isinstance(branches_meta.get(str(branch)), dict) else {}
+            parent_branch = str(b_meta.get("parent") or "").strip()
+            tree_depth = 2 if parent_branch else 1
+
             cmd = [
                 self.python_exe,
                 "-u",
@@ -1261,6 +1267,10 @@ class StudioApp:
                 bacodi,
                 "--branch",
                 str(branch),
+                "--parent",
+                parent_branch,
+                "--tree-depth",
+                str(tree_depth),
                 "--data",
                 str(data_file),
                 "--output",
@@ -1356,7 +1366,7 @@ class StudioApp:
         ]
         routers = sorted((self.workdir / "routers").glob("*.codirouter"))
         if routers:
-            cmd.extend(["--router", str(routers[0])])
+            cmd.extend(["--router", str(self.workdir / "routers") if len(routers) > 1 else str(routers[0])])
 
         rc = self._run_subprocess(job, cmd)
         report = self._read_json(out_json) or {}
@@ -1678,7 +1688,7 @@ def make_handler(app: StudioApp):
                     if not cfg["router"]:
                         routers = sorted((app.workdir / "routers").glob("*.codirouter"))
                         if routers:
-                            cfg["router"] = str(routers[0])
+                            cfg["router"] = str(app.workdir / "routers") if len(routers) > 1 else str(routers[0])
                     status = app.test_server.start(cfg)
                     self._send_json(status)
                     return

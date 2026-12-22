@@ -1,6 +1,6 @@
 {
-  "name": "20-Tool Domain-Agnostic Reference Tree",
-  "description": "20 domain-agnostic tools across 3 domain branches (audio [6], calendar [7], devops [7]) plus Level 1 escalate [1] and prose as class 0 (0 LoRA).",
+  "name": "2-Level Tool Tree Demo (5 tools/branch)",
+  "description": "15 operational tools + escalate in a 2-level hierarchy: Level 1 calendar [5] + escalate [1], Level 2 workspace -> audio [5] & devops [5], plus prose as class 0 (0 LoRA).",
   "tools_schema": [
     {
       "type": "function",
@@ -12,7 +12,12 @@
           "properties": {
             "channel": {
               "type": "string",
-              "enum": ["master", "music", "voice", "alerts"],
+              "enum": [
+                "master",
+                "music",
+                "voice",
+                "alerts"
+              ],
               "description": "Target audio channel name."
             },
             "level": {
@@ -28,7 +33,10 @@
               "description": "Optional fade transition duration in milliseconds."
             }
           },
-          "required": ["channel", "level"]
+          "required": [
+            "channel",
+            "level"
+          ]
         }
       }
     },
@@ -42,11 +50,18 @@
           "properties": {
             "channel": {
               "type": "string",
-              "enum": ["master", "music", "voice", "alerts"],
+              "enum": [
+                "master",
+                "music",
+                "voice",
+                "alerts"
+              ],
               "description": "Audio channel to mute."
             }
           },
-          "required": ["channel"]
+          "required": [
+            "channel"
+          ]
         }
       }
     },
@@ -60,11 +75,18 @@
           "properties": {
             "channel": {
               "type": "string",
-              "enum": ["master", "music", "voice", "alerts"],
+              "enum": [
+                "master",
+                "music",
+                "voice",
+                "alerts"
+              ],
               "description": "Audio channel to unmute."
             }
           },
-          "required": ["channel"]
+          "required": [
+            "channel"
+          ]
         }
       }
     },
@@ -78,12 +100,22 @@
           "properties": {
             "channel": {
               "type": "string",
-              "enum": ["master", "music", "voice", "alerts"],
+              "enum": [
+                "master",
+                "music",
+                "voice",
+                "alerts"
+              ],
               "description": "Target audio channel."
             },
             "preset": {
               "type": "string",
-              "enum": ["flat", "voice_clarity", "bass_boost", "night_mode"],
+              "enum": [
+                "flat",
+                "voice_clarity",
+                "bass_boost",
+                "night_mode"
+              ],
               "description": "Equalizer preset profile."
             },
             "gain_db": {
@@ -93,7 +125,10 @@
               "description": "Optional overall gain trim in dB."
             }
           },
-          "required": ["channel", "preset"]
+          "required": [
+            "channel",
+            "preset"
+          ]
         }
       }
     },
@@ -107,34 +142,29 @@
           "properties": {
             "channel": {
               "type": "string",
-              "enum": ["master", "music", "voice", "alerts"],
+              "enum": [
+                "master",
+                "music",
+                "voice",
+                "alerts"
+              ],
               "description": "Audio channel to route."
             },
             "device": {
               "type": "string",
-              "enum": ["speakers", "headphones", "hdmi", "usb_dac"],
+              "enum": [
+                "speakers",
+                "headphones",
+                "hdmi",
+                "usb_dac"
+              ],
               "description": "Destination audio output device."
             }
           },
-          "required": ["channel", "device"]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "audio_get_status",
-        "description": "Query current volume level, mute state, EQ preset, and output device for an audio channel.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "channel": {
-              "type": "string",
-              "enum": ["master", "music", "voice", "alerts", "all"],
-              "description": "Audio channel to inspect, or all channels."
-            }
-          },
-          "required": ["channel"]
+          "required": [
+            "channel",
+            "device"
+          ]
         }
       }
     },
@@ -165,7 +195,11 @@
               "description": "Duration in minutes (default 30)."
             }
           },
-          "required": ["title", "date", "time"]
+          "required": [
+            "title",
+            "date",
+            "time"
+          ]
         }
       }
     },
@@ -192,7 +226,9 @@
               "description": "Maximum number of events to return."
             }
           },
-          "required": ["start_date"]
+          "required": [
+            "start_date"
+          ]
         }
       }
     },
@@ -221,7 +257,9 @@
               "description": "Updated event title."
             }
           },
-          "required": ["event_id"]
+          "required": [
+            "event_id"
+          ]
         }
       }
     },
@@ -242,7 +280,9 @@
               "description": "Whether to send cancellation notices to invitees."
             }
           },
-          "required": ["event_id"]
+          "required": [
+            "event_id"
+          ]
         }
       }
     },
@@ -266,56 +306,18 @@
             },
             "window": {
               "type": "string",
-              "enum": ["morning", "afternoon", "any"],
+              "enum": [
+                "morning",
+                "afternoon",
+                "any"
+              ],
               "description": "Preferred part of the day."
             }
           },
-          "required": ["date", "duration_min"]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "calendar_set_reminder",
-        "description": "Attach a notification reminder ahead of a calendar event.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "event_id": {
-              "type": "string",
-              "description": "Calendar event identifier."
-            },
-            "minutes_before": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 1440,
-              "description": "Lead time in minutes before event start."
-            }
-          },
-          "required": ["event_id", "minutes_before"]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "calendar_rsvp_event",
-        "description": "Respond to a calendar invitation with accept, tentative, or decline.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "event_id": {
-              "type": "string",
-              "description": "Calendar event identifier."
-            },
-            "response": {
-              "type": "string",
-              "enum": ["accept", "tentative", "decline"],
-              "description": "Attendance response status."
-            }
-          },
-          "required": ["event_id", "response"]
+          "required": [
+            "date",
+            "duration_min"
+          ]
         }
       }
     },
@@ -333,7 +335,11 @@
             },
             "environment": {
               "type": "string",
-              "enum": ["dev", "staging", "production"],
+              "enum": [
+                "dev",
+                "staging",
+                "production"
+              ],
               "description": "Target deployment environment."
             },
             "version": {
@@ -341,7 +347,11 @@
               "description": "Release tag or container image version."
             }
           },
-          "required": ["service", "environment", "version"]
+          "required": [
+            "service",
+            "environment",
+            "version"
+          ]
         }
       }
     },
@@ -359,7 +369,11 @@
             },
             "environment": {
               "type": "string",
-              "enum": ["dev", "staging", "production"],
+              "enum": [
+                "dev",
+                "staging",
+                "production"
+              ],
               "description": "Target environment."
             },
             "revision": {
@@ -367,7 +381,10 @@
               "description": "Optional target revision tag (defaults to previous healthy revision)."
             }
           },
-          "required": ["service", "environment"]
+          "required": [
+            "service",
+            "environment"
+          ]
         }
       }
     },
@@ -385,12 +402,21 @@
             },
             "environment": {
               "type": "string",
-              "enum": ["dev", "staging", "production"],
+              "enum": [
+                "dev",
+                "staging",
+                "production"
+              ],
               "description": "Deployment environment."
             },
             "level": {
               "type": "string",
-              "enum": ["debug", "info", "warn", "error"],
+              "enum": [
+                "debug",
+                "info",
+                "warn",
+                "error"
+              ],
               "description": "Minimum log severity level."
             },
             "tail_lines": {
@@ -400,7 +426,10 @@
               "description": "Number of most recent log lines to retrieve."
             }
           },
-          "required": ["service", "environment"]
+          "required": [
+            "service",
+            "environment"
+          ]
         }
       }
     },
@@ -418,7 +447,11 @@
             },
             "environment": {
               "type": "string",
-              "enum": ["dev", "staging", "production"],
+              "enum": [
+                "dev",
+                "staging",
+                "production"
+              ],
               "description": "Target environment."
             },
             "replicas": {
@@ -428,7 +461,11 @@
               "description": "Desired replica count."
             }
           },
-          "required": ["service", "environment", "replicas"]
+          "required": [
+            "service",
+            "environment",
+            "replicas"
+          ]
         }
       }
     },
@@ -446,112 +483,63 @@
             },
             "environment": {
               "type": "string",
-              "enum": ["dev", "staging", "production"],
+              "enum": [
+                "dev",
+                "staging",
+                "production"
+              ],
               "description": "Target environment."
             }
           },
-          "required": ["service", "environment"]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "devops_create_branch",
-        "description": "Create a new Git branch in a repository from a specified base ref.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "description": "Repository name or slug."
-            },
-            "branch_name": {
-              "type": "string",
-              "description": "New Git branch name."
-            },
-            "base_ref": {
-              "type": "string",
-              "description": "Base branch or commit ref (default main)."
-            }
-          },
-          "required": ["repo", "branch_name"]
-        }
-      }
-    },
-    {
-      "type": "function",
-      "function": {
-        "name": "devops_list_prs",
-        "description": "List pull requests in a Git repository filtered by state.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "repo": {
-              "type": "string",
-              "description": "Repository name or slug."
-            },
-            "state": {
-              "type": "string",
-              "enum": ["open", "closed", "merged", "all"],
-              "description": "Pull request state filter."
-            },
-            "limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 50,
-              "description": "Maximum number of pull requests to return."
-            }
-          },
-          "required": ["repo"]
+          "required": [
+            "service",
+            "environment"
+          ]
         }
       }
     }
   ],
   "tree_spec": {
     "branches": {
-      "audio": {
-        "parent": "",
-        "description": "Audio channel volume, mute, EQ, routing, and device status",
-        "tools": [
-          "audio_set_volume",
-          "audio_mute",
-          "audio_unmute",
-          "audio_set_eq",
-          "audio_route_output",
-          "audio_get_status"
-        ]
-      },
       "calendar": {
         "parent": "",
-        "description": "Calendar events, availability lookup, reminders, and RSVPs",
+        "description": "Calendar events, availability lookup, and reminders (Level 1)",
         "tools": [
           "calendar_create_event",
           "calendar_list_events",
           "calendar_update_event",
           "calendar_cancel_event",
-          "calendar_find_free_slot",
-          "calendar_set_reminder",
-          "calendar_rsvp_event"
+          "calendar_find_free_slot"
+        ]
+      },
+      "audio": {
+        "parent": "workspace",
+        "description": "Audio channel volume, mute, EQ, and output routing (Level 2 under workspace)",
+        "tools": [
+          "audio_set_volume",
+          "audio_mute",
+          "audio_unmute",
+          "audio_set_eq",
+          "audio_route_output"
         ]
       },
       "devops": {
-        "parent": "",
-        "description": "Service deployments, rollbacks, logs, scaling, health checks, and Git PRs",
+        "parent": "workspace",
+        "description": "Service deployments, rollbacks, logs, scaling, and health checks (Level 2 under workspace)",
         "tools": [
           "devops_deploy_service",
           "devops_rollback_release",
           "devops_get_logs",
           "devops_scale_replicas",
-          "devops_check_health",
-          "devops_create_branch",
-          "devops_list_prs"
+          "devops_check_health"
         ]
       },
       "escalate": {
         "parent": "",
-        "description": "Escalate complex, multi-step, or out-of-scope requests",
-        "tools": ["escalate"]
+        "description": "Escalate complex, multi-step, or out-of-scope requests (Level 1)",
+        "tools": [
+          "escalate"
+        ]
       }
     }
   }
