@@ -71,6 +71,11 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--base", dest="base_model", default=None, help="Base HF model ID or local path.")
     p.add_argument("--output", dest="output_dir", default=None, help="Output directory for adapter/artifacts.")
     p.add_argument("--language", default=None, help="Language code metadata (e.g. es, en, pt).")
+    p.add_argument(
+        "--bake-tools", "--sin-tools-prompt", dest="bake_tools",
+        action=argparse.BooleanOptionalAction, default=None,
+        help="Strip <tools> definitions from system prompt so tools are baked into LoRA weights (~35 tok prefix instead of 11.7k).",
+    )
 
 
 def _add_train_args(p: argparse.ArgumentParser) -> None:
@@ -151,6 +156,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--data", dest="data_path", default=None, help="Corpus directory or JSONL file.")
     p_ins.add_argument("--tokenizer", default=None, help="Optional HF tokenizer name/path for exact token counts.")
     p_ins.add_argument("--prefer-codi", action="store_true", help="Prefer *_codi.jsonl splits when present.")
+    p_ins.add_argument(
+        "--bake-tools", "--sin-tools-prompt", dest="bake_tools",
+        action=argparse.BooleanOptionalAction, default=None,
+        help="Strip <tools> definitions from system prompt before inspecting.",
+    )
     p_ins.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON instead of human-readable report.")
 
     # train
@@ -190,7 +200,10 @@ def _cmd_inspect(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(args.tokenizer)
-    stats = inspect_corpus(data_path, tokenizer=tok, prefer_codi=args.prefer_codi)
+    bake_tools = getattr(args, "bake_tools", None)
+    if bake_tools is None:
+        bake_tools = bool(cfg_dict.get("bake_tools", False))
+    stats = inspect_corpus(data_path, tokenizer=tok, prefer_codi=args.prefer_codi, bake_tools=bake_tools)
     if args.as_json:
         print(json.dumps(stats.to_dict(), ensure_ascii=False, indent=2))
     else:
@@ -303,7 +316,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "all":
         tcfg = _build_train_config(args, cfg_dict)
         print("=== [1/3] INSPECT ===", flush=True)
-        stats = inspect_corpus(tcfg.data_path, prefer_codi=(tcfg.codi_steps > 0))
+        stats = inspect_corpus(tcfg.data_path, prefer_codi=(tcfg.codi_steps > 0), bake_tools=tcfg.bake_tools)
         print(stats.format_report(), flush=True)
 
         print("\n=== [2/3] TRAIN ===", flush=True)

@@ -104,6 +104,32 @@ def normalize_kind(raw: Optional[str], completion: str = "") -> str:
     return "other"
 
 
+DEFAULT_SHORT_SYSTEM = (
+    "Sos un asistente de control y consulta en vivo. "
+    "Usá <tool_call> cuando corresponda ejecutar una acción y respondé breve y claro si es consulta."
+)
+
+
+def strip_tools_from_prompt(prompt: str, short_system: str = DEFAULT_SHORT_SYSTEM) -> str:
+    """Reemplaza el bloque system gigante (con <tools>...</tools>) por un system prompt
+    corto para hornear las herramientas directamente en los pesos del LoRA (bake-tools),
+    bajando el prefijo de ~11.7k tokens a ~35 tokens."""
+    sys_start = f"{CHATML_IM_START}system\n"
+    if prompt.startswith(sys_start):
+        end = prompt.find(CHATML_IM_END)
+        if end >= 0:
+            rest = prompt[end + len(CHATML_IM_END) :]
+            if rest.startswith("\n"):
+                rest = rest[1:]
+            return f"{sys_start}{short_system.strip()}{CHATML_IM_END}\n{rest}"
+    # Fallback si no tiene bloque system ChatML pero sí <tools>...</tools>
+    i0 = prompt.find("<tools>")
+    i1 = prompt.find("</tools>")
+    if i0 >= 0 and i1 > i0:
+        return prompt[:i0] + prompt[i1 + len("</tools>") :]
+    return prompt
+
+
 def extract_user_text(prompt: str) -> str:
     """Best-effort extraction of the last user turn from a ChatML prompt."""
     marker = f"{CHATML_IM_START}user\n"
@@ -185,6 +211,8 @@ def parse_row(
     row: dict[str, Any],
     tokenizer: Any = None,
     use_chat_template: bool = False,
+    bake_tools: bool = False,
+    short_system: str = DEFAULT_SHORT_SYSTEM,
 ) -> CorpusExample:
     """Parse one JSON object in Format A or Format B into a CorpusExample."""
     if "messages" in row and isinstance(row["messages"], list):
@@ -205,6 +233,9 @@ def parse_row(
             "Unsupported JSONL row format: expected ('prompt' and 'completion') or 'messages'"
         )
 
+    if bake_tools:
+        prompt = strip_tools_from_prompt(prompt, short_system=short_system)
+
     raw_kind = row.get("kind") or row.get("tipo")
     kind = normalize_kind(raw_kind, completion)
     return CorpusExample(
@@ -220,6 +251,8 @@ def load_corpus_file(
     path: str | Path,
     tokenizer: Any = None,
     use_chat_template: bool = False,
+    bake_tools: bool = False,
+    short_system: str = DEFAULT_SHORT_SYSTEM,
 ) -> list[CorpusExample]:
     """Load and normalize all JSONL rows from a single file."""
     p = Path(path).expanduser()
@@ -233,7 +266,15 @@ def load_corpus_file(
                 obj = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise ValueError(f"{p}:{lineno}: invalid JSON: {exc}") from exc
-            examples.append(parse_row(obj, tokenizer=tokenizer, use_chat_template=use_chat_template))
+            examples.append(
+                parse_row(
+                    obj,
+                    tokenizer=tokenizer,
+                    use_chat_template=use_chat_template,
+                    bake_tools=bake_tools,
+                    short_system=short_system,
+                )
+            )
     return examples
 
 
@@ -296,14 +337,22 @@ def load_splits(
     tokenizer: Any = None,
     use_chat_template: bool = False,
     val_ratio: float = 0.05,
+    bake_tools: bool = False,
+    short_system: str = DEFAULT_SHORT_SYSTEM,
 ) -> tuple[list[CorpusExample], list[CorpusExample], Path, Optional[Path]]:
     """Load train and validation splits. If no val file exists, carves a tail slice."""
     tr_path, va_path = resolve_split_files(
         data_path, prefer_codi=prefer_codi, train_file=train_file, val_file=val_file
     )
-    train_ex = load_corpus_file(tr_path, tokenizer=tokenizer, use_chat_template=use_chat_template)
+    train_ex = load_corpus_file(
+        tr_path, tokenizer=tokenizer, use_chat_template=use_chat_template,
+        bake_tools=bake_tools, short_system=short_system,
+    )
     if va_path is not None and va_path.is_file():
-        val_ex = load_corpus_file(va_path, tokenizer=tokenizer, use_chat_template=use_chat_template)
+        val_ex = load_corpus_file(
+            va_path, tokenizer=tokenizer, use_chat_template=use_chat_template,
+            bake_tools=bake_tools, short_system=short_system,
+        )
     else:
         n_val = max(1, int(len(train_ex) * val_ratio)) if len(train_ex) > 1 else 0
         if n_val > 0:
@@ -352,12 +401,20 @@ def inspect_corpus(
     tokenizer: Any = None,
     prefer_codi: bool = False,
     use_chat_template: bool = False,
+    bake_tools: bool = False,
+    short_system: str = DEFAULT_SHORT_SYSTEM,
 ) -> CorpusStats:
     """Analyze a corpus file or directory and compute prefix and length statistics."""
     tr_path, va_path = resolve_split_files(data_path, prefer_codi=prefer_codi)
-    train_ex = load_corpus_file(tr_path, tokenizer=tokenizer, use_chat_template=use_chat_template)
+    train_ex = load_corpus_file(
+        tr_path, tokenizer=tokenizer, use_chat_template=use_chat_template,
+        bake_tools=bake_tools, short_system=short_system,
+    )
     val_ex = (
-        load_corpus_file(va_path, tokenizer=tokenizer, use_chat_template=use_chat_template)
+        load_corpus_file(
+            va_path, tokenizer=tokenizer, use_chat_template=use_chat_template,
+            bake_tools=bake_tools, short_system=short_system,
+        )
         if va_path is not None and va_path.is_file()
         else []
     )

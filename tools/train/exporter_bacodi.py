@@ -46,6 +46,7 @@ class ExportConfig:
     n_verify_cases: int = 6
     device: str = "cuda:0"
     use_chat_template: bool = False
+    bake_tools: bool = True
 
 
 def _infer_codi_k(adapter_dir: Path, override: Optional[int]) -> int:
@@ -67,10 +68,12 @@ def _collect_vocab_and_prefix(
     tokenizer,
     vocab_max: int,
     use_chat_template: bool = False,
+    bake_tools: bool = True,
 ) -> tuple[str, list[int], list[int], list[CorpusExample]]:
     """Extract common prefix and build the active pruned vocabulary from all JSONL files."""
     train_ex, val_ex, _, _ = load_splits(
-        data_path, prefer_codi=True, tokenizer=tokenizer, use_chat_template=use_chat_template
+        data_path, prefer_codi=True, tokenizer=tokenizer,
+        use_chat_template=use_chat_template, bake_tools=bake_tools,
     )
     all_examples: list[CorpusExample] = list(train_ex) + list(val_ex)
 
@@ -83,7 +86,10 @@ def _collect_vocab_and_prefix(
             loaded_names.add(p.name)
             try:
                 all_examples.extend(
-                    load_corpus_file(p, tokenizer=tokenizer, use_chat_template=use_chat_template)
+                    load_corpus_file(
+                        p, tokenizer=tokenizer,
+                        use_chat_template=use_chat_template, bake_tools=bake_tools,
+                    )
                 )
             except ValueError:
                 pass
@@ -388,7 +394,8 @@ def export_bacodi_profiles(cfg: ExportConfig) -> list[Path]:
     tok_src = str(adapter_dir) if (adapter_dir / "tokenizer_config.json").exists() else cfg.base_model
     tokenizer = AutoTokenizer.from_pretrained(tok_src)
     prefix_text, prefix_ids, active_vocab, eval_examples = _collect_vocab_and_prefix(
-        data_path, tokenizer, vocab_max=cfg.vocab_max, use_chat_template=cfg.use_chat_template
+        data_path, tokenizer, vocab_max=cfg.vocab_max,
+        use_chat_template=cfg.use_chat_template, bake_tools=cfg.bake_tools,
     )
 
     exported: list[Path] = []

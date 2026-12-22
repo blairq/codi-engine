@@ -2,6 +2,7 @@
   "_comment": "Generic codi-engine training & export configuration. Copy to your project and adjust paths/hyperparameters. CLI flags always override values in this file.",
   "base_model": "Qwen/Qwen3.5-4B",
   "language": "es",
+  "bake_tools": true,
   "data_path": "./corpus",
   "output_dir": "./runs/my-model/adapter",
   "train": {

@@ -85,6 +85,7 @@ class TrainConfig:
     fused_ce: bool = True
     offload_ram: bool = False
     use_chat_template: bool = False
+    bake_tools: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +590,7 @@ def train_lora(cfg: TrainConfig) -> Path:
         val_file=cfg.val_file,
         tokenizer=tok,
         use_chat_template=cfg.use_chat_template,
+        bake_tools=cfg.bake_tools,
     )
     if not train_ex:
         raise SystemExit("Training corpus is empty")
