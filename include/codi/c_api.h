@@ -70,6 +70,18 @@ typedef struct codi_profile_breakdown {
 
 int codi_engine_profile_step(codi_engine_t* eng, codi_profile_breakdown_t* out_prof);
 
+// Verificación especulativa exacta (100% lossless greedy) de M tokens borrador [t_0, t_1, ..., t_{M-1}]:
+// - Corre un solo forward batcheado sobre los M tokens (t_0 es el último token ya confirmado).
+// - Calcula argmax next_tok[i] para cada i in 0..M-1.
+// - Acepta t_1..t_k mientras t_i == next_tok[i-1], más el token bonus/corrección next_tok[k].
+// - Hace rollback exacto de GDN (conv_state + S) y QSA (cur_pos) al estado tras el último aceptado.
+// - Escribe 1..M tokens nuevos en out_tokens (de tamaño >= n_draft) y devuelve la cantidad en *out_n_accepted.
+int codi_engine_verify_tokens(codi_engine_t* eng,
+                              const uint32_t* draft_tokens,
+                              size_t n_draft,
+                              uint32_t* out_tokens,
+                              size_t* out_n_accepted);
+
 #ifdef __cplusplus
 }
 #endif

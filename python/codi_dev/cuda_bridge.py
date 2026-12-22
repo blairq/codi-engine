@@ -153,6 +153,34 @@ class CudaCodiEngine:
             raise RuntimeError("codi_engine_decode_step_graph falló")
         return int(tok.value)
 
+    def has_verify_tokens(self) -> bool:
+        return hasattr(self._lib, "codi_engine_verify_tokens")
+
+    def verify_tokens(self, draft_tokens: list[int]) -> list[int]:
+        """Verificación especulativa lossless de [t_0, d_1, ..., d_{M-1}].
+        Devuelve la lista de 1..M nuevos tokens aceptados (siempre >= 1)."""
+        if not draft_tokens:
+            return []
+        if len(draft_tokens) == 1 or not self.has_verify_tokens():
+            return [self.decode_step_graph(draft_tokens[0])]
+        fn = self._lib.codi_engine_verify_tokens
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        fn.restype = ctypes.c_int
+        n = len(draft_tokens)
+        in_arr = (ctypes.c_uint32 * n)(*draft_tokens)
+        out_arr = (ctypes.c_uint32 * n)()
+        out_n = ctypes.c_size_t(0)
+        rc = fn(self._handle, in_arr, n, out_arr, ctypes.byref(out_n))
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_verify_tokens falló (rc={rc})")
+        return [int(out_arr[i]) for i in range(out_n.value)]
+
     def copy_last_logits(self) -> np.ndarray:
         out = np.empty(self.info.active_vocab_size, dtype=np.float32)
         n = self._lib.codi_engine_copy_last_logits(

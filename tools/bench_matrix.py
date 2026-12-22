@@ -84,16 +84,13 @@ def run_cell(
     device_index: int,
     fase_id: str,
 ) -> dict:
-    # Configurar hilos si es backend CPU
-    if backend == "cpu":
-        lib_raw = ctypes.CDLL(lib_path)
-        if hasattr(lib_raw, "codi_cpu_set_threads"):
-            lib_raw.codi_cpu_set_threads.argtypes = [ctypes.c_int]
-            lib_raw.codi_cpu_set_threads(cpu_threads)
-
     t_open0 = time.perf_counter()
     with CudaCodiEngine(lib_path, model_path, device_index=device_index) as eng:
         open_ms = (time.perf_counter() - t_open0) * 1000.0
+        if backend == "cpu" and hasattr(eng._lib, "codi_cpu_set_threads"):
+            eng._lib.codi_cpu_set_threads.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            eng._lib.codi_cpu_set_threads.restype = ctypes.c_int
+            eng._lib.codi_cpu_set_threads(eng._handle, cpu_threads)
 
         # Warmup explícito (2 iteraciones: captura CUDA Graph / VkCommandBuffer / calienta cachés)
         for _ in range(2):
@@ -199,6 +196,7 @@ def main() -> int:
     ap.add_argument("--n-tools", type=int, default=30)
     ap.add_argument("--n-chat", type=int, default=5)
     ap.add_argument("--cpu-threads", type=int, default=16)
+    ap.add_argument("--only-cell", default=None, help="Ejecuta solo una celda en subproceso limpio y escribe JSON a --out-json")
     ap.add_argument("--out-json", default="/home/usuario/entrenamientos/fabrica/v10-codi-es/bench-matrix.json")
     args = ap.parse_args()
 
@@ -225,11 +223,11 @@ def main() -> int:
         ("vk_e8_short",    "vulkan", lib_vk,   "e8_mlp_w3_gdn", args.e8_model, "short", -1),
     ]
 
-    tp("pasos=" + ",".join(p[0] for p in plan))
-
-    results = []
-    for fase_id, backend, lib_p, mname, mpath, smode, didx in plan:
-        tp(f'fase={fase_id} tope=900 detalle="Bench {backend} {mname} ({smode})"')
+    if args.only_cell:
+        matches = [p for p in plan if p[0] == args.only_cell]
+        if not matches:
+            raise SystemExit(f"Celda desconocida: {args.only_cell}")
+        fase_id, backend, lib_p, mname, mpath, smode, didx = matches[0]
         res = run_cell(
             backend=backend,
             lib_path=lib_p,
@@ -245,6 +243,35 @@ def main() -> int:
             device_index=didx,
             fase_id=fase_id,
         )
+        Path(args.out_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        return 0
+
+    import subprocess
+    tp("pasos=" + ",".join(p[0] for p in plan))
+
+    results = []
+    for fase_id, backend, lib_p, mname, mpath, smode, didx in plan:
+        tp(f'fase={fase_id} tope=1200 detalle="Bench {backend} {mname} ({smode})"')
+        cell_json = Path(args.out_json).with_suffix(f".{fase_id}.json")
+        if cell_json.exists():
+            res = json.loads(cell_json.read_text(encoding="utf-8"))
+        else:
+            cmd = [
+                sys.executable, str(Path(__file__).resolve()),
+                "--tokenizer", args.tokenizer,
+                "--corpus", args.corpus,
+                "--w4-model", args.w4_model,
+                "--e8-model", args.e8_model,
+                "--n-tools", str(args.n_tools),
+                "--n-chat", str(args.n_chat),
+                "--cpu-threads", str(args.cpu_threads),
+                "--only-cell", fase_id,
+                "--out-json", str(cell_json),
+            ]
+            rc = subprocess.run(cmd).returncode
+            if rc != 0:
+                raise SystemExit(f"Fallo celda {fase_id} (rc={rc})")
+            res = json.loads(cell_json.read_text(encoding="utf-8"))
         results.append(res)
         tp(
             f'resultado="ok {fase_id}: pre={res["tool_prefill_ms"]:.0f}ms TTFT={res["tool_ttft_ms"]:.0f}ms '
