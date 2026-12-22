@@ -1019,7 +1019,7 @@
     sendBtn.disabled = true;
 
     try {
-      const resp = await fetch('/v1/chat/completions', {
+      const resp = await fetch('v1/chat/completions', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1127,7 +1127,7 @@
     const t0 = performance.now();
     const tasks = Array.from({ length: n }, (_, i) => {
       const prompt = BURST_PROMPTS[i % BURST_PROMPTS.length];
-      return fetch('/v1/chat/completions', {
+      return fetch('v1/chat/completions', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({
@@ -1183,7 +1183,7 @@
     const statusPill = document.getElementById('statusPill');
     const statusText = document.getElementById('statusText');
     try {
-      const hResp = await fetch('/health');
+      const hResp = await fetch('health');
       if (!hResp.ok) throw new Error('health failed');
       const health = await hResp.json();
       statusPill.classList.remove('offline');
@@ -1191,7 +1191,7 @@
       document.getElementById('hdrBackend').textContent = health.backend;
       document.getElementById('hdrModel').textContent = health.model;
 
-      const sResp = await fetch('/api/stats', { headers: authHeaders() });
+      const sResp = await fetch('api/stats', { headers: authHeaders() });
       if (sResp.ok) {
         const st = await sResp.json();
         const m = st.metrics;
@@ -1240,7 +1240,7 @@
 
       await refreshToolpacks();
 
-      const tResp = await fetch('/api/telemetry?limit=40', { headers: authHeaders() });
+      const tResp = await fetch('api/telemetry?limit=40', { headers: authHeaders() });
       if (tResp.ok) {
         const tData = await tResp.json();
         const evs = tData.events || [];
@@ -1261,7 +1261,7 @@
       }
 
       if (document.getElementById('rawPromDetails').open) {
-        const pResp = await fetch('/metrics');
+        const pResp = await fetch('metrics');
         if (pResp.ok) {
           document.getElementById('rawPromPre').textContent = await pResp.text();
         }
@@ -1275,7 +1275,7 @@
   async function refreshToolpacks() {
     const listEl = document.getElementById('toolpackList');
     try {
-      const resp = await fetch('/v1/toolpacks', { headers: authHeaders() });
+      const resp = await fetch('v1/toolpacks', { headers: authHeaders() });
       if (!resp.ok) return;
       const payload = await resp.json();
       const dpChk = document.getElementById('disableProseChk');
@@ -1333,7 +1333,7 @@
               }
               stEl.style.color = 'var(--muted)';
               stEl.textContent = `Cargando ${el.dataset.name}...`;
-              const r = await fetch('/v1/toolpacks/load', {
+              const r = await fetch('v1/toolpacks/load', {
                 method: 'POST',
                 headers: authHeaders(),
                 body: JSON.stringify({ path })
@@ -1374,7 +1374,7 @@
     stEl.style.color = 'var(--muted)';
     stEl.textContent = 'Cargando...';
     try {
-      const resp = await fetch('/v1/toolpacks/load', {
+      const resp = await fetch('v1/toolpacks/load', {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({ path })
@@ -1398,7 +1398,7 @@
   async function unloadToolpack(packId) {
     const stEl = document.getElementById('ttStatusMsg');
     try {
-      const resp = await fetch(`/v1/toolpacks/${packId}`, {
+      const resp = await fetch(`v1/toolpacks/${packId}`, {
         method: 'DELETE',
         headers: authHeaders()
       });
@@ -1425,7 +1425,7 @@
       const stEl = document.getElementById('ttStatusMsg');
       disableProseChk.disabled = true;
       try {
-        const resp = await fetch('/v1/router/config', {
+        const resp = await fetch('v1/router/config', {
           method: 'POST',
           headers: authHeaders(),
           body: JSON.stringify({ disable_prose: disableProseChk.checked })

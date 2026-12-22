@@ -1561,9 +1561,71 @@ def make_handler(app: StudioApp):
                 return {}
             return json.loads(raw.decode("utf-8"))
 
+        def _proxy_test_server(self, method: str) -> None:
+            import http.client
+
+            st = app.test_server.status()
+            if not st.get("running"):
+                self._send_json({"error": "codi-server is not running"}, 503)
+                return
+            port = int(st.get("port") or 8080)
+            parsed = urlparse(self.path)
+            if parsed.path == "/test-server":
+                self.send_response(302)
+                self.send_header("Location", "/test-server/")
+                self.end_headers()
+                return
+            subpath = parsed.path[len("/test-server") :] or "/"
+            if parsed.query:
+                subpath += "?" + parsed.query
+            body = self._read_body() if method in ("POST", "PUT", "PATCH") else None
+            fwd_headers = {}
+            for k in ("Content-Type", "Authorization", "X-API-Key", "Accept"):
+                v = self.headers.get(k)
+                if v:
+                    fwd_headers[k] = v
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+            try:
+                conn.request(method, subpath, body=body, headers=fwd_headers)
+                resp = conn.getresponse()
+                ctype = resp.getheader("Content-Type") or "application/octet-stream"
+                self.send_response(resp.status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-cache")
+                if "text/event-stream" in ctype.lower():
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    while True:
+                        chunk = resp.read(256)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                else:
+                    data = resp.read()
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+            except Exception as exc:
+                self._send_json({"error": f"Proxy to codi-server failed: {exc}"}, 502)
+            finally:
+                conn.close()
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path.startswith("/test-server/"):
+                self._proxy_test_server("DELETE")
+                return
+            self._send_json({"error": "Not found"}, 404)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+
+            if path == "/test-server" or path.startswith("/test-server/"):
+                self._proxy_test_server("GET")
+                return
 
             if path == "/" or path == "/index.html":
                 index_file = STATIC_DIR / "index.html"
@@ -1613,6 +1675,10 @@ def make_handler(app: StudioApp):
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+
+            if path.startswith("/test-server/"):
+                self._proxy_test_server("POST")
+                return
 
             try:
                 if path == "/api/sample/load":

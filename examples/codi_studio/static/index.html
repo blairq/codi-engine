@@ -2349,8 +2349,7 @@ function renderServerStatus(st) {
   chip.textContent = st.running ? `ONLINE :${st.port}${st.mock ? " MOCK" : ""}` : "OFFLINE";
   stopBtn.disabled = !st.running;
   if (st.running) {
-    const host = window.location.hostname || "127.0.0.1";
-    openBtn.href = `http://${host}:${st.port}/`;
+    openBtn.href = "test-server/";
     openBtn.style.display = "inline-flex";
   } else {
     openBtn.style.display = "none";
