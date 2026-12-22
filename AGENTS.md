@@ -2,6 +2,8 @@
 
 This repository ships **`codi-studio`** (`examples/codi_studio/studio.py`) and a zero-dependency **stdio MCP server** (`examples/codi_studio/mcp_server.py`) so any coding agent (Claude Code, Antigravity, Cursor, Codex, etc.) can build, audit, train, evaluate, serve, and publish N-level Tool Tree models automatically.
 
+> Full Studio & AI Assistants guide: [`docs/en/tools/studio.md`](docs/en/tools/studio.md) · [`docs/es/tools/studio.md`](docs/es/tools/studio.md)
+
 ## 1. Local Workflow (Zero Extra Setup)
 
 1. Start `codi-studio` locally:
