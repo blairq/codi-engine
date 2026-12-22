@@ -727,6 +727,18 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
                 return
 
+            raw_text = res.text or ""
+            msg_obj: dict[str, Any] = {"role": "assistant", "content": raw_text}
+            if "<think>" in raw_text:
+                import re as _re
+                m_th = _re.match(r"^\s*<think>([\s\S]*?)</think>\s*([\s\S]*)$", raw_text)
+                if m_th:
+                    msg_obj["reasoning_content"] = m_th.group(1).strip()
+                    msg_obj["content"] = m_th.group(2).strip()
+                elif raw_text.lstrip().startswith("<think>"):
+                    msg_obj["reasoning_content"] = raw_text.lstrip()[len("<think>"):].strip()
+                    msg_obj["content"] = ""
+
             payload: dict[str, Any] = {
                 "id": res.request_id,
                 "object": "chat.completion",
@@ -735,7 +747,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": res.text},
+                        "message": msg_obj,
                         "finish_reason": res.finish_reason,
                     }
                 ],
