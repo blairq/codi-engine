@@ -46,6 +46,7 @@ SAMPLE_JSON_PATH = STUDIO_DIR / "sample_20_tools.json"
 SAMPLE_CSV_PATH = STUDIO_DIR / "sample_20_tools.csv"
 
 CODI_TRAIN_SCRIPT = REPO_ROOT / "tools" / "train" / "codi_train.py"
+ROUTER_TREE_SCRIPT = REPO_ROOT / "tools" / "train" / "train_mlp_router_tree.py"
 GEN_CORPUS_SCRIPT = REPO_ROOT / "tools" / "train" / "gen_corpus.py"
 EVAL_SCRIPT = REPO_ROOT / "tools" / "eval_tooltree_detailed.py"
 CODI_SERVER_SCRIPT = REPO_ROOT / "examples" / "codi_server" / "server.py"
@@ -1346,6 +1347,31 @@ class StudioApp:
                 if rc_r != 0:
                     job.finish(rc_r)
                     return
+
+                tree_spec_path = self.workdir / "specs" / "tree_spec.json"
+                if tree_spec_path.exists() and ROUTER_TREE_SCRIPT.exists():
+                    job.emit({"type": "progress", "phase": "router", "done": len(branches), "total": total_stages, "unit": "stages", "pct": round(100.0 * len(branches) / max(1, total_stages), 1), "detail": "Training hierarchical MlpRouterTree (W4)"})
+                    cmd_rt = [
+                        self.python_exe,
+                        "-u",
+                        str(ROUTER_TREE_SCRIPT),
+                        "--bacodi",
+                        bacodi,
+                        "--tree-spec",
+                        str(tree_spec_path),
+                        "--data",
+                        str(router_cal),
+                        "--out-dir",
+                        str(self.workdir / "routers"),
+                        "--tokenizer",
+                        base_model,
+                        "--device",
+                        device,
+                    ]
+                    rc_rt = self._run_subprocess(job, cmd_rt)
+                    if rc_rt != 0:
+                        job.finish(rc_rt)
+                        return
 
         job.emit({"type": "progress", "phase": "done", "done": total_stages, "total": total_stages, "unit": "stages", "pct": 100.0, "detail": "Training complete"})
         job.finish(0, {"toolpacks": [p.name for p in sorted((self.workdir / "toolpacks").glob("*.toolpack"))]})
