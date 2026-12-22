@@ -263,6 +263,35 @@ def verify_pruned_w8_embed(lib_path: Path, w4_bacodi: Path, active_ids: list[int
         return {"label": "embed_w8_pruned", "cos": cos, "kl": kl}
 
 
+def verify_prefill_batch_vs_1by1(lib_path: Path, bacodi_path: Path, label: str, threads: int = 8) -> dict:
+    """Verifica que prefill batcheado (M=24) coincide con prefill 1-por-1 (cos >= 0.999999, top1 idéntico)."""
+    prompt24 = [1, 5, 9, 12, 20, 33, 44, 55, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62]
+    with CudaCodiEngine(lib_path, bacodi_path, device_index=threads) as eng:
+        # 1-by-1 prefill
+        eng.reset_session(restore_prefix=False)
+        for tid in prompt24:
+            eng.prefill([tid])
+        tok_1by1 = eng.run_codi_and_sample_graph(eng.info.codi_k)
+        lg_1by1 = eng.copy_last_logits()
+
+        # Batched prefill (M=24 in single call)
+        eng.reset_session(restore_prefix=False)
+        eng.prefill(prompt24)
+        tok_batch = eng.run_codi_and_sample_graph(eng.info.codi_k)
+        lg_batch = eng.copy_last_logits()
+
+    cos = cosine_sim(lg_1by1, lg_batch)
+    max_err = float(np.max(np.abs(lg_1by1 - lg_batch)))
+    assert np.isfinite(lg_batch).all(), f"{label}: NaN/Inf in batched prefill logits!"
+    assert cos >= 0.999999, f"{label}: prefill_batch vs 1by1 cos={cos:.8f} < 0.999999"
+    assert tok_batch == tok_1by1, f"{label}: prefill_batch tok={tok_batch} != 1by1 tok={tok_1by1}"
+    print(
+        f"  [prefill_batch_vs_1by1:{label}] M=24 | cos={cos:.8f} max_err={max_err:.2e} top1={tok_batch}=={tok_1by1} (OK)",
+        flush=True,
+    )
+    return {"label": label, "cos": cos, "max_err": max_err, "tok": tok_batch}
+
+
 def run_real_model_benchmark(
     lib_path: Path,
     model_path: Path,
@@ -285,7 +314,7 @@ def run_real_model_benchmark(
         )
 
         use_snap = bool(info.has_prefix_snapshot and info.prefix_num_tokens > 0)
-        prompt_suffix = [151644, 872, 198, 3838]
+        prompt24 = [151644, 872, 198, 3838, 220, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
         total_steps = len(thread_counts) * decode_tokens
         done_steps = 0
         ref_tokens: list[int] | None = None
@@ -293,18 +322,21 @@ def run_real_model_benchmark(
         for nt in thread_counts:
             eff_t = set_cpu_threads(eng, nt)
             eng.reset_session(restore_prefix=use_snap)
-            eng.prefill(prompt_suffix)
+            eng.prefill(prompt24)
 
             # Warmup CODI K=4
             _ = eng.run_codi_and_sample_graph(info.codi_k)
 
-            # Timed CODI K=4
+            # Timed Prefill (24 tok) + CODI K=4 -> TTFT
             eng.reset_session(restore_prefix=use_snap)
-            eng.prefill(prompt_suffix)
-            t_c0 = time.perf_counter()
+            t_p0 = time.perf_counter()
+            eng.prefill(prompt24)
+            t_p1 = time.perf_counter()
             tok = eng.run_codi_and_sample_graph(info.codi_k)
             t_c1 = time.perf_counter()
-            codi_ms = (t_c1 - t_c0) * 1000.0
+            prefill_ms = (t_p1 - t_p0) * 1000.0
+            codi_ms = (t_c1 - t_p1) * 1000.0
+            ttft_ms = (t_c1 - t_p0) * 1000.0
 
             # Warmup 1 decode step
             tok = eng.decode_step_graph(tok)
@@ -330,8 +362,8 @@ def run_real_model_benchmark(
                 assert gen_tokens == ref_tokens, f"{lbl}: token mismatch between threads: {gen_tokens} != {ref_tokens}"
 
             print(
-                f"  [bench:{lbl} | {eff_t:2d}T | {isa}] CODI K={info.codi_k}: {codi_ms:.1f} ms | "
-                f"Decode ({decode_tokens} toks): {tok_s:.2f} tok/s ({ms_per_tok:.1f} ms/tok) | "
+                f"  [bench:{lbl} | {eff_t:2d}T | {isa}] Prefill(24): {prefill_ms:.1f} ms | CODI K={info.codi_k}: {codi_ms:.1f} ms | "
+                f"TTFT: {ttft_ms:.1f} ms | Decode ({decode_tokens} toks): {tok_s:.2f} tok/s ({ms_per_tok:.1f} ms/tok) | "
                 f"first_toks={gen_tokens[:6]}",
                 flush=True,
             )
@@ -340,7 +372,9 @@ def run_real_model_benchmark(
                 "threads": eff_t,
                 "isa": isa,
                 "open_s": t_open1 - t_open0,
+                "prefill24_ms": prefill_ms,
                 "codi_k4_ms": codi_ms,
+                "ttft_ms": ttft_ms,
                 "decode_tok_s": tok_s,
                 "decode_ms_per_tok": ms_per_tok,
                 "first_toks": gen_tokens[:6],
@@ -409,27 +443,33 @@ def main() -> int:
         )
         print("@@TP hecho=4 total=4 unidad=modelos detalle=\"e8_mlp_w3_gdn exportado\"", flush=True)
 
-        print("@@TP fase=parity tope=180 detalle=\"Paridad CPU AVX-512 vs CodiOracle(bit_exact)\"", flush=True)
+        print("@@TP fase=parity tope=180 detalle=\"Paridad CPU AVX-512 vs CodiOracle(bit_exact) + prefill_batch vs 1by1\"", flush=True)
         verify_case(args.lib, p_fp16, prompt, "fp16_ref", threads=8)
-        print("@@TP hecho=1 total=6 unidad=casos detalle=\"fp16_ref OK\"", flush=True)
+        print("@@TP hecho=1 total=8 unidad=casos detalle=\"fp16_ref OK\"", flush=True)
 
         verify_case(args.lib, p_w4g32, prompt, "w4_lm8_g32", threads=8)
-        print("@@TP hecho=2 total=6 unidad=casos detalle=\"w4_lm8_g32 OK\"", flush=True)
+        print("@@TP hecho=2 total=8 unidad=casos detalle=\"w4_lm8_g32 OK\"", flush=True)
 
         verify_case(
             args.lib, p_w4g32, prompt, "w4_lm8_g32_snap",
             threads=8, use_prefix_snapshot=True, suffix_ids=suffix,
         )
-        print("@@TP hecho=3 total=6 unidad=casos detalle=\"w4_lm8_g32_snap OK\"", flush=True)
+        print("@@TP hecho=3 total=8 unidad=casos detalle=\"w4_lm8_g32_snap OK\"", flush=True)
 
         verify_case(args.lib, p_w4mix, prompt, "w4_smart_mix", threads=8)
-        print("@@TP hecho=4 total=6 unidad=casos detalle=\"w4_smart_mix OK\"", flush=True)
+        print("@@TP hecho=4 total=8 unidad=casos detalle=\"w4_smart_mix OK\"", flush=True)
 
         verify_case(args.lib, p_e8mlp, prompt, "e8_mlp_w3_gdn", threads=8)
-        print("@@TP hecho=5 total=6 unidad=casos detalle=\"e8_mlp_w3_gdn OK\"", flush=True)
+        print("@@TP hecho=5 total=8 unidad=casos detalle=\"e8_mlp_w3_gdn OK\"", flush=True)
 
         verify_pruned_w8_embed(args.lib, p_w4g32, active_ids, threads=8)
-        print("@@TP hecho=6 total=6 unidad=casos detalle=\"embed_w8_pruned OK\"", flush=True)
+        print("@@TP hecho=6 total=8 unidad=casos detalle=\"embed_w8_pruned OK\"", flush=True)
+
+        verify_prefill_batch_vs_1by1(args.lib, p_w4g32, "w4_lm8_g32", threads=8)
+        print("@@TP hecho=7 total=8 unidad=casos detalle=\"prefill_batch_vs_1by1 w4 OK\"", flush=True)
+
+        verify_prefill_batch_vs_1by1(args.lib, p_e8mlp, "e8_mlp_w3_gdn", threads=8)
+        print("@@TP hecho=8 total=8 unidad=casos detalle=\"prefill_batch_vs_1by1 e8 OK\"", flush=True)
 
     if not args.skip_real and args.real_w4.exists():
         print(f"@@TP fase=bench_w4 tope=240 detalle=\"Benchmark real v10-codi-es-w4lm8g32 ({args.threads} hilos)\"", flush=True)
