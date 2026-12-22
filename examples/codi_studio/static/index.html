@@ -2533,13 +2533,106 @@ async function openCdnvFix(ba, bb, cdnv) {
       ${es ? "Elegí una reparación directa o pedile al Teacher LLM que diagnostique y proponga el cambio:" : "Pick a 1-click fix or ask the Teacher LLM to diagnose & suggest a fix:"}
     </div>
     <div class="toolbar" style="gap:8px;flex-wrap:wrap;">
-      <button type="button" class="btn btn-primary btn-sm" onclick="askTeacherCdnvFix('${esc(ba)}','${esc(bb)}',${cdnv})">✨ ${es ? "Auto-diagnosticar con Teacher LLM" : "Auto-diagnose with Teacher LLM"}</button>
+      <button type="button" class="btn btn-success btn-sm" id="btn-cdnv-loop" onclick="rewriteAndRetestCdnv('${esc(ba)}','${esc(bb)}',${cdnv})">⚡ ${es ? "Reescribir descripciones y Re-probar CDNV" : "Rewrite Descriptions & Re-test CDNV"}</button>
+      <button type="button" class="btn btn-primary btn-sm" onclick="askTeacherCdnvFix('${esc(ba)}','${esc(bb)}',${cdnv})">✨ ${es ? "Diagnosticar con Teacher" : "Diagnose with Teacher"}</button>
       ${!isProse ? `<button type="button" class="btn btn-sm" onclick="applyCdnvFix('group_parent','${esc(ba)}','${esc(bb)}',prompt('${es ? "Nombre de la rama padre:" : "Parent branch name:"}','${esc(defParent)}'))">${es ? "Agrupar bajo rama padre" : "Group under parent"}</button>` : ""}
       ${!isProse ? `<button type="button" class="btn btn-sm" onclick="applyCdnvFix('merge','${esc(ba)}','${esc(bb)}')">${es ? `Fusionar ${esc(bb)} en ${esc(ba)}` : `Merge ${esc(bb)} into ${esc(ba)}`}</button>` : ""}
       <button type="button" class="btn btn-sm" onclick="state.selBranch='${esc(ba)}';goStep(2);renderCrud();">${es ? "Editar en Paso 2" : "Edit in Step 2"}</button>
     </div>
   `;
   box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function _waitJobDone(jobId, label) {
+  attachJobStream(jobId, label);
+  while (true) {
+    await new Promise(r => setTimeout(r, 1200));
+    const j = await api(`/api/jobs/${jobId}/logs?tail=80`);
+    if (j.status && j.status !== "running") {
+      return j;
+    }
+  }
+}
+
+async function rewriteAndRetestCdnv(ba, bb, oldCdnv) {
+  const aiBox = document.getElementById("cdnv-fix-ai");
+  const btn = document.getElementById("btn-cdnv-loop");
+  if (btn) btn.disabled = true;
+  try {
+    if (aiBox) aiBox.innerHTML = `<span class="chip warn">1/3</span> Reescribiendo descripciones de <strong>${esc(ba)}</strong> y <strong>${esc(bb)}</strong>...`;
+    const sug = await api("/api/cdnv/suggest-fix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        branch_a: ba, branch_b: bb, cdnv: oldCdnv,
+        force_action: "rewrite_descriptions",
+        api_base: document.getElementById("c-api-base").value.trim(),
+        model: document.getElementById("c-model").value.trim(),
+        api_key: document.getElementById("c-api-key").value
+      })
+    });
+    await api("/api/cdnv/apply-fix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "rewrite_descriptions",
+        branch_a: ba, branch_b: bb,
+        rewritten_descriptions: sug.rewritten_descriptions || {}
+      })
+    });
+
+    if (aiBox) aiBox.innerHTML = `<span class="chip warn">2/3</span> Regenerando corpus con las descripciones nuevas...`;
+    toggleConsole(true); clearConsole();
+    const jGen = await api("/api/jobs/gen-corpus", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: state.corpusMode,
+        language: document.getElementById("c-lang").value,
+        per_tool: Number(document.getElementById("c-per-tool").value),
+        missing_per_tool: Number(document.getElementById("c-missing").value),
+        escalate_count: Number(document.getElementById("c-escalate").value),
+        prose_count: Number(document.getElementById("c-prose").value),
+        eval_ratio: Number(document.getElementById("c-eval-ratio").value),
+        dedup_threshold: Number(document.getElementById("c-dedup").value),
+        missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
+        api_base: document.getElementById("c-api-base").value.trim(),
+        model: document.getElementById("c-model").value.trim(),
+        api_key: document.getElementById("c-api-key").value
+      })
+    });
+    const rGen = await _waitJobDone(jGen.job_id, jGen.job.title);
+    if (rGen.rc !== 0) { showToast("Error regenerando corpus", "err"); return; }
+
+    if (aiBox) aiBox.innerHTML = `<span class="chip warn">3/3</span> Re-corriendo auditoría CDNV...`;
+    const jCd = await api("/api/jobs/cdnv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_model: state.selectedModel,
+        label_field: document.getElementById("cdnv-label-field").value,
+        engine_backend: document.getElementById("cdnv-backend").value,
+        cdnv_warn: Number(document.getElementById("cdnv-warn").value),
+        cdnv_high: Number(document.getElementById("cdnv-high").value),
+        device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
+      })
+    });
+    const rCd = await _waitJobDone(jCd.job_id, jCd.job.title);
+    await refreshWorkspace();
+    const pairs = (state.ws && state.ws.cdnv && state.ws.cdnv.worst_pairs) || [];
+    const cur = pairs.find(p => (p.class_a === ba && p.class_b === bb) || (p.class_a === bb && p.class_b === ba));
+    const newV = cur ? Number(cur.cdnv_dir || 0) : null;
+    if (newV !== null) {
+      showToast(`CDNV ${ba} ↔ ${bb}: ${oldCdnv.toFixed(4)} → ${newV.toFixed(4)}`, newV < oldCdnv ? "ok" : "err");
+      if (newV >= 0.08) openCdnvFix(ba, bb, newV);
+    } else {
+      showToast(`CDNV re-evaluado (${rCd.status})`, rCd.rc === 0 ? "ok" : "err");
+    }
+  } catch (e) {
+    showToast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function askTeacherCdnvFix(ba, bb, cdnv) {

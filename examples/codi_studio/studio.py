@@ -1090,19 +1090,34 @@ class StudioApp:
         t.start()
         return job
 
-    def _free_gpu_before_job(self, job: Job) -> None:
+    def _free_gpu_before_job(self, job: Job, min_free_gb: float = 0.0) -> None:
         st = self.test_server.status()
         if st.get("running") and not st.get("config", {}).get("mock", False):
             job.emit({"type": "log", "line": "[studio] Stopping running codi-server to free GPU VRAM..."})
             self.test_server.stop()
             time.sleep(0.5)
+        if min_free_gb > 0:
+            try:
+                r = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=3,
+                )
+                if r.returncode == 0 and r.stdout.strip():
+                    free_gb = float(r.stdout.strip().splitlines()[0].strip()) / 1024.0
+                    if free_gb >= min_free_gb:
+                        job.emit({"type": "log", "line": f"[studio] {free_gb:.1f} GiB VRAM free (>= {min_free_gb:.0f} GiB) — keeping local Teacher online for CDNV auto-fix."})
+                        return
+            except Exception:
+                pass
         stop_local_vllm_teacher(log_fn=lambda m: job.emit({"type": "log", "line": m}))
 
     def _execute_job(self, job: Job, params: dict[str, Any]) -> None:
         try:
             kind = job.kind
-            if kind in ("cdnv", "train-tree", "eval") or (kind == "prepare-base" and not str(params.get("local_bacodi") or "").strip()):
-                self._free_gpu_before_job(job)
+            if kind == "cdnv":
+                self._free_gpu_before_job(job, min_free_gb=8.0)
+            elif kind in ("train-tree", "eval") or (kind == "prepare-base" and not str(params.get("local_bacodi") or "").strip()):
+                self._free_gpu_before_job(job, min_free_gb=0.0)
             if kind == "prepare-base":
                 self._job_prepare_base(job, params)
             elif kind == "gen-corpus":
@@ -1891,6 +1906,7 @@ def make_handler(app: StudioApp, api_token: str = ""):
                     ba = str(body.get("branch_a") or "").strip()
                     bb = str(body.get("branch_b") or "").strip()
                     cdnv_val = float(body.get("cdnv") or 0.0)
+                    force_action = str(body.get("force_action") or "").strip()
                     api_base = str(body.get("api_base") or "").strip().rstrip("/")
                     model = str(body.get("model") or "").strip()
                     api_key = str(body.get("api_key") or os.environ.get("CODI_TEACHER_API_KEY") or "").strip()
@@ -1908,7 +1924,22 @@ def make_handler(app: StudioApp, api_token: str = ""):
 
                     # Heuristic fallback
                     total_t = len(tools_a) + len(tools_b)
-                    if ba == "prosa" or bb == "prosa" or ba == "prose" or bb == "prose":
+                    if force_action == "rewrite_descriptions":
+                        rew_heur = {}
+                        for n in tools_a:
+                            old = desc_map.get(n, "").strip().rstrip(".")
+                            rew_heur[n] = f"[{ba}] {old} (exclusivo de {ba}; NO usar para {bb})." if old else f"Acción exclusiva de {ba}: {n}."
+                        for n in tools_b:
+                            old = desc_map.get(n, "").strip().rstrip(".")
+                            rew_heur[n] = f"[{bb}] {old} (exclusivo de {bb}; NO usar para {ba})." if old else f"Acción exclusiva de {bb}: {n}."
+                        heur = {
+                            "action": "rewrite_descriptions",
+                            "reason": f"Descripciones diferenciadas explícitamente entre '{ba}' y '{bb}' para reducir CDNV ({cdnv_val:.3f}).",
+                            "parent_name": "",
+                            "rewritten_descriptions": rew_heur,
+                            "source": "heuristic",
+                        }
+                    elif ba == "prosa" or bb == "prosa" or ba == "prose" or bb == "prose":
                         heur = {
                             "action": "rewrite_descriptions",
                             "reason": f"'{ba}' colisiona con prosa: las descripciones o prompts son demasiado conversacionales; aclaralas y regenerá el corpus.",
@@ -1935,17 +1966,31 @@ def make_handler(app: StudioApp, api_token: str = ""):
 
                     if api_base and model:
                         try:
-                            prompt = (
-                                f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
-                                f"Branch A '{ba}': tools={tools_a}\n"
-                                f"Branch B '{bb}': tools={tools_b}\n"
-                                f"Descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
-                                "Return ONLY a JSON object with keys: "
-                                '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
-                                '"reason" (short Spanish explanation), '
-                                '"parent_name" (short snake_case if group_parent else ""), '
-                                '"rewritten_descriptions" (dict of tool_name->sharper Spanish description if rewrite_descriptions else {}).'
-                            )
+                            if force_action == "rewrite_descriptions":
+                                prompt = (
+                                    f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
+                                    f"Branch A '{ba}': tools={tools_a}\n"
+                                    f"Branch B '{bb}': tools={tools_b}\n"
+                                    f"Current descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
+                                    "Rewrite EVERY tool description in Branch A and Branch B so their vocabulary, intent, and domain cues are maximally distinct and non-overlapping. "
+                                    "Return ONLY a JSON object with keys: "
+                                    '"action": "rewrite_descriptions", '
+                                    '"reason": short Spanish summary of what changed, '
+                                    '"parent_name": "", '
+                                    '"rewritten_descriptions": {tool_name: "new sharp description", ...}.'
+                                )
+                            else:
+                                prompt = (
+                                    f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
+                                    f"Branch A '{ba}': tools={tools_a}\n"
+                                    f"Branch B '{bb}': tools={tools_b}\n"
+                                    f"Descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
+                                    "Return ONLY a JSON object with keys: "
+                                    '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
+                                    '"reason" (short Spanish explanation), '
+                                    '"parent_name" (short snake_case if group_parent else ""), '
+                                    '"rewritten_descriptions" (dict of tool_name->sharper Spanish description if rewrite_descriptions else {}).'
+                                )
                             payload = json.dumps({
                                 "model": model,
                                 "messages": [{"role": "user", "content": prompt}],
