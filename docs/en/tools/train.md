@@ -1,10 +1,10 @@
 # Tool Tree Training & Instrumentation Guide
 
-> Language: **English** | [Versión en Español](../../es/tools/train.md) | [Corpus & CDNV Guide](corpus.md) | [Full English Docs](../README.md) | [Architecture](../architecture.md) | [Hugging Face Hub](../huggingface-hub.md)
+> Language: **English** | [Versión en Español](../../es/tools/train.md) | [Visual Quickstart (20 Tools)](quickstart-20-tools.md) | [Corpus & CDNV Guide](corpus.md) | [Full English Docs](../README.md) | [Architecture](../architecture.md) | [Hugging Face Hub](../huggingface-hub.md)
 
 This guide explains how to format corpora, design a hierarchical **Tool Tree** (1..4 levels), audit branch separability, train modular **`.toolpack`** adapters (`CODITP01`), calibrate **`MlpRouterTree`** routers (`CODIRT01`), recalibrate individual sub-branches locally, and publish versioned bundles to Hugging Face Hub using [`tools/train/codi_train.py`](../../../tools/train/codi_train.py).
 
-For generating synthetic corpora from `tools_schema.json`, deduplicating with n-gram Jaccard, zero-leakage partitioning (`split-tree`), and pre-training directional CDNV audits (`cdnv`), see the dedicated **[Corpus & CDNV Guide](corpus.md)** and the CPU-runnable example in [`examples/train_minimal/`](../../../examples/train_minimal/).
+For a complete copy-pasteable visual walkthrough of 20 tools from scratch (with SVG workflow, resource budget, and live Hot-Plug server), start with the **[Visual Quickstart: 20-Tool Tree](quickstart-20-tools.md)**. For generating synthetic corpora from `tools_schema.json`, deduplicating with n-gram Jaccard, zero-leakage partitioning (`split-tree`), and pre-training directional CDNV audits (`cdnv`), see the dedicated **[Corpus & CDNV Guide](corpus.md)** and the CPU-runnable example in [`examples/train_minimal/`](../../../examples/train_minimal/).
 
 ---
 

@@ -1,10 +1,10 @@
 # Guía de Entrenamiento e Instrumentación del Tool Tree
 
-> Idioma: **Español** | [English Version](../../en/tools/train.md) | [Guía de Corpus y CDNV](corpus.md) | [Documentación Completa (ES)](../README.md) | [Arquitectura (EN)](../../en/architecture.md) | [Hugging Face Hub (EN)](../../en/huggingface-hub.md)
+> Idioma: **Español** | [English Version](../../en/tools/train.md) | [Guía Visual (20 Herramientas)](quickstart-20-tools.md) | [Guía de Corpus y CDNV](corpus.md) | [Documentación Completa (ES)](../README.md) | [Arquitectura (EN)](../../en/architecture.md) | [Hugging Face Hub (EN)](../../en/huggingface-hub.md)
 
 Esta guía explica paso a paso cómo estructurar el corpus JSONL, diseñar e instrumentar un **Tool Tree jerárquico** (1..4 niveles), auditar la separación entre ramas, entrenar adaptadores modulares **`.toolpack`** (`CODITP01`), calibrar routers **`MlpRouterTree`** (`CODIRT01`), recalibrar localmente una sub-rama sin tocar el resto del árbol y publicar releases versionados en Hugging Face Hub mediante [`tools/train/codi_train.py`](../../../tools/train/codi_train.py).
 
-Para generar corpus desde `tools_schema.json`, deduplicar por n-gramas / Jaccard, particionar sin data leakage (`split-tree`) y auditar choques con CDNV direccional (`cdnv`), consultá la **[Guía de Corpus y CDNV](corpus.md)** y el ejemplo ejecutable en CPU en [`examples/train_minimal/`](../../../examples/train_minimal/).
+Si buscás un recorrido visual y copiable de punta a punta con 20 herramientas desde cero (diagrama SVG, tabla de tiempos/VRAM y servidor Hot-Plug), empezá por la **[Guía Visual: 20 Herramientas](quickstart-20-tools.md)**. Para generar corpus desde `tools_schema.json`, deduplicar por n-gramas / Jaccard, particionar sin data leakage (`split-tree`) y auditar choques con CDNV direccional (`cdnv`), consultá la **[Guía de Corpus y CDNV](corpus.md)** y el ejemplo ejecutable en CPU en [`examples/train_minimal/`](../../../examples/train_minimal/).
 
 ---
 

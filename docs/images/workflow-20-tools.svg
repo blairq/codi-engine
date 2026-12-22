@@ -1,0 +1,265 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 792" width="1280" height="792" role="img" aria-label="codi-engine 20-Tool End-to-End Training and Hot-Plug Workflow">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0A0F1E"/>
+      <stop offset="100%" stop-color="#111A33"/>
+    </linearGradient>
+    <linearGradient id="codiGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E2A47"/>
+      <stop offset="100%" stop-color="#132042"/>
+    </linearGradient>
+    <linearGradient id="violetGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#241740"/>
+      <stop offset="100%" stop-color="#16122B"/>
+    </linearGradient>
+    <linearGradient id="emeraldGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B2620"/>
+      <stop offset="100%" stop-color="#0D1D24"/>
+    </linearGradient>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#FBBF24"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#A78BFA"/>
+    </marker>
+  </defs>
+
+  <style>
+    .title { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 700; fill: #F8FAFC; }
+    .sub { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 500; fill: #94A3B8; }
+    .lbl { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 600; fill: #E2E8F0; }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #CBD5E1; }
+    .badge { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 700; }
+  </style>
+
+  <!-- Main Canvas -->
+  <rect x="0" y="0" width="1280" height="792" rx="18" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="title" font-size="20">codi-engine — 20-Tool End-to-End Training &amp; Hot-Plug Workflow</text>
+  <text x="32" y="60" class="sub" font-size="12.5">7-Step Pipeline · Pre-GPU CDNV Audit Loop (native codi-engine) · 3 Domain Branches (6+7+7) + Escalate + Prose Class 0</text>
+
+  <!-- Header Disk Footprint Pill -->
+  <rect x="920" y="20" width="328" height="34" rx="17" fill="#0F172A" stroke="#22D3EE" stroke-width="1.2"/>
+  <text x="1084" y="41" text-anchor="middle" class="badge" font-size="11" fill="#22D3EE">2.16 GiB Base + 4×14.8 MiB + 2.5 MiB Router</text>
+
+  <!-- ==================== PHASE A: PRE-GPU DATA & CDNV LOOP ==================== -->
+  <rect x="32" y="84" width="910" height="232" rx="14" fill="#0C1324" stroke="#334155" stroke-width="1.4" stroke-dasharray="6,4"/>
+  <text x="50" y="106" class="badge" font-size="11" fill="#FBBF24">PHASE A · PRE-GPU DATA &amp; CDNV SEPARABILITY LOOP (ITERATE BEFORE TRAINING ANY LoRA ON GPU)</text>
+
+  <!-- Step 1: Schema & Tree Spec -->
+  <rect x="48" y="120" width="188" height="122" rx="11" fill="#0F172A" stroke="#3B82F6" stroke-width="1.3"/>
+  <rect x="48" y="120" width="188" height="26" rx="11" fill="#1E293B"/>
+  <rect x="48" y="135" width="188" height="11" fill="#1E293B"/>
+  <text x="142" y="137" text-anchor="middle" class="badge" font-size="10.5" fill="#93C5FD">1. SCHEMA &amp; TREE</text>
+  <text x="142" y="164" text-anchor="middle" class="mono" font-size="10.5" fill="#E2E8F0">tools_schema.json</text>
+  <text x="142" y="181" text-anchor="middle" class="mono" font-size="10" fill="#94A3B8">20 tools (6 + 7 + 7)</text>
+  <text x="142" y="198" text-anchor="middle" class="mono" font-size="10" fill="#93C5FD">tree_spec.json (3+1)</text>
+  <rect x="60" y="210" width="164" height="22" rx="6" fill="#172036" stroke="#334155" stroke-width="0.9"/>
+  <text x="142" y="225" text-anchor="middle" class="mono" font-size="9.5" fill="#CBD5E1">~5 min · CPU · 12 KB</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="236" y1="181" x2="260" y2="181" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrCyan)"/>
+
+  <!-- Step 2: Corpus Gen & Dedup -->
+  <rect x="264" y="120" width="194" height="122" rx="11" fill="#0F172A" stroke="#38BDF8" stroke-width="1.3"/>
+  <rect x="264" y="120" width="194" height="26" rx="11" fill="#1E293B"/>
+  <rect x="264" y="135" width="194" height="11" fill="#1E293B"/>
+  <text x="361" y="137" text-anchor="middle" class="badge" font-size="10.5" fill="#7DD3FC">2. GEN + DEDUP CORPUS</text>
+  <text x="361" y="164" text-anchor="middle" class="mono" font-size="10.5" fill="#E2E8F0">gen_corpus.py</text>
+  <text x="361" y="181" text-anchor="middle" class="mono" font-size="9.8" fill="#94A3B8">Teacher / --offline-template</text>
+  <text x="361" y="198" text-anchor="middle" class="mono" font-size="9.8" fill="#7DD3FC">Jaccard 0.85 · --audit-cdnv</text>
+  <rect x="276" y="210" width="170" height="22" rx="6" fill="#172036" stroke="#334155" stroke-width="0.9"/>
+  <text x="361" y="225" text-anchor="middle" class="mono" font-size="9.5" fill="#CBD5E1">1–4 min · CPU/API · ~4 MB</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="458" y1="181" x2="482" y2="181" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrCyan)"/>
+
+  <!-- Step 3: Split-Tree -->
+  <rect x="486" y="120" width="194" height="122" rx="11" fill="#0F172A" stroke="#2DD4BF" stroke-width="1.3"/>
+  <rect x="486" y="120" width="194" height="26" rx="11" fill="#133238"/>
+  <rect x="486" y="135" width="194" height="11" fill="#133238"/>
+  <text x="583" y="137" text-anchor="middle" class="badge" font-size="10.5" fill="#5EEAD4">3. SPLIT-TREE (0 LEAK)</text>
+  <text x="583" y="164" text-anchor="middle" class="mono" font-size="10.2" fill="#E2E8F0">codi_train.py split-tree</text>
+  <text x="583" y="181" text-anchor="middle" class="mono" font-size="9.8" fill="#94A3B8">4 branches + prosa_neg</text>
+  <text x="583" y="198" text-anchor="middle" class="mono" font-size="9.8" fill="#5EEAD4">router_cal + eval_holdout</text>
+  <rect x="498" y="210" width="170" height="22" rx="6" fill="#13252C" stroke="#2DD4BF" stroke-width="0.8"/>
+  <text x="583" y="225" text-anchor="middle" class="mono" font-size="9.5" fill="#99F6E4">&lt; 2 s · CPU · ≤15% clarif</text>
+
+  <!-- Arrow 3 -> 5 -->
+  <line x1="680" y1="181" x2="704" y2="181" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrCyan)"/>
+
+  <!-- Step 5: Native CDNV Audit -->
+  <rect x="708" y="120" width="218" height="122" rx="11" fill="url(#codiGlow)" stroke="#22D3EE" stroke-width="1.7"/>
+  <rect x="708" y="120" width="218" height="26" rx="11" fill="#0E3A5C"/>
+  <rect x="708" y="135" width="218" height="11" fill="#0E3A5C"/>
+  <text x="817" y="137" text-anchor="middle" class="badge" font-size="10.5" fill="#67E8F9">5. CDNV AUDIT (codi-engine)</text>
+  <text x="817" y="164" text-anchor="middle" class="mono" font-size="10.2" fill="#E0F2FE">codi_train.py cdnv</text>
+  <text x="817" y="181" text-anchor="middle" class="mono" font-size="9.8" fill="#67E8F9">--engine-backend auto</text>
+  <text x="817" y="198" text-anchor="middle" class="mono" font-size="9.8" fill="#A5F3FC">z_{K-1} on .bacodi (0 PyTorch)</text>
+  <rect x="720" y="210" width="194" height="22" rx="6" fill="#082032" stroke="#22D3EE" stroke-width="0.9"/>
+  <text x="817" y="225" text-anchor="middle" class="mono" font-size="9.5" fill="#67E8F9">5–20 s · &lt;1 s on cached .npz</text>
+
+  <!-- Pre-GPU Feedback Loop: Step 5 -> Step 2 & Step 3 -->
+  <path d="M 817 242 L 817 288 L 361 288 L 361 246" fill="none" stroke="#FBBF24" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrAmber)"/>
+  <path d="M 583 288 L 583 246" fill="none" stroke="#FBBF24" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arrAmber)"/>
+  <rect x="378" y="274" width="424" height="26" rx="13" fill="#2A1E0A" stroke="#FBBF24" stroke-width="1.1"/>
+  <text x="590" y="291" text-anchor="middle" class="badge" font-size="9.6" fill="#FDE68A">CDNV_dir &gt; 0.15 → Fix prompts / tree_spec → Re-split &amp; Re-audit</text>
+
+  <!-- ==================== STEP 4: FROZEN BASE (RUN ONCE) ==================== -->
+  <rect x="974" y="84" width="274" height="232" rx="14" fill="url(#codiGlow)" stroke="#38BDF8" stroke-width="1.7"/>
+  <rect x="974" y="84" width="274" height="30" rx="14" fill="#0E3A5C"/>
+  <rect x="974" y="102" width="274" height="12" fill="#0E3A5C"/>
+  <text x="1111" y="104" text-anchor="middle" class="badge" font-size="11" fill="#7DD3FC">4. PREPARE-BASE (RUN ONCE)</text>
+
+  <text x="1111" y="135" text-anchor="middle" class="mono" font-size="10.8" fill="#F8FAFC">codi_train.py prepare-base</text>
+  <text x="1111" y="154" text-anchor="middle" class="mono" font-size="10" fill="#93C5FD">Qwen3.5-4B → w4_lm8_g32.bacodi</text>
+
+  <rect x="990" y="168" width="242" height="82" rx="9" fill="#0B192C" stroke="#1E3A5F" stroke-width="1"/>
+  <text x="1111" y="187" text-anchor="middle" class="mono" font-size="9.8" fill="#34D399">49,152 vocab · 0-OOV (bytes+XML)</text>
+  <text x="1111" y="204" text-anchor="middle" class="mono" font-size="9.8" fill="#7DD3FC">FP64 Hadamard Q_res · K=4 CODI</text>
+  <text x="1111" y="221" text-anchor="middle" class="mono" font-size="9.8" fill="#CBD5E1">0 &lt;tools&gt; · 0 default sysprompt</text>
+  <text x="1111" y="238" text-anchor="middle" class="mono" font-size="9.6" fill="#94A3B8">base_meta.json (SHA-256 fingerprint)</text>
+
+  <rect x="990" y="262" width="242" height="38" rx="8" fill="#082032" stroke="#22D3EE" stroke-width="1"/>
+  <text x="1111" y="279" text-anchor="middle" class="badge" font-size="10.5" fill="#22D3EE">2.16 GiB .bacodi on disk</text>
+  <text x="1111" y="293" text-anchor="middle" class="mono" font-size="9.4" fill="#94A3B8">12–18 min · 1× GPU (16 GB VRAM)</text>
+
+  <!-- Arrow Step 4 -> Step 5 (.bacodi input for native CDNV) -->
+  <line x1="974" y1="181" x2="930" y2="181" stroke="#38BDF8" stroke-width="2" stroke-dasharray="4,2" marker-end="url(#arrCyan)"/>
+  <text x="954" y="172" text-anchor="middle" class="mono" font-size="8.8" fill="#7DD3FC">.bacodi</text>
+
+  <!-- ==================== TRANSITION ZONE (ROW 1 -> ROW 2) ==================== -->
+  <!-- Green PASS path from Phase A / Step 5 to Step 6 -->
+  <path d="M 852 242 L 852 338 L 350 338 L 350 356" fill="none" stroke="#34D399" stroke-width="2.2" marker-end="url(#arrGreen)"/>
+  <rect x="444" y="325" width="328" height="24" rx="12" fill="#0B2620" stroke="#34D399" stroke-width="1.1"/>
+  <text x="608" y="341" text-anchor="middle" class="badge" font-size="10" fill="#6EE7B7">CDNV_dir &lt; 0.15 PASS · Proceed to GPU Training</text>
+
+  <!-- Cyan arrow from Step 4 down into Step 7 (base artifact staged to HF & Server) -->
+  <line x1="1111" y1="316" x2="1111" y2="356" stroke="#38BDF8" stroke-width="2" stroke-dasharray="4,2" marker-end="url(#arrCyan)"/>
+  <rect x="984" y="325" width="120" height="22" rx="11" fill="#082032" stroke="#38BDF8" stroke-width="0.9"/>
+  <text x="1044" y="340" text-anchor="middle" class="mono" font-size="9.2" fill="#7DD3FC">2.16 GiB base</text>
+
+  <!-- ==================== PHASE B: GPU TRAINING, EVAL & DEPLOY ==================== -->
+  <!-- Step 6: Train 4x Toolpacks + Router + Eval -->
+  <rect x="32" y="360" width="636" height="172" rx="14" fill="url(#violetGlow)" stroke="#A78BFA" stroke-width="1.7"/>
+  <rect x="32" y="360" width="636" height="28" rx="14" fill="#2E1D52"/>
+  <rect x="32" y="376" width="636" height="12" fill="#2E1D52"/>
+  <text x="350" y="379" text-anchor="middle" class="badge" font-size="11" fill="#DDD6FE">6. TRAIN 4× .toolpack + CALIBRATE ROUTER + HOLDOUT EVAL</text>
+
+  <!-- 6A: 4x Toolpack -->
+  <rect x="48" y="398" width="196" height="94" rx="9" fill="#17122B" stroke="#A78BFA" stroke-width="1.1"/>
+  <text x="146" y="416" text-anchor="middle" class="badge" font-size="10.2" fill="#DDD6FE">6A. 4× .toolpack (GPU)</text>
+  <text x="146" y="433" text-anchor="middle" class="mono" font-size="9.6" fill="#E2E8F0">codi_train.py toolpack</text>
+  <text x="146" y="449" text-anchor="middle" class="mono" font-size="9.4" fill="#C4B5FD">toolpack_std · r=16 · L16..31</text>
+  <text x="146" y="465" text-anchor="middle" class="mono" font-size="9.4" fill="#34D399">4 × 14.8 MiB = 59.2 MiB</text>
+  <text x="146" y="482" text-anchor="middle" class="mono" font-size="9.2" fill="#94A3B8">~6–9 min/pack (~30 min total)</text>
+
+  <!-- 6B: Router -->
+  <rect x="256" y="398" width="190" height="94" rx="9" fill="#17122B" stroke="#F59E0B" stroke-width="1.1"/>
+  <text x="351" y="416" text-anchor="middle" class="badge" font-size="10.2" fill="#FDE68A">6B. Joint Router</text>
+  <text x="351" y="433" text-anchor="middle" class="mono" font-size="9.6" fill="#E2E8F0">codi_train.py router</text>
+  <text x="351" y="449" text-anchor="middle" class="mono" font-size="9.4" fill="#FCD34D">CODIRT01 MLP (~2.5 MiB)</text>
+  <text x="351" y="465" text-anchor="middle" class="mono" font-size="9.4" fill="#CBD5E1">router_cal.jsonl (0 leak)</text>
+  <text x="351" y="482" text-anchor="middle" class="mono" font-size="9.2" fill="#94A3B8">~10–30 s · &lt; 0.02 ms/req</text>
+
+  <!-- 6C: Holdout Eval -->
+  <rect x="458" y="398" width="194" height="94" rx="9" fill="#17122B" stroke="#38BDF8" stroke-width="1.1"/>
+  <text x="555" y="416" text-anchor="middle" class="badge" font-size="10.2" fill="#7DD3FC">6C. Hold-Out Eval</text>
+  <text x="555" y="433" text-anchor="middle" class="mono" font-size="9.4" fill="#E2E8F0">eval_tooltree_detailed.py</text>
+  <text x="555" y="449" text-anchor="middle" class="mono" font-size="9.4" fill="#7DD3FC">eval_holdout.jsonl</text>
+  <text x="555" y="465" text-anchor="middle" class="mono" font-size="9.4" fill="#34D399">--constrained-schema Trie</text>
+  <text x="555" y="482" text-anchor="middle" class="mono" font-size="9.2" fill="#94A3B8">~30 s · FnExact / Routing</text>
+
+  <text x="350" y="516" text-anchor="middle" class="mono" font-size="9.8" fill="#C4B5FD">VRAM: ~12–16 GB (BF16 LoRA) · Frozen prefill + K=4 CODI · Gradients only on commit_steps=1 + completion</text>
+
+  <!-- Arrow Step 6 -> Step 7 -->
+  <line x1="668" y1="446" x2="696" y2="446" stroke="#34D399" stroke-width="2.2" marker-end="url(#arrGreen)"/>
+
+  <!-- Step 7: Manifest + HF Hub + codi-server Hot-Plug -->
+  <rect x="700" y="360" width="548" height="172" rx="14" fill="url(#emeraldGlow)" stroke="#10B981" stroke-width="1.7"/>
+  <rect x="700" y="360" width="548" height="28" rx="14" fill="#0F352B"/>
+  <rect x="700" y="376" width="548" height="12" fill="#0F352B"/>
+  <text x="974" y="379" text-anchor="middle" class="badge" font-size="11" fill="#6EE7B7">7. SINGLE-REPO HF HUB + HOT-PLUG SERVER &amp; WEB UI</text>
+
+  <!-- 7A: Manifest & Publish HF -->
+  <rect x="716" y="398" width="252" height="94" rx="9" fill="#091D1A" stroke="#34D399" stroke-width="1.1"/>
+  <text x="842" y="416" text-anchor="middle" class="badge" font-size="10.2" fill="#6EE7B7">7A. Manifest &amp; HF Publish</text>
+  <text x="842" y="433" text-anchor="middle" class="mono" font-size="9.5" fill="#E2E8F0">codi_train.py manifest / publish-hf</text>
+  <text x="842" y="449" text-anchor="middle" class="mono" font-size="9.4" fill="#A7F3D0">1 HF repo · codi-manifest.json (~2 KB)</text>
+  <text x="842" y="465" text-anchor="middle" class="mono" font-size="9.4" fill="#CBD5E1">Tags: v1.0.0 + tp/&lt;branch&gt;-v1</text>
+  <text x="842" y="482" text-anchor="middle" class="mono" font-size="9.2" fill="#94A3B8">~1–3 min · Git LFS dedup</text>
+
+  <!-- 7B: codi-server Hot-Plug -->
+  <rect x="980" y="398" width="252" height="94" rx="9" fill="#091D1A" stroke="#22D3EE" stroke-width="1.1"/>
+  <text x="1106" y="416" text-anchor="middle" class="badge" font-size="10.2" fill="#67E8F9">7B. codi-server Hot-Plug UI</text>
+  <text x="1106" y="433" text-anchor="middle" class="mono" font-size="9.5" fill="#E2E8F0">server.py --toolpacks-dir</text>
+  <text x="1106" y="449" text-anchor="middle" class="mono" font-size="9.4" fill="#67E8F9">Web checkboxes · 0 s hot-swap</text>
+  <text x="1106" y="465" text-anchor="middle" class="mono" font-size="9.4" fill="#34D399">242.3 tok/s prose · 201.7 tool</text>
+  <text x="1106" y="482" text-anchor="middle" class="mono" font-size="9.2" fill="#94A3B8">OpenAI API + SSE + /metrics</text>
+
+  <text x="974" y="516" text-anchor="middle" class="mono" font-size="9.5" fill="#A7F3D0">Bundle on disk: 2.16 GiB base + 59.2 MiB (4 packs) + 2.5 MiB router ≈ 2.22 GiB</text>
+
+  <!-- ==================== BOTTOM SECTION: 20-TOOL TREE TOPOLOGY ==================== -->
+  <rect x="32" y="552" width="1216" height="218" rx="14" fill="#0D1426" stroke="#334155" stroke-width="1.4"/>
+  <text x="52" y="575" class="badge" font-size="11.2" fill="#94A3B8">20-TOOL TREE TOPOLOGY — LEVEL 1 ROOT ROUTER ON z_{K-1} (CODIRT01 · 2.5 MiB · &lt; 0.02 ms · LIVE HOT-PLUG MASK)</text>
+
+  <!-- Root Node -->
+  <rect x="420" y="588" width="440" height="28" rx="14" fill="#2E1D52" stroke="#FBBF24" stroke-width="1.3"/>
+  <text x="640" y="606" text-anchor="middle" class="badge" font-size="10.4" fill="#FDE68A">ROOT · MlpRouterTree (Softmax over Prose + Active Branches)</text>
+
+  <!-- Tree Bus Connector -->
+  <line x1="640" y1="616" x2="640" y2="630" stroke="#94A3B8" stroke-width="1.6"/>
+  <line x1="146" y1="630" x2="1108" y2="630" stroke="#475569" stroke-width="1.6"/>
+  <line x1="146" y1="630" x2="146" y2="642" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+  <line x1="354" y1="630" x2="354" y2="642" stroke="#FBBF24" stroke-width="1.8" marker-end="url(#arrAmber)"/>
+  <line x1="586" y1="630" x2="586" y2="642" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <line x1="846" y1="630" x2="846" y2="642" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <line x1="1108" y1="630" x2="1108" y2="642" stroke="#A78BFA" stroke-width="1.8" marker-end="url(#arrViolet)"/>
+
+  <!-- Node 0: Prose Class 0 -->
+  <rect x="48" y="646" width="196" height="108" rx="10" fill="#0B221D" stroke="#10B981" stroke-width="1.4"/>
+  <text x="146" y="666" text-anchor="middle" class="badge" font-size="11" fill="#6EE7B7">class 0: prose</text>
+  <text x="146" y="684" text-anchor="middle" class="mono" font-size="9.6" fill="#A7F3D0">0 LoRA · Frozen Base</text>
+  <text x="146" y="701" text-anchor="middle" class="mono" font-size="9.4" fill="#CBD5E1">0 MiB · 0.00 ms overhead</text>
+  <text x="146" y="718" text-anchor="middle" class="mono" font-size="9.4" fill="#34D399">242.3 tok/s (RTX 3090)</text>
+  <text x="146" y="738" text-anchor="middle" class="mono" font-size="9" fill="#94A3B8">0% catastrophic forgetting</text>
+
+  <!-- Node 1: Escalate -->
+  <rect x="256" y="646" width="196" height="108" rx="10" fill="#231B0E" stroke="#F59E0B" stroke-width="1.4"/>
+  <text x="354" y="666" text-anchor="middle" class="badge" font-size="11" fill="#FDE68A">escalate (L1)</text>
+  <text x="354" y="684" text-anchor="middle" class="mono" font-size="9.6" fill="#FCD34D">escalate.toolpack</text>
+  <text x="354" y="701" text-anchor="middle" class="mono" font-size="9.4" fill="#CBD5E1">14.8 MiB (toolpack_std)</text>
+  <text x="354" y="718" text-anchor="middle" class="mono" font-size="9.4" fill="#FDE68A">tool: escalate</text>
+  <text x="354" y="738" text-anchor="middle" class="mono" font-size="9" fill="#94A3B8">Complex / out-of-scope tasks</text>
+
+  <!-- Node 2: Audio (6 tools) -->
+  <rect x="464" y="646" width="244" height="108" rx="10" fill="#0E2034" stroke="#22D3EE" stroke-width="1.4"/>
+  <text x="586" y="666" text-anchor="middle" class="badge" font-size="11" fill="#67E8F9">audio [6 tools]</text>
+  <text x="586" y="683" text-anchor="middle" class="mono" font-size="9.4" fill="#7DD3FC">audio.toolpack · 14.8 MiB</text>
+  <text x="586" y="701" text-anchor="middle" class="mono" font-size="9.2" fill="#E2E8F0">set_volume · mute · unmute</text>
+  <text x="586" y="717" text-anchor="middle" class="mono" font-size="9.2" fill="#E2E8F0">set_eq · route_output · get_status</text>
+  <text x="586" y="738" text-anchor="middle" class="mono" font-size="9" fill="#34D399">+ ask_clarification (≤15% leaf)</text>
+
+  <!-- Node 3: Calendar (7 tools) -->
+  <rect x="720" y="646" width="252" height="108" rx="10" fill="#131E3A" stroke="#60A5FA" stroke-width="1.4"/>
+  <text x="846" y="666" text-anchor="middle" class="badge" font-size="11" fill="#93C5FD">calendar [7 tools]</text>
+  <text x="846" y="683" text-anchor="middle" class="mono" font-size="9.4" fill="#BFDBFE">calendar.toolpack · 14.8 MiB</text>
+  <text x="846" y="701" text-anchor="middle" class="mono" font-size="9.2" fill="#E2E8F0">create · list · update · cancel</text>
+  <text x="846" y="717" text-anchor="middle" class="mono" font-size="9.2" fill="#E2E8F0">find_free_slot · reminder · rsvp</text>
+  <text x="846" y="738" text-anchor="middle" class="mono" font-size="9" fill="#34D399">+ ask_clarification (≤15% leaf)</text>
+
+  <!-- Node 4: DevOps (7 tools) -->
+  <rect x="984" y="646" width="248" height="108" rx="10" fill="#1C1430" stroke="#A78BFA" stroke-width="1.4"/>
+  <text x="1108" y="666" text-anchor="middle" class="badge" font-size="11" fill="#DDD6FE">devops [7 tools]</text>
+  <text x="1108" y="683" text-anchor="middle" class="mono" font-size="9.4" fill="#C4B5FD">devops.toolpack · 14.8 MiB</text>
+  <text x="1108" y="701" text-anchor="middle" class="mono" font-size="9.2" fill="#E2E8F0">deploy · rollback · get_logs · scale</text>
+  <text x="1108" y="717" text-anchor="middle" class="mono" font-size="9.2" fill="#E2E8F0">check_health · create_branch · prs</text>
+  <text x="1108" y="738" text-anchor="middle" class="mono" font-size="9" fill="#34D399">+ ask_clarification (≤15% leaf)</text>
+</svg>

@@ -100,6 +100,8 @@ python3 examples/codi_cli.py \
 | **[Architecture Deep-Dive](docs/en/architecture.md)** | EN | CODI `K`-step latent loop, Hadamard `Q_res` invariance, 1..4-level Tool Tree, `.bacodi` / `.toolpack` / `.codirouter` formats, Level 2 Concurrency |
 | **[Benchmarks](docs/en/benchmarks.md)** | EN | Full real-world numbers: Tool Tree, CODI `K` sweep, RTX 3090, M1 Pro Metal 3.0, Ryzen 9 7950X AVX-512, ThinkPad 4750U AVX2/Vega 6, Level 2 batching |
 | **[Hugging Face Hub Publishing](docs/en/huggingface-hub.md)** | EN | Single-repo Model Card, `codi-manifest.json` (~2 KB pre-flight check), Git LFS + native tags (`v1.x.y` & `tp/<branch>-vN`) |
+| **[Visual Quickstart: 20-Tool Tree (EN)](docs/en/tools/quickstart-20-tools.md)** | EN | Step-by-step visual guide + SVG workflow to train, CDNV-audit, publish, and hot-plug 20 tools (`audio` + `calendar` + `devops` + `escalate`) |
+| **[Guía Visual: 20 Herramientas (ES)](docs/es/tools/quickstart-20-tools.md)** | ES | Guía gráfica paso a paso con diagrama SVG para entrenar, auditar con CDNV, publicar y servir 20 herramientas en caliente |
 | **[Tool Tree Corpus & CDNV Guide (EN)](docs/en/tools/corpus.md)** | EN | `tools_schema.json`, `gen_corpus.py` (teacher LLM or `--offline-template`), Jaccard dedup, `split-tree` (0 leakage), directional CDNV audit |
 | **[Guía de Corpus y CDNV (ES)](docs/es/tools/corpus.md)** | ES | Generación y deduplicación de corpus, particionado `split-tree` sin data leakage y auditoría CDNV direccional antes de entrenar |
 | **[Tool Tree Training Guide (EN)](docs/en/tools/train.md)** | EN | JSONL corpus format, tree design (Prose / Derivation / Leaf clarification), profiles, `codi_train.py`, local sub-branch recalibration |
