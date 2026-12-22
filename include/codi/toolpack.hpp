@@ -585,6 +585,7 @@ struct RouterConfigInternal {
     float    merge_gain         = 1.00f;
     uint32_t max_active_packs   = 2;
     uint32_t commit_steps       = 1;
+    bool     disable_prose      = false;
 };
 
 struct RouterCandidate {
@@ -666,7 +667,7 @@ inline void score_siblings(const std::vector<size_t>& sibling_idxs,
     if (all_linear) {
         std::vector<float> logits;
         logits.reserve(sibling_idxs.size());
-        float max_l = 0.0f; // implicit prose class at logit 0
+        float max_l = cfg.disable_prose ? -1e30f : 0.0f; // implicit prose class at logit 0 unless disabled
         for (size_t idx : sibling_idxs) {
             const auto& c = packs[idx];
             float T = (c.router_temperature > 1e-6f) ? c.router_temperature : 1.0f;
@@ -674,7 +675,7 @@ inline void score_siblings(const std::vector<size_t>& sibling_idxs,
             logits.push_back(l);
             if (l > max_l) max_l = l;
         }
-        double exp_prose = std::exp(static_cast<double>(0.0f - max_l));
+        double exp_prose = cfg.disable_prose ? 0.0 : std::exp(static_cast<double>(0.0f - max_l));
         double denom = exp_prose;
         std::vector<double> exps(sibling_idxs.size());
         for (size_t i = 0; i < sibling_idxs.size(); ++i) {
@@ -682,7 +683,7 @@ inline void score_siblings(const std::vector<size_t>& sibling_idxs,
             denom += exps[i];
         }
         if (out_prose_score) {
-            *out_prose_score = static_cast<float>(exp_prose / denom);
+            *out_prose_score = cfg.disable_prose ? 0.0f : static_cast<float>(exp_prose / denom);
         }
         for (size_t i = 0; i < sibling_idxs.size(); ++i) {
             const size_t idx = sibling_idxs[i];
@@ -733,7 +734,7 @@ inline void score_siblings(const std::vector<size_t>& sibling_idxs,
             out.push_back(sc);
         }
         if (out_prose_score) {
-            *out_prose_score = std::clamp(1.0f - max_q, 0.0f, 1.0f);
+            *out_prose_score = cfg.disable_prose ? 0.0f : std::clamp(1.0f - max_q, 0.0f, 1.0f);
         }
     }
 
@@ -797,15 +798,19 @@ inline RouterResult evaluate_tool_tree_router(const float* x_res,
     res.top_confidence = top1.q;
     res.prose_score = std::clamp(root_prose, 0.0f, 1.0f);
 
-    // 3. Corte Prosa
-    if (root_all_linear) {
-        if ((1.0f - res.prose_score) < cfg.prose_threshold || top1.q < top1.eff_tau) {
-            return res;
+    // 3. Corte Prosa (omitido si cfg.disable_prose == true)
+    if (!cfg.disable_prose) {
+        if (root_all_linear) {
+            if ((1.0f - res.prose_score) < cfg.prose_threshold || top1.q < top1.eff_tau) {
+                return res;
+            }
+        } else {
+            if (top1.q < top1.eff_tau) {
+                return res;
+            }
         }
     } else {
-        if (top1.q < top1.eff_tau) {
-            return res;
-        }
+        res.prose_score = 0.0f;
     }
 
     // 4. Selección top-1 vs top-2 en Nivel 1
@@ -840,7 +845,7 @@ inline RouterResult evaluate_tool_tree_router(const float* x_res,
 
             std::vector<detail::ScoredCand> c_scored;
             detail::score_siblings(children, packs, x_hat.data(), x_unit.data(), D, cfg, c_scored);
-            if (!c_scored.empty() && c_scored[0].q >= c_scored[0].eff_tau) {
+            if (!c_scored.empty() && (c_scored[0].q >= c_scored[0].eff_tau || cfg.disable_prose)) {
                 br.idx = c_scored[0].idx;
                 br.score *= c_scored[0].q;
             } else {
@@ -1044,7 +1049,8 @@ public:
                     uint32_t D,
                     const std::vector<std::string>& eligible_names,
                     std::vector<NodeScore>& out_scores,
-                    float& out_prose_score) const {
+                    float& out_prose_score,
+                    bool disable_prose = false) const {
         out_scores.clear();
         out_prose_score = 0.0f;
         if (!loaded_ || !x_unit || D != D_ || eligible_names.empty()) return false;
@@ -1055,13 +1061,14 @@ public:
             h[j] = z * detail::sigmoid_f32(z);
         }
 
-        const bool has_prose = (!classes_.empty() && classes_[0] == "prose");
-        const size_t start_c = has_prose ? 1 : 0;
-        float prose_logit = has_prose ? ((detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_) : -1e30f;
+        const bool has_prose_class = (!classes_.empty() && classes_[0] == "prose");
+        const bool include_prose = (has_prose_class && !disable_prose);
+        const size_t start_c = has_prose_class ? 1 : 0;
+        float prose_logit = include_prose ? ((detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_) : -1e30f;
 
         struct RawC { std::string name; float logit; };
         std::vector<RawC> cands;
-        float max_l = has_prose ? prose_logit : -1e30f;
+        float max_l = include_prose ? prose_logit : -1e30f;
         for (size_t c = start_c; c < C_; ++c) {
             const std::string& cname = classes_[c];
             if (std::find(eligible_names.begin(), eligible_names.end(), cname) != eligible_names.end()) {
@@ -1072,10 +1079,10 @@ public:
         }
         if (cands.empty()) return false;
 
-        double exp_prose = has_prose ? std::exp(static_cast<double>(prose_logit - max_l)) : 0.0;
+        double exp_prose = include_prose ? std::exp(static_cast<double>(prose_logit - max_l)) : 0.0;
         double denom = exp_prose;
         for (const auto& rc : cands) denom += std::exp(static_cast<double>(rc.logit - max_l));
-        out_prose_score = has_prose ? static_cast<float>(exp_prose / denom) : 0.0f;
+        out_prose_score = include_prose ? static_cast<float>(exp_prose / denom) : 0.0f;
         for (const auto& rc : cands) {
             out_scores.push_back({rc.name, static_cast<float>(std::exp(static_cast<double>(rc.logit - max_l)) / denom)});
         }
@@ -1115,8 +1122,8 @@ public:
             h[j] = z * detail::sigmoid_f32(z);
         }
 
-        // 3. Output logits para prose (clase 0) y cada rama actualmente cargada
-        float prose_logit = (detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_;
+        // 3. Output logits para prose (clase 0, enmascarada si cfg.disable_prose) y cada rama cargada
+        float prose_logit = cfg.disable_prose ? -1e30f : ((detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_);
         struct Cand {
             size_t pack_idx;
             float  logit;
@@ -1126,7 +1133,7 @@ public:
         };
         std::vector<Cand> cands;
         cands.reserve(packs.size());
-        float max_l = prose_logit;
+        float max_l = cfg.disable_prose ? -1e30f : prose_logit;
         for (size_t c = 1; c < C_; ++c) {
             // Buscar pack cargado con branch_name == classes_[c]
             for (size_t pi = 0; pi < packs.size(); ++pi) {
@@ -1142,12 +1149,12 @@ public:
             return res;
         }
 
-        double exp_prose = std::exp(static_cast<double>(prose_logit - max_l));
+        double exp_prose = cfg.disable_prose ? 0.0 : std::exp(static_cast<double>(prose_logit - max_l));
         double denom = exp_prose;
         for (auto& cd : cands) {
             denom += std::exp(static_cast<double>(cd.logit - max_l));
         }
-        res.prose_score = static_cast<float>(exp_prose / denom);
+        res.prose_score = cfg.disable_prose ? 0.0f : static_cast<float>(exp_prose / denom);
         for (auto& cd : cands) {
             cd.prob = static_cast<float>(std::exp(static_cast<double>(cd.logit - max_l)) / denom);
         }
@@ -1160,8 +1167,8 @@ public:
 
         const auto& top1 = cands[0];
         res.top_confidence = top1.prob;
-        // Corte Prosa: si prose gana o 1 - prose_score < prose_threshold -> 0 packs
-        if (res.prose_score >= top1.prob || (1.0f - res.prose_score) < cfg.prose_threshold) {
+        // Corte Prosa: si prose gana o 1 - prose_score < prose_threshold -> 0 packs (omitido si disable_prose)
+        if (!cfg.disable_prose && (res.prose_score >= top1.prob || (1.0f - res.prose_score) < cfg.prose_threshold)) {
             return res;
         }
 
@@ -1283,13 +1290,13 @@ public:
         }
         std::vector<MlpRouterFile::NodeScore> root_scores;
         float prose_score = 1.0f;
-        if (!root_it->second.score_node(x_unit.data(), D, root_eligible, root_scores, prose_score) || root_scores.empty()) {
+        if (!root_it->second.score_node(x_unit.data(), D, root_eligible, root_scores, prose_score, cfg.disable_prose) || root_scores.empty()) {
             return res;
         }
 
-        res.prose_score = prose_score;
+        res.prose_score = cfg.disable_prose ? 0.0f : prose_score;
         res.top_confidence = root_scores[0].prob;
-        if (prose_score >= root_scores[0].prob || (1.0f - prose_score) < cfg.prose_threshold) {
+        if (!cfg.disable_prose && (prose_score >= root_scores[0].prob || (1.0f - prose_score) < cfg.prose_threshold)) {
             return res;
         }
 

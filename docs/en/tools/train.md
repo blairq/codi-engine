@@ -96,6 +96,11 @@ Root (Level 1 — root.codirouter, parent="")
 1. **Prose is always `class 0` at the root (`0` LoRA):**
    - Never train a `.toolpack` for general chat.
    - Include diverse prose examples (`"branch": "prose"`) in the root router dataset and optionally pass `--negatives ./prose_negatives.jsonl` when training each branch so the branch's binary probe and negative prototype stay sharp.
+   - **Want to block free-form chat completely (Tool-Only mode)?** Do **not** inject a system prompt ("never reply in prose") — that shifts $z_{K-1}$, wastes prefill tokens, and is still probabilistic. Instead, toggle `disable_prose` at runtime (masks `class 0` at the root router so every prompt routes to a domain tool branch or `escalation`):
+     - Startup flag: `--no-prose` on `codi-server` or `codi_cli.py`
+     - Live HTTP toggle (no restart): `POST /v1/router/config` with `{"disable_prose": true}` (or `false` to re-enable)
+     - Web UI: check **"Solo tools (bloquear prosa)"** in the Tool Tree panel
+     - C / Python API: `RouterConfig(disable_prose=True)` via `set_router_config(...)`
 2. **Derivation / Escalation belongs at Level 1:**
    - If your application escalates complex reasoning or out-of-scope tasks to a larger model via a structured tool call (e.g., `<function=escalate_request>`), train it as a dedicated Level 1 branch (`--branch escalation`).
    - It competes cleanly alongside domain branches at the root router without polluting prose or individual domain packs.

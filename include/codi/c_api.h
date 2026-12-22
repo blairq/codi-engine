@@ -160,7 +160,8 @@ typedef struct codi_router_config {
     float    merge_gain;           // Defecto: 1.00 (g1+g2=1.0; hasta 1.414 para norma L2)
     uint32_t max_active_packs;     // Defecto: 2 (1 = solo top-1, 2 = top-2 compuesto)
     uint32_t commit_steps;         // Defecto: 1 (pasos CODI con LoRA tras routing)
-    uint32_t reserved[2];
+    uint32_t disable_prose;        // Defecto: 0 (1 = bloquea clase prose y fuerza rama de tool/derivación)
+    uint32_t reserved[1];
 } codi_router_config_t;
 
 // Carga en caliente un archivo .toolpack (CODITP01). Retorna 0 en éxito, -1 en error.

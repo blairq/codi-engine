@@ -829,6 +829,10 @@
         <input id="toolpackPathInput" type="text" placeholder="/ruta/rama.toolpack" autocomplete="off" />
         <button id="loadToolpackBtn" type="button" class="burst-btn">+ Cargar</button>
       </div>
+      <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;margin-top:4px;border-radius:5px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28);cursor:pointer;font-size:12px;">
+        <input id="disableProseChk" type="checkbox" style="width:15px;height:15px;accent-color:var(--amber);cursor:pointer;flex-shrink:0;" />
+        <span><strong>Solo tools (bloquear prosa)</strong> <span style="color:var(--muted)">· enmascara clase 0</span></span>
+      </label>
       <div id="ttStatusMsg" class="tt-status"></div>
       <div id="toolpackList" class="tt-list">
         <div class="tt-meta">Sin .toolpack cargados (modo base / prosa)</div>
@@ -1274,6 +1278,10 @@
       const resp = await fetch('/v1/toolpacks', { headers: authHeaders() });
       if (!resp.ok) return;
       const payload = await resp.json();
+      const dpChk = document.getElementById('disableProseChk');
+      if (dpChk && payload.router_config) {
+        dpChk.checked = Boolean(payload.router_config.disable_prose);
+      }
       const packs = payload.data || [];
       const catalog = payload.catalog || packs.map(p => ({
         name: p.branch_name,
@@ -1411,6 +1419,34 @@
 
   sendBtn.addEventListener('click', () => sendChat());
   document.getElementById('loadToolpackBtn').addEventListener('click', () => loadToolpackFromInput());
+  const disableProseChk = document.getElementById('disableProseChk');
+  if (disableProseChk) {
+    disableProseChk.addEventListener('change', async () => {
+      const stEl = document.getElementById('ttStatusMsg');
+      disableProseChk.disabled = true;
+      try {
+        const resp = await fetch('/v1/router/config', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ disable_prose: disableProseChk.checked })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          disableProseChk.checked = !disableProseChk.checked;
+          stEl.style.color = 'var(--red)';
+          stEl.textContent = `Error: ${data.error?.message || resp.statusText}`;
+          return;
+        }
+        stEl.style.color = disableProseChk.checked ? 'var(--amber)' : 'var(--green)';
+        stEl.textContent = disableProseChk.checked
+          ? 'Prosa bloqueada (solo tools / derivación)'
+          : 'Prosa habilitada (modo normal)';
+      } finally {
+        disableProseChk.disabled = false;
+      }
+    });
+  }
+
   document.getElementById('toolpackPathInput').addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); loadToolpackFromInput(); }
   });

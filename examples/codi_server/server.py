@@ -291,6 +291,13 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/v1/router/config":
+            if not self._check_auth():
+                return
+            rcfg = self.server.runtime.get_router_config()
+            self._send_json(HTTPStatus.OK, {"status": "ok", "router_config": rcfg.to_dict()})
+            return
+
         if route == "/v1/toolpacks":
             if not self._check_auth():
                 return
@@ -358,6 +365,12 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._handle_chat_completions()
             return
 
+        if route == "/v1/router/config":
+            if not self._check_auth():
+                return
+            self._handle_router_config_update()
+            return
+
         if route == "/v1/toolpacks/load":
             if not self._check_auth():
                 return
@@ -409,6 +422,36 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
+
+    def _handle_router_config_update(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        cur = self.server.runtime.get_router_config()
+        try:
+            if "prose_threshold" in body:
+                cur.prose_threshold = float(body["prose_threshold"])
+            if "multi_branch_tau" in body:
+                cur.multi_branch_tau = float(body["multi_branch_tau"])
+            if "multi_branch_ratio" in body:
+                cur.multi_branch_ratio = float(body["multi_branch_ratio"])
+            if "merge_gain" in body:
+                cur.merge_gain = float(body["merge_gain"])
+            if "max_active_packs" in body:
+                cur.max_active_packs = int(body["max_active_packs"])
+            if "commit_steps" in body:
+                cur.commit_steps = int(body["commit_steps"])
+            if "disable_prose" in body:
+                cur.disable_prose = bool(body["disable_prose"])
+            self.server.runtime.set_router_config(cur)
+        except (TypeError, ValueError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": f"Invalid router config: {exc}"}})
+            return
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
+            return
+        updated = self.server.runtime.get_router_config()
+        self._send_json(HTTPStatus.OK, {"status": "ok", "router_config": updated.to_dict()})
 
     def _handle_toolpack_load(self) -> None:
         body = self._read_json_body()
@@ -724,6 +767,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional CODIRT01 MLP router file (.codirouter) to load at startup",
     )
+    ap.add_argument(
+        "--no-prose",
+        action="store_true",
+        help="Block free-form prose at the root router (mask class 0; force tool/escalation branch)",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -753,6 +801,10 @@ def main(argv: list[str] | None = None) -> int:
                 runtime.load_router(rf)
         else:
             runtime.load_router(rp)
+    if args.no_prose:
+        rcfg = runtime.get_router_config()
+        rcfg.disable_prose = True
+        runtime.set_router_config(rcfg)
     metrics = PrometheusMetrics()
     scheduler = ContinuousBatchScheduler(runtime, metrics)
     scheduler.start()

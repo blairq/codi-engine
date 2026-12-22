@@ -157,6 +157,10 @@ class _LocalRunner:
             toolpacks=args.toolpack,
             mock=args.mock,
         )
+        if args.no_prose:
+            rcfg = self.runtime.get_router_config()
+            rcfg.disable_prose = True
+            self.runtime.set_router_config(rcfg)
         self.metrics = PrometheusMetrics()
         self.scheduler = ContinuousBatchScheduler(self.runtime, self.metrics)
         self.scheduler.start()
@@ -219,6 +223,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Ruta a .toolpack para cargar (repetible, en modo local o remoto)",
     )
     ap.add_argument("--show-route", action="store_true", help="Mostrar la ruta/pesos del Tool Tree elegida por el router")
+    ap.add_argument("--no-prose", action="store_true", help="Bloquear prosa libre en el router raíz (forzar rama de tools/derivación)")
     ap.add_argument("--mock", action="store_true", help="Usar runtime mock local")
     ap.add_argument("--max-tokens", type=int, default=128, help="Máximo de tokens a generar")
     ap.add_argument("--priority", type=int, default=1, help="Prioridad (0=crítica, 1=normal)")
@@ -243,6 +248,15 @@ def main(argv: list[str] | None = None) -> int:
             except urllib.error.HTTPError as exc:
                 if exc.code != 422:
                     raise
+        if args.no_prose:
+            endpoint = args.url.rstrip("/") + "/v1/router/config"
+            payload = json.dumps({"disable_prose": True}).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if args.api_key:
+                headers["Authorization"] = f"Bearer {args.api_key}"
+            req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=15):
+                pass
 
     def run_turn(messages: list[dict[str, str]]) -> tuple[str, dict[str, Any] | None]:
         if local_runner is not None:

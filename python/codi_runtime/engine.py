@@ -64,7 +64,8 @@ class CodiRouterConfigC(ctypes.Structure):
         ("merge_gain", ctypes.c_float),
         ("max_active_packs", ctypes.c_uint32),
         ("commit_steps", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 2),
+        ("disable_prose", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 1),
     ]
 
 
@@ -114,6 +115,7 @@ class RouterConfig:
     merge_gain: float = 1.00
     max_active_packs: int = 2
     commit_steps: int = 1
+    disable_prose: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1683,7 +1685,18 @@ class CodiRuntime:
                     score = min(0.98, 0.84 + 0.05 * min(hits, 3))
                     scored.append((score, p))
             scored.sort(key=lambda x: (-x[0], x[1].pack_id))
-            if not scored or scored[0][0] < rcfg.prose_threshold:
+            if not scored or (not rcfg.disable_prose and scored[0][0] < rcfg.prose_threshold):
+                if rcfg.disable_prose:
+                    fallback = next(
+                        (p for p in packs if ("deriv" in p.branch_name.lower() or "escalat" in p.branch_name.lower())),
+                        packs[0],
+                    )
+                    self._mock_slot_route_meta[slot_id] = (0.55, 0.0)
+                    return RouteDecision(
+                        packs=[RoutedPack(pack_id=fallback.pack_id, name=fallback.branch_name, weight=1.0)],
+                        confidence=0.55,
+                        prose_score=0.0,
+                    )
                 self._mock_slot_route_meta[slot_id] = (0.92, 0.92)
                 return RouteDecision(packs=[], confidence=0.92, prose_score=0.92)
             top1_score, top1_pack = scored[0]
@@ -1787,6 +1800,7 @@ class CodiRuntime:
                     merge_gain=float(cfg.merge_gain),
                     max_active_packs=max(1, min(CODI_MAX_ACTIVE_PACKS_PER_SLOT, int(cfg.max_active_packs))),
                     commit_steps=max(0, int(cfg.commit_steps)),
+                    disable_prose=bool(cfg.disable_prose),
                 )
             return
         if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_set_router_config"):
@@ -1798,6 +1812,7 @@ class CodiRuntime:
             merge_gain=float(cfg.merge_gain),
             max_active_packs=int(cfg.max_active_packs),
             commit_steps=int(cfg.commit_steps),
+            disable_prose=1 if cfg.disable_prose else 0,
         )
         rc = self._lib.codi_engine_set_router_config(self._handle, ctypes.byref(c_cfg))
         if rc != 0:
@@ -1814,6 +1829,7 @@ class CodiRuntime:
                     merge_gain=c.merge_gain,
                     max_active_packs=c.max_active_packs,
                     commit_steps=c.commit_steps,
+                    disable_prose=bool(c.disable_prose),
                 )
         if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_get_router_config"):
             return RouterConfig()
@@ -1828,6 +1844,7 @@ class CodiRuntime:
             merge_gain=round(float(c_cfg.merge_gain), 4),
             max_active_packs=int(c_cfg.max_active_packs),
             commit_steps=int(c_cfg.commit_steps),
+            disable_prose=bool(c_cfg.disable_prose),
         )
 
     def get_trie_for_packs(self, pack_ids: list[int], weights: list[float] | None = None) -> ToolSpecTrie | None:

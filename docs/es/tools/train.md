@@ -96,6 +96,11 @@ Raíz (Nivel 1 — root.codirouter, parent="")
 1. **Nivel 1 raíz — Prosa es siempre `clase 0` (`0` LoRA):**
    - Nunca entrenes un `.toolpack` para conversación general.
    - Incluí ejemplos variados de prosa (`"branch": "prose"`) en el dataset del router raíz y pasá `--negatives ./prose_negatives.jsonl` al entrenar cada rama para calibrar con precisión su sonda binaria y prototipo negativo.
+   - **¿Querés bloquear la charla en prosa (modo Solo Tools)?** **No** agregues un system prompt ("no respondas en prosa") porque desplaza $z_{K-1}$, gasta tokens de prefill y sigue siendo probabilístico. En su lugar, activá `disable_prose` en el motor (enmascara la `clase 0` en el router raíz y deriva todo a tus ramas de herramientas o a `escalation`):
+     - Al arrancar: `--no-prose` en `codi-server` o `codi_cli.py`
+     - En vivo por HTTP (sin reiniciar): `POST /v1/router/config` con `{"disable_prose": true}` (o `false` para volver a permitir prosa)
+     - En la Web UI: tildá **"Solo tools (bloquear prosa)"** en el panel Tool Tree
+     - En C / Python API: `RouterConfig(disable_prose=True)` con `set_router_config(...)`
 2. **Nivel 1 — Derivación / Escalamiento como rama hermana dedicada:**
    - Cuando un pedido requiere derivar a un modelo más grande o a un flujo externo mediante una llamada estructurada (p. ej. `<function=escalate_request>`), entrenalo como una rama propia de Nivel 1 (`--branch escalation`).
    - Así compite limpiamente contra las ramas de dominio en el router raíz (y puede usarse como fallback ante baja confianza cuando no es prosa).

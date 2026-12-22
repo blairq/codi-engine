@@ -477,6 +477,22 @@ python3 examples/codi_server/server.py \
 Open **`http://127.0.0.1:8080/`** in your browser:
 - Every `.toolpack` in `--toolpacks-dir` appears as a **live Hot-Plug checkbox** (`audio`, `calendar`, `devops`, `escalate`).
 - Checking or unchecking any branch immediately calls `POST /v1/toolpacks/load` or `DELETE /v1/toolpacks/{id}` and updates the router's live hot-plug mask in **`0 s`** with zero server restart.
+- **Block free-form chat (Tool-Only mode):** toggle the **"Solo tools (bloquear prosa)"** checkbox in the Web UI, start with `--no-prose`, or toggle live via HTTP without restarting (never use a system prompt to block prose):
+
+```bash
+# Block prose live (masks class 0 at root router; casual chat routes to escalate/tools)
+curl -X POST http://127.0.0.1:8080/v1/router/config \
+  -H "Authorization: Bearer codi-dev-key" \
+  -H "Content-Type: application/json" \
+  -d '{"disable_prose": true}'
+
+# Re-enable prose live
+curl -X POST http://127.0.0.1:8080/v1/router/config \
+  -H "Authorization: Bearer codi-dev-key" \
+  -H "Content-Type: application/json" \
+  -d '{"disable_prose": false}'
+```
+
 - Test from the CLI with route inspection and live stats:
 
 ```bash

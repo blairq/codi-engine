@@ -477,6 +477,22 @@ python3 examples/codi_server/server.py \
 Abrí **`http://127.0.0.1:8080/`** en el navegador:
 - Cada `.toolpack` dentro de `--toolpacks-dir` aparece como un **checkbox Hot-Plug en vivo** (`audio`, `calendar`, `devops`, `escalate`).
 - Tildar o destildar cualquier rama dispara al instante `POST /v1/toolpacks/load` o `DELETE /v1/toolpacks/{id}` y actualiza la máscara del router en **`0 s`** sin reiniciar el servidor.
+- **Bloquear charla en prosa (modo Solo Tools):** tildá **"Solo tools (bloquear prosa)"** en la Web UI, arrancá con `--no-prose`, o prendelo/apagalo en vivo por HTTP sin reiniciar (sin usar system prompts):
+
+```bash
+# Bloquear prosa en vivo (enmascara clase 0 en el router raíz; la charla cae en escalate/tools)
+curl -X POST http://127.0.0.1:8080/v1/router/config \
+  -H "Authorization: Bearer codi-dev-key" \
+  -H "Content-Type: application/json" \
+  -d '{"disable_prose": true}'
+
+# Volver a habilitar prosa en vivo
+curl -X POST http://127.0.0.1:8080/v1/router/config \
+  -H "Authorization: Bearer codi-dev-key" \
+  -H "Content-Type: application/json" \
+  -d '{"disable_prose": false}'
+```
+
 - Probá desde la terminal con inspección de ruta y métricas en vivo:
 
 ```bash

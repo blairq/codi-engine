@@ -329,7 +329,8 @@ class CodiRouterConfig(ctypes.Structure):
         ("merge_gain", ctypes.c_float),
         ("max_active_packs", ctypes.c_uint32),
         ("commit_steps", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint32 * 2),
+        ("disable_prose", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 1),
     ]
 
 
@@ -768,6 +769,38 @@ def main() -> int:
                 acc = eng.verify_tokens(draft)
                 assert acc == seq1_cu[1:5], f"{name} verify_tokens con LoRA mismatch: {acc} vs {seq1_cu[1:5]}"
             print("[OK] Nivel 2 multi-slot heterogeneo (0/1/2 packs) + verify_tokens 100% exactos", flush=True)
+
+            # 9b. Toggle disable_prose en vivo (CUDA y CPU)
+            for name, eng in [("CUDA", cuda_eng), ("CPU", cpu_eng)]:
+                eng.reset_slot(0, False)
+                eng.prefill_slot(0, prompt_ids)
+                eng.step_codi_batch([0], K)
+                orig_cfg = CodiRouterConfig()
+                assert eng.lib.codi_engine_get_router_config(eng.h, ctypes.byref(orig_cfg)) == 0
+                assert orig_cfg.disable_prose == 0
+                # Forzar corte prosa con threshold altisimo y disable_prose=0
+                strict_prose = CodiRouterConfig(
+                    prose_threshold=0.999999,
+                    multi_branch_tau=0.45,
+                    multi_branch_ratio=0.65,
+                    merge_gain=1.0,
+                    max_active_packs=2,
+                    commit_steps=1,
+                    disable_prose=0,
+                )
+                assert eng.lib.codi_engine_set_router_config(eng.h, ctypes.byref(strict_prose)) == 0
+                p_off, _, _, _ = eng.route_slot(0, 2)
+                assert len(p_off) == 0, f"{name}: esperado 0 packs con prose_threshold=0.999999 y disable_prose=0"
+                # Ahora activar disable_prose=1 -> debe enmascarar prose y seleccionar una rama
+                strict_prose.disable_prose = 1
+                assert eng.lib.codi_engine_set_router_config(eng.h, ctypes.byref(strict_prose)) == 0
+                chk_cfg = CodiRouterConfig()
+                assert eng.lib.codi_engine_get_router_config(eng.h, ctypes.byref(chk_cfg)) == 0
+                assert chk_cfg.disable_prose == 1
+                p_on, w_on, _, ps_on = eng.route_slot(0, 2)
+                assert len(p_on) >= 1 and ps_on == 0.0, f"{name}: disable_prose=1 fallo (packs={p_on}, prose_score={ps_on})"
+                assert eng.lib.codi_engine_set_router_config(eng.h, ctypes.byref(orig_cfg)) == 0
+            print("[OK] Toggle disable_prose (0->prosa, 1->solo tools con prose_score=0.0) en CUDA y CPU", flush=True)
 
             # 10. Hot-unload final limpio
             assert cuda_eng.unload_toolpack(pid_a_cuda) and cuda_eng.unload_toolpack(pid_b_cuda)

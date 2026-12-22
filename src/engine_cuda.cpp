@@ -2094,6 +2094,7 @@ struct Engine::Impl {
         router_cfg.merge_gain = cfg_in->merge_gain;
         router_cfg.max_active_packs = std::min<uint32_t>(cfg_in->max_active_packs, codi::tp::MAX_ACTIVE_PACKS_PER_SLOT);
         router_cfg.commit_steps = cfg_in->commit_steps;
+        router_cfg.disable_prose = (cfg_in->disable_prose != 0);
         return true;
     }
 
@@ -2106,6 +2107,7 @@ struct Engine::Impl {
         out_cfg->merge_gain = router_cfg.merge_gain;
         out_cfg->max_active_packs = router_cfg.max_active_packs;
         out_cfg->commit_steps = router_cfg.commit_steps;
+        out_cfg->disable_prose = router_cfg.disable_prose ? 1u : 0u;
         return true;
     }
 
