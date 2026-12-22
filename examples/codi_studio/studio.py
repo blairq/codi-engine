@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 import urllib.request
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 STUDIO_DIR = Path(__file__).resolve().parent
 REPO_ROOT = STUDIO_DIR.parent.parent
@@ -853,6 +853,62 @@ class ManagedTestServer:
 # Studio Application State & Job Runner
 # ---------------------------------------------------------------------------
 
+def _dir_size_bytes(path: Path) -> int:
+    """Recursively compute directory size in bytes without following symlinks."""
+    total = 0
+    if not path.exists():
+        return 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.stat().st_size if not path.is_symlink() else 0
+        except OSError:
+            return 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def _format_bytes(num_bytes: int) -> str:
+    n = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024.0 or unit == "TB":
+            return f"{int(n)} B" if unit == "B" else f"{n:.2f} {unit}" if n < 10 else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _drive_info_for_path(path: Path) -> dict[str, Any]:
+    """Detect if path is inside Google Drive FUSE mount and build a Drive web link."""
+    raw = str(path.resolve())
+    for marker, prefix in (("/drive/MyDrive", "MyDrive"), ("/drive/Shareddrives", "Shareddrives")):
+        idx = raw.find(marker)
+        if idx != -1:
+            rel_tail = raw[idx + len(marker):].strip("/")
+            drive_rel = f"{prefix}/{rel_tail}" if rel_tail else prefix
+            if not rel_tail:
+                drive_url = "https://drive.google.com/drive/my-drive"
+            else:
+                q = quote(f'type:folder "{path.name}"')
+                drive_url = f"https://drive.google.com/drive/search?q={q}"
+            return {"is_drive": True, "drive_rel": drive_rel, "drive_url": drive_url}
+    return {"is_drive": False, "drive_rel": "", "drive_url": ""}
+
+
 class StudioApp:
     def __init__(self, workdir: Path, python_exe: str) -> None:
         self.root_workdir = workdir.resolve()
@@ -863,20 +919,68 @@ class StudioApp:
         self.python_exe = python_exe
         self.hf_user: dict[str, Any] | None = None
         self._load_saved_hf_token()
+        self._migrate_legacy_root_project()
+
+        existing = self._list_project_slugs()
         cfg = self._read_json(self.root_workdir / "studio_projects.json") or {}
-        self.active_project = str(cfg.get("active_project") or "default").strip() or "default"
+        desired = str(cfg.get("active_project") or "").strip()
+        if desired and (self.projects_root / desired).is_dir():
+            self.active_project = desired
+        elif existing:
+            self.active_project = existing[0]
+        else:
+            self.active_project = "default"
+            (self.projects_root / self.active_project).mkdir(parents=True, exist_ok=True)
+
         self.workdir = self._project_dir(self.active_project)
         self._ensure_dirs()
+        self._save_projects_config()
         self.jobs: dict[str, Job] = {}
         self.test_server = ManagedTestServer(python_exe)
         atexit.register(self.test_server.stop)
 
+    def _list_project_slugs(self) -> list[str]:
+        if not self.projects_root.is_dir():
+            return []
+        return sorted(
+            child.name for child in self.projects_root.iterdir()
+            if child.is_dir() and not child.name.startswith(".")
+        )
+
+    def _save_projects_config(self) -> None:
+        (self.root_workdir / "studio_projects.json").write_text(
+            json.dumps({"active_project": self.active_project}, indent=2) + "\n", encoding="utf-8"
+        )
+
+    def _migrate_legacy_root_project(self) -> None:
+        """If legacy project artifacts exist directly in root_workdir, move them into projects/default."""
+        legacy_markers = (
+            self.root_workdir / "specs" / "tools_schema.json",
+            self.root_workdir / "specs" / "tree_spec.json",
+            self.root_workdir / "studio_state.json",
+            self.root_workdir / "cdnv_report.json",
+            self.root_workdir / "eval_report.json",
+            self.root_workdir / "split" / "split_summary.json",
+        )
+        has_legacy = any(m.exists() for m in legacy_markers) or (
+            (self.root_workdir / "toolpacks").is_dir() and any((self.root_workdir / "toolpacks").glob("*.toolpack"))
+        )
+        if not has_legacy:
+            return
+        dest = self.projects_root / "default"
+        if dest.exists():
+            return
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in ("specs", "raw", "split", "toolpacks", "routers", "release", "studio_state.json", "cdnv_report.json", "eval_report.json"):
+            src = self.root_workdir / name
+            if src.exists():
+                try:
+                    shutil.move(str(src), str(dest / name))
+                except Exception:
+                    pass
+
     def _project_dir(self, slug: str) -> Path:
-        if not slug or slug == "default":
-            return self.root_workdir
-        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", slug).strip("_") or "default"
-        if safe == "default":
-            return self.root_workdir
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(slug or "").strip()).strip("_") or "default"
         return self.projects_root / safe
 
     def _load_saved_hf_token(self) -> None:
@@ -902,19 +1006,28 @@ class StudioApp:
         sc = self._read_json(pdir / "specs" / "tools_schema.json") or []
         mf = self._read_json(pdir / "release" / "codi-manifest.json") or {}
         tp_cnt = len(list((pdir / "toolpacks").glob("*.toolpack"))) if (pdir / "toolpacks").is_dir() else 0
+        has_local_bacodi = bool((pdir / "base").is_dir() and any((pdir / "base").glob("*.bacodi")))
+        has_shared_bacodi = bool((self.root_workdir / "base").is_dir() and any((self.root_workdir / "base").glob("*.bacodi")))
         has_bacodi = bool(
             (st.get("bacodi_path") and Path(str(st.get("bacodi_path"))).is_file())
-            or ((pdir / "base").is_dir() and any((pdir / "base").glob("*.bacodi")))
-            or ((self.root_workdir / "base").is_dir() and any((self.root_workdir / "base").glob("*.bacodi")))
+            or has_local_bacodi
+            or has_shared_bacodi
         )
         repo_id = str(st.get("repo_id") or mf.get("repo_id") or "").strip()
         name = str(st.get("project_name") or ("Default Workspace" if slug == "default" else slug)).strip()
         version = str(mf.get("latest_release") or st.get("version") or "v1.0.0").strip()
+        sz = _dir_size_bytes(pdir)
+        dinfo = _drive_info_for_path(pdir)
         return {
             "id": slug,
             "name": name,
             "description": str(st.get("description") or "").strip(),
-            "path": str(pdir),
+            "path": str(pdir.resolve()),
+            "size_bytes": sz,
+            "size_human": _format_bytes(sz),
+            "is_drive": dinfo["is_drive"],
+            "drive_rel": dinfo["drive_rel"],
+            "drive_url": dinfo["drive_url"],
             "repo_id": repo_id,
             "hf_url": f"https://huggingface.co/{repo_id}" if (repo_id and "/" in repo_id) else "",
             "version": version,
@@ -922,19 +1035,38 @@ class StudioApp:
             "tool_count": len(sc) if isinstance(sc, list) else 0,
             "toolpack_count": tp_cnt,
             "has_bacodi": has_bacodi,
+            "has_local_bacodi": has_local_bacodi,
             "active": slug == self.active_project,
         }
 
     def list_projects(self) -> dict[str, Any]:
-        items: list[dict[str, Any]] = [self._inspect_project("default", self.root_workdir)]
-        if self.projects_root.is_dir():
-            for child in sorted(self.projects_root.iterdir()):
-                if child.is_dir() and not child.name.startswith("."):
-                    items.append(self._inspect_project(child.name, child))
+        items: list[dict[str, Any]] = []
+        for slug in self._list_project_slugs():
+            items.append(self._inspect_project(slug, self.projects_root / slug))
         tok_set = bool((os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip())
+        shared_base_dir = self.root_workdir / "base"
+        shared_sz = _dir_size_bytes(shared_base_dir) if shared_base_dir.is_dir() else 0
+        total_proj_sz = sum(int(p.get("size_bytes") or 0) for p in items)
+        disk_free_gb = 0.0
+        disk_total_gb = 0.0
+        try:
+            du = shutil.disk_usage(self.projects_root)
+            disk_free_gb = round(du.free / (1024.0 ** 3), 1)
+            disk_total_gb = round(du.total / (1024.0 ** 3), 1)
+        except Exception:
+            pass
         return {
             "active_project": self.active_project,
             "root_workdir": str(self.root_workdir),
+            "projects_root": str(self.projects_root),
+            "projects_root_drive": _drive_info_for_path(self.projects_root),
+            "shared_base_dir": str(shared_base_dir),
+            "shared_base_bytes": shared_sz,
+            "shared_base_human": _format_bytes(shared_sz),
+            "projects_total_bytes": total_proj_sz,
+            "projects_total_human": _format_bytes(total_proj_sz),
+            "disk_free_gb": disk_free_gb,
+            "disk_total_gb": disk_total_gb,
             "hf_token_set": tok_set,
             "hf_user": self.hf_user,
             "projects": items,
@@ -942,15 +1074,49 @@ class StudioApp:
 
     def select_project(self, slug: str) -> dict[str, Any]:
         target = self._project_dir(slug)
-        if slug != "default" and not target.is_dir():
+        if not target.is_dir():
             raise ValueError(f"Proyecto '{slug}' no encontrado.")
-        self.active_project = slug if slug == "default" else target.name
+        self.active_project = target.name
         self.workdir = target
         self._ensure_dirs()
-        (self.root_workdir / "studio_projects.json").write_text(
-            json.dumps({"active_project": self.active_project}, indent=2) + "\n", encoding="utf-8"
-        )
+        self._save_projects_config()
         return self.list_projects()
+
+    def delete_project(self, slug: str) -> dict[str, Any]:
+        clean = str(slug or "").strip()
+        if not clean:
+            raise ValueError("Indicá el id del proyecto a eliminar.")
+        if any(j.status == "running" for j in self.jobs.values()):
+            raise ValueError("Hay un trabajo en ejecución. Esperá o cancelalo antes de eliminar un proyecto.")
+        target = (self.projects_root / clean).resolve()
+        root_res = self.projects_root.resolve()
+        if target.parent != root_res or not target.is_dir():
+            raise ValueError(f"Proyecto '{clean}' no encontrado dentro de {self.projects_root}.")
+
+        # Stop managed test server if it was serving files from this project
+        srv_st = self.test_server.status()
+        if srv_st.get("running") and str(target) in str(srv_st.get("toolpacks_dir") or ""):
+            self.test_server.stop()
+
+        freed_bytes = _dir_size_bytes(target)
+        shutil.rmtree(target)
+
+        if self.active_project == target.name:
+            remaining = self._list_project_slugs()
+            if remaining:
+                self.active_project = remaining[0]
+            else:
+                self.active_project = "default"
+                (self.projects_root / self.active_project).mkdir(parents=True, exist_ok=True)
+            self.workdir = self._project_dir(self.active_project)
+            self._ensure_dirs()
+            self._save_projects_config()
+
+        res = self.list_projects()
+        res["deleted"] = target.name
+        res["freed_bytes"] = freed_bytes
+        res["freed_human"] = _format_bytes(freed_bytes)
+        return res
 
     def create_project(self, name: str, repo_id: str = "", description: str = "") -> dict[str, Any]:
         clean_name = name.strip()
@@ -975,9 +1141,7 @@ class StudioApp:
             "description": description.strip(),
             "version": "v1.0.0",
         })
-        (self.root_workdir / "studio_projects.json").write_text(
-            json.dumps({"active_project": self.active_project}, indent=2) + "\n", encoding="utf-8"
-        )
+        self._save_projects_config()
         return self.list_projects()
 
     def test_hf_token(self, token: str = "", save: bool = True) -> dict[str, Any]:
@@ -2185,6 +2349,12 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 if path == "/api/projects/select":
                     body = self._read_json_body()
                     res = app.select_project(str(body.get("id") or "default"))
+                    self._send_json(res)
+                    return
+
+                if path == "/api/projects/delete":
+                    body = self._read_json_body()
+                    res = app.delete_project(str(body.get("id") or ""))
                     self._send_json(res)
                     return
 

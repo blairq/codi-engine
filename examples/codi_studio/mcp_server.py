@@ -86,6 +86,17 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "studio_delete_project",
+        "description": "Permanently delete a project directory inside projects/<id> and return freed disk space + updated project list.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Project slug/id to delete"},
+            },
+            "required": ["id"],
+        },
+    },
+    {
         "name": "studio_test_hf_token",
         "description": "Validate a Hugging Face token (or existing env HF_TOKEN) via whoami-v2 and optionally save it in the workspace.",
         "inputSchema": {
@@ -285,6 +296,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> Any:
         return _http("POST", "/api/projects/select", {"id": str(args.get("id") or "default")})
     if name == "studio_update_project":
         return _http("POST", "/api/projects/update", dict(args))
+    if name == "studio_delete_project":
+        return _http("POST", "/api/projects/delete", {"id": str(args.get("id") or "")})
     if name == "studio_test_hf_token":
         return _http("POST", "/api/hf/test-token", dict(args))
     if name == "studio_hardware":

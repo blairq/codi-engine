@@ -972,18 +972,31 @@
               <label>Descripción corta</label>
               <input type="text" id="s0-proj-desc" placeholder="Árbol modular de herramientas CODI..." />
             </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--border);margin-bottom:10px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--border);margin-bottom:8px;">
               <span style="font-size:12px;color:var(--text-2);">Link HF: <a id="s0-hf-link" href="#" target="_blank" rel="noopener" class="mono" style="color:#38bdf8;text-decoration:none;">—</a></span>
               <button type="button" class="btn btn-success btn-sm" onclick="saveActiveProjectMeta()">Guardar proyecto</button>
+            </div>
+            <div id="s0-active-storage" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);">
+              <span class="mono" id="s0-active-path" style="word-break:break-all;">—</span>
+              <span id="s0-active-drive-slot"></span>
             </div>
           </div>
         </div>
 
         <div class="panel-box section-block">
-          <h2 class="section-heading">
-            <span>📚 Proyectos encontrados en el Workspace</span>
-            <span class="mono" style="font-size:11.5px;color:var(--muted);" id="s0-root-dir">—</span>
-          </h2>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <h2 class="section-heading" style="margin:0;">
+              <span>📚 Proyectos encontrados en el Workspace</span>
+            </h2>
+            <div id="s0-storage-stats" class="mono" style="font-size:11.5px;color:var(--text-2);">—</div>
+          </div>
+          <div id="s0-storage-banner" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;border-radius:7px;background:var(--bg,#0b1017);border:1px solid var(--border);margin-bottom:12px;font-size:12px;">
+            <div style="min-width:0;flex:1;">
+              <div style="color:var(--muted);font-size:11px;margin-bottom:2px;">Carpeta donde se guardan todos los proyectos (cada proyecto tiene toda su información en su propio subdirectorio):</div>
+              <div class="mono" id="s0-root-dir" style="color:var(--text);word-break:break-all;">—</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;" id="s0-root-actions"></div>
+          </div>
           <div id="s0-projects-list">
             <div class="empty-state">Cargando proyectos...</div>
           </div>
@@ -1689,6 +1702,26 @@
     <div class="codi-modal-foot">
       <button type="button" class="btn btn-sm" onclick="closeModal('modal-project')">Cancelar</button>
       <button type="button" class="btn btn-success btn-sm" onclick="submitNewProjectModal()">Crear y Abrir</button>
+    </div>
+  </div>
+</div>
+
+<div class="codi-modal-backdrop" id="modal-delete-project" onclick="if(event.target===this)closeModal('modal-delete-project')">
+  <div class="codi-modal">
+    <div class="codi-modal-head">
+      <h3 style="color:var(--red);">🗑 Eliminar Proyecto</h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-delete-project')">✕</button>
+    </div>
+    <p id="mdp-msg" style="margin:0 0 10px;font-size:13px;color:var(--text);"></p>
+    <div style="padding:8px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--red-border,rgba(239,68,68,0.4));font-size:11.5px;margin-bottom:10px;" class="mono">
+      <div>Directorio: <span id="mdp-path" style="color:#f87171;word-break:break-all;">—</span></div>
+      <div style="margin-top:4px;">Espacio a liberar: <strong id="mdp-size" style="color:#fbbf24;">—</strong></div>
+    </div>
+    <p style="margin:0 0 12px;font-size:11.5px;color:var(--muted);">Esta acción borra permanentemente todos los specs, corpus, toolpacks, routers y reportes de este proyecto. Los <span class="mono">.bacodi</span> compartidos en <span class="mono">base/</span> no se eliminan.</p>
+    <input type="hidden" id="mdp-id" value="" />
+    <div class="codi-modal-foot">
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-delete-project')">Cancelar</button>
+      <button type="button" class="btn btn-danger btn-sm" id="btn-confirm-del-proj" onclick="confirmDeleteProject()">🗑 Eliminar definitivamente</button>
     </div>
   </div>
 </div>
@@ -3973,9 +4006,24 @@ function renderProjectsPanel() {
   if (!pd) return;
   const listEl = document.getElementById("s0-projects-list");
   const rootEl = document.getElementById("s0-root-dir");
+  const rootActs = document.getElementById("s0-root-actions");
+  const statsEl = document.getElementById("s0-storage-stats");
   const hfChip = document.getElementById("s0-hf-chip");
   const hfInfo = document.getElementById("s0-hf-info");
-  if (rootEl) rootEl.textContent = pd.root_workdir || "";
+  const projectsRoot = pd.projects_root || pd.root_workdir || "";
+  if (rootEl) rootEl.textContent = projectsRoot;
+  if (statsEl) {
+    const sharedTxt = pd.shared_base_bytes ? ` · Base compartida: ${pd.shared_base_human}` : "";
+    const freeTxt = pd.disk_free_gb ? ` · Libre: ${pd.disk_free_gb} GB` : "";
+    statsEl.textContent = `Proyectos: ${pd.projects_total_human || "0 B"}${sharedTxt}${freeTxt}`;
+  }
+  if (rootActs) {
+    const drv = pd.projects_root_drive || {};
+    rootActs.innerHTML = `
+      <button type="button" class="btn btn-sm" onclick="copyText('${esc(projectsRoot)}', 'Ruta copiada')">📋 Copiar ruta</button>
+      ${drv.is_drive && drv.drive_url ? `<a href="${esc(drv.drive_url)}" target="_blank" rel="noopener" class="btn btn-sm" style="color:#38bdf8;border-color:rgba(56,189,248,0.4);">📂 Abrir en Drive ↗</a>` : ""}
+    `;
+  }
 
   if (pd.hf_user && pd.hf_user.username) {
     if (hfChip) { hfChip.textContent = `@${pd.hf_user.username}`; hfChip.className = "chip ok"; }
@@ -3992,28 +4040,92 @@ function renderProjectsPanel() {
   const projs = pd.projects || [];
   const active = projs.find(p => p.active) || projs[0];
   if (active) {
-    document.getElementById("s0-proj-id-chip").textContent = active.id;
+    document.getElementById("s0-proj-id-chip").textContent = `${active.id} · ${active.size_human || "0 B"}`;
     document.getElementById("s0-proj-name").value = active.name || "";
     document.getElementById("s0-proj-repo").value = active.repo_id || "";
     document.getElementById("s0-proj-desc").value = active.description || "";
+    const apEl = document.getElementById("s0-active-path");
+    if (apEl) apEl.textContent = `📁 ${active.path}`;
+    const adEl = document.getElementById("s0-active-drive-slot");
+    if (adEl) {
+      adEl.innerHTML = active.is_drive && active.drive_url
+        ? `<a href="${esc(active.drive_url)}" target="_blank" rel="noopener" style="color:#38bdf8;text-decoration:none;font-weight:600;">📂 Drive (${esc(active.drive_rel)}) ↗</a>`
+        : "";
+    }
     updateHfLinkPreview();
     document.getElementById("top-workdir").textContent = `📁 ${active.name}`;
-    document.getElementById("top-workdir").title = `${active.path} (click para cambiar proyecto)`;
+    document.getElementById("top-workdir").title = `${active.path} (${active.size_human || "0 B"}) — click para cambiar proyecto`;
   }
 
   if (!listEl) return;
   listEl.innerHTML = projs.length ? `
     <table class="data-table">
-      <thead><tr><th>Proyecto</th><th>Contenido</th><th>Hugging Face Repo</th><th>Acción</th></tr></thead>
+      <thead><tr><th>Proyecto & Directorio</th><th>Contenido</th><th>Espacio</th><th>Hugging Face Repo</th><th>Acciones</th></tr></thead>
       <tbody>
         ${projs.map(p => `<tr>
-          <td><strong>${esc(p.name)}</strong> ${p.active ? `<span class="chip ok" style="font-size:10px;padding:1px 6px;">ACTIVO</span>` : ""}<div class="mono" style="font-size:10.5px;color:var(--muted);">${esc(p.id)} · ${esc(p.version)}</div></td>
-          <td class="mono" style="font-size:11.5px;">${p.branch_count} br · ${p.tool_count} tools · ${p.toolpack_count} packs ${p.has_bacodi ? `<span class="chip ok" style="font-size:10px;padding:1px 5px;">.bacodi</span>` : ""}</td>
+          <td>
+            <div><strong>${esc(p.name)}</strong> ${p.active ? `<span class="chip ok" style="font-size:10px;padding:1px 6px;">ACTIVO</span>` : ""}</div>
+            <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:2px;word-break:break-all;">${esc(p.path)}</div>
+            <div style="margin-top:3px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11px;">
+              <span class="mono" style="color:var(--muted);">${esc(p.id)} · ${esc(p.version)}</span>
+              ${p.is_drive && p.drive_url ? `<a href="${esc(p.drive_url)}" target="_blank" rel="noopener" style="color:#38bdf8;text-decoration:none;">📂 Abrir en Drive ↗</a>` : ""}
+            </div>
+          </td>
+          <td class="mono" style="font-size:11.5px;">${p.branch_count} br · ${p.tool_count} tools · ${p.toolpack_count} packs ${p.has_bacodi ? `<span class="chip ok" style="font-size:10px;padding:1px 5px;" title="${p.has_local_bacodi ? ".bacodi propio en este proyecto" : ".bacodi compartido en base/"}">.bacodi</span>` : ""}</td>
+          <td class="mono" style="font-size:12px;white-space:nowrap;"><strong>${esc(p.size_human || "0 B")}</strong></td>
           <td class="mono" style="font-size:11.5px;">${p.hf_url ? `<a href="${esc(p.hf_url)}" target="_blank" rel="noopener" style="color:#38bdf8;text-decoration:none;">${esc(p.repo_id)} ↗</a>` : `<span style="color:var(--muted);">sin repo</span>`}</td>
-          <td>${p.active ? `<button type="button" class="btn btn-sm" onclick="goStep(1)">Ir a Paso 1 →</button>` : `<button type="button" class="btn btn-primary btn-sm" onclick="selectProject('${esc(p.id)}')">Abrir</button>`}</td>
+          <td style="white-space:nowrap;">
+            <div style="display:flex;gap:6px;align-items:center;">
+              ${p.active ? `<button type="button" class="btn btn-sm" onclick="goStep(1)">Ir a Paso 1 →</button>` : `<button type="button" class="btn btn-primary btn-sm" onclick="selectProject('${esc(p.id)}')">Abrir</button>`}
+              <button type="button" class="btn btn-danger btn-sm" onclick="openDeleteProjectModal('${esc(p.id)}')" title="Eliminar proyecto y liberar ${esc(p.size_human || "0 B")}">🗑</button>
+            </div>
+          </td>
         </tr>`).join("")}
       </tbody>
     </table>` : `<div class="empty-state">No hay proyectos aún.</div>`;
+}
+
+function copyText(txt, okMsg) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => showToast(okMsg || "Copiado", "ok")).catch(() => showToast(txt, "ok"));
+  } else {
+    showToast(txt, "ok");
+  }
+}
+
+function openDeleteProjectModal(id) {
+  const projs = (state.projects && state.projects.projects) || [];
+  const p = projs.find(x => x.id === id);
+  if (!p) return;
+  document.getElementById("mdp-id").value = p.id;
+  document.getElementById("mdp-msg").innerHTML = `¿Seguro que querés eliminar el proyecto <strong>${esc(p.name)}</strong> (<span class="mono">${esc(p.id)}</span>)?`;
+  document.getElementById("mdp-path").textContent = p.path;
+  document.getElementById("mdp-size").textContent = p.size_human || "0 B";
+  document.getElementById("modal-delete-project").classList.add("open");
+}
+
+async function confirmDeleteProject() {
+  const id = document.getElementById("mdp-id").value;
+  if (!id) return;
+  const btn = document.getElementById("btn-confirm-del-proj");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/projects/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    });
+    state.projects = res;
+    state._samplePrompts = {};
+    closeModal("modal-delete-project");
+    renderProjectsPanel();
+    await refreshWorkspace();
+    showToast(`Proyecto '${id}' eliminado (${res.freed_human || "0 B"} liberados)`, "ok");
+  } catch (e) {
+    showToast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function updateHfLinkPreview() {
