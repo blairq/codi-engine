@@ -1886,6 +1886,135 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 return
 
             try:
+                if path == "/api/cdnv/suggest-fix":
+                    body = self._read_json_body()
+                    ba = str(body.get("branch_a") or "").strip()
+                    bb = str(body.get("branch_b") or "").strip()
+                    cdnv_val = float(body.get("cdnv") or 0.0)
+                    api_base = str(body.get("api_base") or "").strip().rstrip("/")
+                    model = str(body.get("model") or "").strip()
+                    api_key = str(body.get("api_key") or os.environ.get("CODI_TEACHER_API_KEY") or "").strip()
+                    ts = app._read_json(app.workdir / "specs" / "tree_spec.json") or {}
+                    tools_schema = app._read_json(app.workdir / "specs" / "tools_schema.json") or []
+                    branches = ts.get("branches") or {}
+                    tools_a = (branches.get(ba) or {}).get("tools") or []
+                    tools_b = (branches.get(bb) or {}).get("tools") or []
+                    desc_map = {}
+                    for item in tools_schema:
+                        fn = item.get("function") or item
+                        n = str(fn.get("name") or "")
+                        if n in tools_a or n in tools_b:
+                            desc_map[n] = str(fn.get("description") or "")
+
+                    # Heuristic fallback
+                    total_t = len(tools_a) + len(tools_b)
+                    if ba == "prosa" or bb == "prosa" or ba == "prose" or bb == "prose":
+                        heur = {
+                            "action": "rewrite_descriptions",
+                            "reason": f"'{ba}' colisiona con prosa: las descripciones o prompts son demasiado conversacionales; aclaralas y regenerá el corpus.",
+                            "parent_name": "",
+                            "rewritten_descriptions": {},
+                            "source": "heuristic",
+                        }
+                    elif total_t <= 6 and ba and bb and ba in branches and bb in branches:
+                        heur = {
+                            "action": "merge",
+                            "reason": f"'{ba}' ({len(tools_a)} tools) y '{bb}' ({len(tools_b)} tools) suman {total_t} tools (<=6). Fusionarlas en una sola rama elimina la colisión CDNV ({cdnv_val:.3f}).",
+                            "parent_name": "",
+                            "rewritten_descriptions": {},
+                            "source": "heuristic",
+                        }
+                    else:
+                        heur = {
+                            "action": "group_parent",
+                            "reason": f"'{ba}' y '{bb}' se solapan (CDNV={cdnv_val:.3f}) y suman {total_t} tools. Agruparlas bajo una rama padre común crea un sub-router dedicado.",
+                            "parent_name": f"{ba}_{bb}"[:24],
+                            "rewritten_descriptions": {},
+                            "source": "heuristic",
+                        }
+
+                    if api_base and model:
+                        try:
+                            prompt = (
+                                f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
+                                f"Branch A '{ba}': tools={tools_a}\n"
+                                f"Branch B '{bb}': tools={tools_b}\n"
+                                f"Descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
+                                "Return ONLY a JSON object with keys: "
+                                '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
+                                '"reason" (short Spanish explanation), '
+                                '"parent_name" (short snake_case if group_parent else ""), '
+                                '"rewritten_descriptions" (dict of tool_name->sharper Spanish description if rewrite_descriptions else {}).'
+                            )
+                            payload = json.dumps({
+                                "model": model,
+                                "messages": [{"role": "user", "content": prompt}],
+                                "temperature": 0.1,
+                                "max_tokens": 450,
+                            }).encode("utf-8")
+                            hdrs = {"Content-Type": "application/json"}
+                            if api_key:
+                                hdrs["Authorization"] = f"Bearer {api_key}"
+                            req = urllib.request.Request(f"{api_base}/chat/completions", data=payload, headers=hdrs, method="POST")
+                            with urllib.request.urlopen(req, timeout=25) as r:
+                                raw = json.loads(r.read().decode("utf-8", errors="replace"))
+                            txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                            m = re.search(r"\{[\s\S]*\}", txt)
+                            if m:
+                                parsed_fix = json.loads(m.group(0))
+                                parsed_fix["source"] = f"teacher:{model}"
+                                self._send_json(parsed_fix)
+                                return
+                        except Exception as exc:
+                            heur["teacher_note"] = f"Teacher no disponible ({exc}); sugerencia heurística:"
+                    self._send_json(heur)
+                    return
+
+                if path == "/api/cdnv/apply-fix":
+                    body = self._read_json_body()
+                    action = str(body.get("action") or "").strip()
+                    ba = str(body.get("branch_a") or "").strip()
+                    bb = str(body.get("branch_b") or "").strip()
+                    ts_path = app.workdir / "specs" / "tree_spec.json"
+                    sc_path = app.workdir / "specs" / "tools_schema.json"
+                    ts = app._read_json(ts_path) or {"branches": {}}
+                    tools_schema = app._read_json(sc_path) or []
+                    branches = ts.setdefault("branches", {})
+
+                    if action == "group_parent":
+                        pname = re.sub(r"[^a-zA-Z0-9_-]", "_", str(body.get("parent_name") or f"{ba}_{bb}").strip()) or "group"
+                        if ba in branches:
+                            branches[ba]["parent"] = pname
+                        if bb in branches:
+                            branches[bb]["parent"] = pname
+                        msg = f"Agrupadas '{ba}' y '{bb}' bajo rama padre '{pname}'."
+                    elif action == "merge":
+                        if ba not in branches or bb not in branches:
+                            self._send_json({"error": f"Ramas '{ba}' / '{bb}' no encontradas en tree_spec.json"}, 400)
+                            return
+                        merged = list(dict.fromkeys((branches[ba].get("tools") or []) + (branches[bb].get("tools") or [])))
+                        branches[ba]["tools"] = merged
+                        del branches[bb]
+                        msg = f"Fusionadas '{bb}' dentro de '{ba}' ({len(merged)} tools)."
+                    elif action == "rewrite_descriptions":
+                        rew = body.get("rewritten_descriptions") or {}
+                        cnt = 0
+                        for item in tools_schema:
+                            fn = item.get("function") or item
+                            n = str(fn.get("name") or "")
+                            if n in rew and str(rew[n]).strip():
+                                fn["description"] = str(rew[n]).strip()
+                                cnt += 1
+                        msg = f"Actualizadas {cnt} descripciones de tools. Regenerá el corpus en Paso 3."
+                    else:
+                        self._send_json({"error": f"Acción no soportada: {action}"}, 400)
+                        return
+
+                    ts_path.write_text(json.dumps(ts, indent=2, ensure_ascii=False), encoding="utf-8")
+                    sc_path.write_text(json.dumps(tools_schema, indent=2, ensure_ascii=False), encoding="utf-8")
+                    self._send_json({"ok": True, "message": msg})
+                    return
+
                 if path == "/api/teacher/ping":
                     body = self._read_json_body()
                     api_base = str(body.get("api_base") or "").strip().rstrip("/")

@@ -2496,22 +2496,104 @@ function renderCdnv(report) {
     </div>
     <div class="panel-box">
       <table class="data-table">
-        <thead><tr><th>Pair</th><th>CDNV_dir</th><th>Status</th></tr></thead>
+        <thead><tr><th>Pair</th><th>CDNV_dir</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>
           ${pairs.map(p => {
             const v = Number(p.cdnv_dir || 0);
             const cls = v > 0.15 ? "err" : (v >= 0.08 ? "warn" : "ok");
             const lbl = v > 0.15 ? "HIGH (>0.15)" : (v >= 0.08 ? "WARN (0.08–0.15)" : "OK (<0.08)");
+            const showFix = v >= 0.08;
             return `<tr>
               <td class="mono">${esc(p.class_a)} ↔ ${esc(p.class_b)}</td>
               <td class="mono">${v.toFixed(4)}</td>
               <td><span class="chip ${cls}">${lbl}</span></td>
+              <td>${showFix ? `<button type="button" class="btn btn-sm" onclick="openCdnvFix('${esc(p.class_a)}','${esc(p.class_b)}',${v.toFixed(4)})">Arreglar →</button>` : `<span style="color:var(--muted);font-size:11px;">—</span>`}</td>
             </tr>`;
           }).join("")}
         </tbody>
       </table>
     </div>
+    <div id="cdnv-fix-box" style="display:none;margin-top:14px;" class="panel-box"></div>
   `;
+}
+
+async function openCdnvFix(ba, bb, cdnv) {
+  const box = document.getElementById("cdnv-fix-box");
+  if (!box) return;
+  const es = state.lang === "es";
+  const isProse = ["prosa", "prose"].includes(ba) || ["prosa", "prose"].includes(bb);
+  const defParent = `${ba}_${bb}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+  box.style.display = "block";
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+      <strong class="mono" style="color:#fbbf24;">${es ? "Reparar par CDNV:" : "Fix CDNV Pair:"} ${esc(ba)} ↔ ${esc(bb)} (${cdnv.toFixed(4)})</strong>
+      <button type="button" class="btn btn-sm" onclick="document.getElementById('cdnv-fix-box').style.display='none'">✕</button>
+    </div>
+    <div id="cdnv-fix-ai" style="font-size:12.5px;color:var(--text-2);margin-bottom:10px;">
+      ${es ? "Elegí una reparación directa o pedile al Teacher LLM que diagnostique y proponga el cambio:" : "Pick a 1-click fix or ask the Teacher LLM to diagnose & suggest a fix:"}
+    </div>
+    <div class="toolbar" style="gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-primary btn-sm" onclick="askTeacherCdnvFix('${esc(ba)}','${esc(bb)}',${cdnv})">✨ ${es ? "Auto-diagnosticar con Teacher LLM" : "Auto-diagnose with Teacher LLM"}</button>
+      ${!isProse ? `<button type="button" class="btn btn-sm" onclick="applyCdnvFix('group_parent','${esc(ba)}','${esc(bb)}',prompt('${es ? "Nombre de la rama padre:" : "Parent branch name:"}','${esc(defParent)}'))">${es ? "Agrupar bajo rama padre" : "Group under parent"}</button>` : ""}
+      ${!isProse ? `<button type="button" class="btn btn-sm" onclick="applyCdnvFix('merge','${esc(ba)}','${esc(bb)}')">${es ? `Fusionar ${esc(bb)} en ${esc(ba)}` : `Merge ${esc(bb)} into ${esc(ba)}`}</button>` : ""}
+      <button type="button" class="btn btn-sm" onclick="state.selBranch='${esc(ba)}';goStep(2);renderCrud();">${es ? "Editar en Paso 2" : "Edit in Step 2"}</button>
+    </div>
+  `;
+  box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function askTeacherCdnvFix(ba, bb, cdnv) {
+  const aiBox = document.getElementById("cdnv-fix-ai");
+  if (aiBox) aiBox.textContent = "Consultando Teacher LLM...";
+  try {
+    const res = await api("/api/cdnv/suggest-fix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        branch_a: ba,
+        branch_b: bb,
+        cdnv,
+        api_base: document.getElementById("c-api-base").value.trim(),
+        model: document.getElementById("c-model").value.trim(),
+        api_key: document.getElementById("c-api-key").value
+      })
+    });
+    state._lastCdnvFix = { ...res, branch_a: ba, branch_b: bb };
+    if (aiBox) {
+      const note = res.teacher_note ? `<div style="color:#f59e0b;margin-bottom:4px;">${esc(res.teacher_note)}</div>` : "";
+      aiBox.innerHTML = `${note}<div><span class="chip ok">${esc(res.source || "ai")}</span> <strong>${esc(res.action || "")}</strong>: ${esc(res.reason || "")}</div>
+        <div style="margin-top:8px;"><button type="button" class="btn btn-success btn-sm" onclick="applyLastTeacherFix()">✓ Aplicar sugerencia ahora</button></div>`;
+    }
+  } catch (e) {
+    if (aiBox) aiBox.textContent = "Error: " + e.message;
+  }
+}
+
+async function applyLastTeacherFix() {
+  const f = state._lastCdnvFix;
+  if (!f) return;
+  await applyCdnvFix(f.action, f.branch_a, f.branch_b, f.parent_name || "", f.rewritten_descriptions || {});
+}
+
+async function applyCdnvFix(action, ba, bb, parentName = "", rewrittenDescriptions = {}) {
+  if (action === "group_parent" && !parentName) return;
+  try {
+    const res = await api("/api/cdnv/apply-fix", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action,
+        branch_a: ba,
+        branch_b: bb,
+        parent_name: parentName,
+        rewritten_descriptions: rewrittenDescriptions
+      })
+    });
+    showToast(res.message || "Fix aplicado", "ok");
+    await refreshWorkspace();
+  } catch (e) {
+    showToast(e.message, "err");
+  }
 }
 
 /* ---------- Step 5: Train Panel ---------- */
