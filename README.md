@@ -95,7 +95,7 @@ python3 examples/codi_cli.py \
 
 ### 4. Visual 7-Step Training Wizard (`codi-studio` Web UI)
 
-Quick shortcut: `make studio` (overrides: `STUDIO_PORT=8090 STUDIO_DIR=./runs/studio`).
+Quick shortcuts: `make studio` (local) · `make studio-colab` ([![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb) — zero tunnels, Google Drive storage, L4/A100/Blackwell GPUs).
 
 ```bash
 python3 examples/codi_studio/studio.py --host 0.0.0.0 --port 8090 --workdir ./runs/studio

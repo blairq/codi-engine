@@ -101,16 +101,12 @@ When training shared CODI latent steps or input adapters, adding a differentiabl
 
 ---
 
-## 5. Remote GPU Offloading for `codi-studio` (Google Colab / RunPod / Vast.ai)
+## 5. Google Colab Zero-Tunnel GPU Execution (`make studio-colab`) — *Implemented*
 
-Because `codi-engine` runs inference and CDNV audits natively on any CPU-only laptop, the only step that benefits strongly from a GPU is LoRA backpropagation (`prepare-base` and `.toolpack` training). Two complementary integration modes will let `codi-studio` offload training to cheap cloud GPUs (Colab T4 / L4 / A100, Vast.ai, RunPod, or a LAN GPU box):
+Instead of maintaining a separate remote worker API or third-party tunnels (`ngrok` / `cloudflared`), **`codi-studio` runs directly inside Google Colab** with a single API, persistent **Google Drive** storage (`/content/drive/MyDrive/codi-studio`), and Google's native authenticated HTTPS proxy:
 
-### 5A. Recommended: Live Remote GPU Worker (`colab_worker.ipynb` + HTTPS Tunnel)
-1. **One-click Colab Notebook (`examples/codi_studio/colab_worker.ipynb`):** Launched directly from a button inside `codi-studio` (*"Open in Google Colab"*).
-2. **Ephemeral authenticated worker:** Running the single cell in Colab installs minimal dependencies, starts a lightweight HTTP+SSE worker (`colab_worker.py`) protected by a one-time Bearer token, and exposes it over a zero-signup HTTPS tunnel (e.g., `cloudflared tunnel --url http://127.0.0.1:8765`, or optional Tailscale/ngrok).
-3. **Seamless Studio offloading:** Paste the tunnel URL + token into `codi-studio` (Step 1 / Step 5). Local steps (tool/CSV editing, corpus generation, native CPU CDNV, test server) stay on your machine; when you click **Train**, `codi-studio` uploads only the small branch JSONL (`~1–5 MiB`), streams live `@@TP` progress bars over SSE into the local Studio drawer, and automatically downloads each finished `.toolpack` (`~14–26 MiB`) and `.codirouter` (`~2.5 MiB`) back to your local workspace as soon as each branch finishes (so a Colab disconnect never loses completed branches).
-4. **Provider-agnostic:** The exact same worker protocol works on Google Colab, RunPod, Vast.ai, Kaggle, or another GPU machine on your local network.
-
-### 5B. Fallback: Self-Contained `.ipynb` + Bundle Export (Zero Tunnels)
-For environments behind strict corporate firewalls, `codi-studio` can export a single `studio_bundle.zip` (`specs/`, `split/*.jsonl`, and a pre-filled `train_in_colab.ipynb`). Upload to Colab, click **Run All** (optionally saving artifacts to Google Drive), and import the resulting `toolpacks.zip` back into Step 6 of `codi-studio` to evaluate, serve, and publish to Hugging Face Hub.
+- **Notebook:** [`examples/codi_studio/colab.ipynb`](../../examples/codi_studio/colab.ipynb) (`make studio-colab`)
+- **Zero external tunnels:** Cell 2 calls `google.colab.output.serve_kernel_port_as_window(8090)`, opening the full `codi-studio` HTML UI over a Google-authenticated HTTPS URL.
+- **Zero giant uploads from home:** Base `.bacodi` (`2.16 GiB`), `.toolpack`s, and HF Hub publishing (`~500 MB/s` datacenter uplink) all happen right next to the Colab GPU (T4 / L4 / A100 / Blackwell).
+- **Future CLI-only cloud runner (`make studio-cloud`):** Optional headless launcher for API-driven GPU clouds (RunPod, Vast.ai, or GCP Colab Enterprise).
 

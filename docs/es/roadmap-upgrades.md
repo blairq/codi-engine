@@ -101,16 +101,12 @@ Al entrenar pasos latentes CODI o adaptadores de entrada compartidos, sumar el C
 
 ---
 
-## 5. Conexión de `codi-studio` a GPUs Remotas (Google Colab / RunPod / Vast.ai)
+## 5. Ejecución en Google Colab Sin Túneles (`make studio-colab`) — *Implementado*
 
-Como `codi-engine` corre inferencia y auditoría CDNV nativamente en cualquier máquina solo-CPU, el único paso que realmente aprovecha una GPU es el backprop LoRA (`prepare-base` y entrenamiento de `.toolpack`). Hay dos modos complementarios para usar GPUs baratas de Google Colab (T4 / L4 / A100) desde tu `codi-studio` local:
+En vez de mantener dos APIs o túneles de terceros (`ngrok` / `cloudflared`), **`codi-studio` corre entero dentro de Google Colab** con una sola API, almacenamiento persistente en **Google Drive** (`/content/drive/MyDrive/codi-studio`) y el proxy HTTPS nativo autenticado de Google:
 
-### 5A. Recomendado: Worker Remoto en Vivo (`colab_worker.ipynb` + Túnel HTTPS)
-1. **Plantilla de 1 clic (`examples/codi_studio/colab_worker.ipynb`):** botón *"Abrir en Google Colab"* directo dentro de `codi-studio`.
-2. **Worker efímero autenticado:** al correr la única celda del notebook en Colab, levanta un mini servidor HTTP+SSE (`colab_worker.py`) protegido con un **Bearer token de un solo uso** y lo expone con un túnel HTTPS gratuito sin registro (ej. `cloudflared tunnel --url http://127.0.0.1:8765`, o Tailscale/ngrok opcional).
-3. **Delegación transparente desde el Studio local:** pegás la URL del túnel + Token en el Paso 1 / Paso 5 de `codi-studio`. Todo lo liviano (editor de tools, CSV, corpus, CDNV en CPU local, servidor de prueba) sigue en tu PC; al apretar **Entrenar**, `codi-studio` sube solo el JSONL de la rama (`~1–5 MiB`), recibe las barras de progreso `@@TP` en vivo por SSE en tu consola local, y **descarga cada `.toolpack` (`~14–26 MiB`) y `.codirouter` (`~2.5 MiB`) apenas termina** (si Colab corta la sesión, no perdés las ramas ya terminadas).
-4. **Agnóstico del proveedor:** el mismo worker sirve exactamente igual para Google Colab, RunPod, Vast.ai, Kaggle o una PC con GPU en tu red local.
-
-### 5B. Alternativa Sin Túneles: Exportar `.ipynb` + Bundle `.zip`
-Para redes con firewalls corporativos estrictos, `codi-studio` exporta un `studio_bundle.zip` (con `specs/`, `split/*.jsonl` y un `train_in_colab.ipynb` pre-configurado). Lo subís a Colab, corrés **Ejecutar todo** (con backup opcional en Google Drive) e importás el `toolpacks.zip` resultante directo en el Paso 6 del Studio para evaluar, levantar `codi-server` y publicar en Hugging Face Hub.
+- **Notebook:** [`examples/codi_studio/colab.ipynb`](../../examples/codi_studio/colab.ipynb) (`make studio-colab`)
+- **Cero túneles externos:** la Celda 2 invoca `google.colab.output.serve_kernel_port_as_window(8090)` y te da un enlace HTTPS directo protegido por tu sesión de Google para abrir la interfaz completa de `codi-studio`.
+- **Cero subidas pesadas desde tu casa:** el `.bacodi` (`2,16 GiB`), los `.toolpack`s y la publicación en Hugging Face (`~500 MB/s` desde el datacenter de Google) ocurren directo al lado de la GPU (T4 / L4 / A100 / Blackwell).
+- **Futuro launcher 100 % CLI (`make studio-cloud`):** despliegue *headless* opcional para nubes con API oficial (RunPod, Vast.ai o GCP Colab Enterprise).
 

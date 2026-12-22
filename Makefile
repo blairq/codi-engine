@@ -1,6 +1,6 @@
 # Makefile — codi-engine (CUDA multi-arch PTX + Vulkan 1.2/1.3 + CPU multi-ISA AVX-512/AVX2/Scalar)
 .PHONY: help all cuda vulkan cpu metal test test-phase1 test-vulkan test-cpu test-metal release bench clean \
-        studio http-server http-server-mock cli example1 example2
+        studio studio-colab http-server http-server-mock cli example1 example2
 
 PYTHON        ?= python3
 BUILD_DIR     ?= build
@@ -41,6 +41,7 @@ help:
 	@echo ""
 	@echo "  Apps & Quick Examples:"
 	@echo "    make studio           Launch codi-studio 7-step Web UI Wizard (http://127.0.0.1:$(STUDIO_PORT)/)"
+	@echo "    make studio-colab     Open codi-studio in Google Colab (zero tunnels, Google Drive storage)"
 	@echo "    make http-server      Launch OpenAI-compatible codi-server + Hot-Plug Web UI (port $(PORT))"
 	@echo "    make http-server-mock Launch codi-server Web UI in instant --mock mode (no weights needed)"
 	@echo "    make cli              Query codi-server (PROMPT='...' or interactive REPL)"
@@ -88,6 +89,13 @@ bench: all
 studio:
 	$(PYTHON) examples/codi_studio/studio.py \
 		--host $(HOST) --port $(STUDIO_PORT) --workdir $(STUDIO_DIR) --python $(PYTHON)
+
+COLAB_URL ?= https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb
+studio-colab:
+	@echo "Open codi-studio in Google Colab (zero tunnels, Google Drive persistent storage):"
+	@echo "  $(COLAB_URL)"
+	@if command -v xdg-open >/dev/null 2>&1; then xdg-open "$(COLAB_URL)" >/dev/null 2>&1 & \
+	 elif command -v open >/dev/null 2>&1; then open "$(COLAB_URL)" >/dev/null 2>&1 & fi
 
 http-server:
 	$(PYTHON) examples/codi_server/server.py \
