@@ -1901,6 +1901,126 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 return
 
             try:
+                if path == "/api/tools/assist-tree":
+                    body = self._read_json_body()
+                    user_prompt = str(body.get("prompt") or "").strip()
+                    lang = str(body.get("language") or "es").strip()
+                    api_base = str(body.get("api_base") or "").strip().rstrip("/")
+                    model = str(body.get("model") or "").strip()
+                    api_key = str(body.get("api_key") or os.environ.get("CODI_TEACHER_API_KEY") or "").strip()
+                    if not user_prompt:
+                        self._send_json({"error": "Escribí una descripción de tu dominio o herramientas."}, 400)
+                        return
+
+                    result_spec: dict[str, Any] | None = None
+                    source = "heuristic"
+                    teacher_err = ""
+
+                    if api_base and model:
+                        try:
+                            sys_p = (
+                                "You are a CODI Tool Tree architect. Design a clean hierarchical N-level tool tree "
+                                "for the user's domain. Rules:\n"
+                                "- Each leaf branch has 2 to 5 focused, non-overlapping tools (snake_case).\n"
+                                "- If there are >= 4 leaf branches, group closely related branches under a shared 'parent' sub-router (snake_case, e.g. 'media', 'ops', 'home').\n"
+                                "- Always include an 'escalate' leaf branch with 1 tool 'escalate' (param: reason: string).\n"
+                                "- Write sharp, domain-distinct descriptions in " + ("Spanish" if lang == "es" else "English") + " so CDNV stays low.\n"
+                                "- Return ONLY valid JSON with exact keys: "
+                                '{"tree_spec":{"branches":{"branch_name":{"parent":"","description":"...","tools":["tool_a"]}}},'
+                                '"tools_schema":[{"type":"function","function":{"name":"tool_a","description":"...","parameters":{"type":"object","properties":{"arg":{"type":"string","description":"..."}},"required":["arg"]}}}]}.'
+                            )
+                            payload = json.dumps({
+                                "model": model,
+                                "messages": [
+                                    {"role": "system", "content": sys_p},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                "temperature": 0.2,
+                                "max_tokens": 2000,
+                            }).encode("utf-8")
+                            hdrs = {"Content-Type": "application/json"}
+                            if api_key:
+                                hdrs["Authorization"] = f"Bearer {api_key}"
+                            req = urllib.request.Request(f"{api_base}/chat/completions", data=payload, headers=hdrs, method="POST")
+                            with urllib.request.urlopen(req, timeout=45) as r:
+                                raw = json.loads(r.read().decode("utf-8", errors="replace"))
+                            txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                            # Strip <think>...</think> if present
+                            txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
+                            m = re.search(r"\{[\s\S]*\}", txt)
+                            if m:
+                                parsed_obj = json.loads(m.group(0))
+                                if isinstance(parsed_obj.get("tree_spec"), dict) and isinstance(parsed_obj.get("tools_schema"), list):
+                                    if parsed_obj["tree_spec"].get("branches"):
+                                        result_spec = parsed_obj
+                                        source = f"teacher:{model}"
+                        except Exception as exc:
+                            teacher_err = str(exc)
+
+                    if result_spec is None:
+                        # Instant structured offline builder from user's prompt tokens
+                        chunks = [c.strip() for c in re.split(r"[,;\n]+|\s+y\s+|\s+and\s+", user_prompt) if c.strip()]
+                        raw_names: list[str] = []
+                        for ch in chunks:
+                            tok = re.sub(r"[^a-z0-9_]+", "_", ch.lower().split(":")[0].strip())
+                            tok = "_".join(w for w in tok.split("_") if len(w) > 2)[:18].strip("_")
+                            if tok and tok not in raw_names and tok != "escalate":
+                                raw_names.append(tok)
+                        if not raw_names:
+                            raw_names = ["general", "consultas", "acciones"]
+                        raw_names = raw_names[:6]
+                        branches_out: dict[str, Any] = {}
+                        schema_out: list[dict[str, Any]] = []
+                        use_parent = len(raw_names) >= 4
+                        for idx, bn in enumerate(raw_names):
+                            parent = "operaciones" if (use_parent and idx >= 2) else ""
+                            t_get = f"{bn}_consultar" if lang == "es" else f"{bn}_get"
+                            t_set = f"{bn}_actualizar" if lang == "es" else f"{bn}_set"
+                            branches_out[bn] = {
+                                "parent": parent,
+                                "description": f"Herramientas exclusivas del dominio {bn}.",
+                                "tools": [t_get, t_set],
+                            }
+                            schema_out.append({
+                                "type": "function",
+                                "function": {
+                                    "name": t_get,
+                                    "description": f"[{bn}] Consultar estado o información actual de {bn}.",
+                                    "parameters": {"type": "object", "properties": {"objetivo": {"type": "string", "description": f"Elemento de {bn} a consultar."}}, "required": ["objetivo"]},
+                                },
+                            })
+                            schema_out.append({
+                                "type": "function",
+                                "function": {
+                                    "name": t_set,
+                                    "description": f"[{bn}] Modificar o ejecutar una acción en {bn}.",
+                                    "parameters": {"type": "object", "properties": {"objetivo": {"type": "string", "description": f"Elemento de {bn}."}, "valor": {"type": "string", "description": "Nuevo valor o acción."}}, "required": ["objetivo", "valor"]},
+                                },
+                            })
+                        branches_out["escalate"] = {"parent": "", "description": "Escalar a un humano o modelo mayor.", "tools": ["escalate"]}
+                        schema_out.append({
+                            "type": "function",
+                            "function": {
+                                "name": "escalate",
+                                "description": "Escalar el pedido cuando excede las herramientas disponibles.",
+                                "parameters": {"type": "object", "properties": {"reason": {"type": "string", "description": "Motivo del escalado."}}, "required": ["reason"]},
+                            },
+                        })
+                        result_spec = {"tree_spec": {"branches": branches_out}, "tools_schema": schema_out}
+
+                    specs_dir = app.workdir / "specs"
+                    specs_dir.mkdir(parents=True, exist_ok=True)
+                    (specs_dir / "tree_spec.json").write_text(json.dumps(result_spec["tree_spec"], indent=2, ensure_ascii=False), encoding="utf-8")
+                    (specs_dir / "tools_schema.json").write_text(json.dumps(result_spec["tools_schema"], indent=2, ensure_ascii=False), encoding="utf-8")
+                    self._send_json({
+                        "ok": True,
+                        "source": source,
+                        "teacher_note": f"Teacher no disponible ({teacher_err}); árbol base generado localmente." if teacher_err else "",
+                        "tree_spec": result_spec["tree_spec"],
+                        "tools_schema": result_spec["tools_schema"],
+                    })
+                    return
+
                 if path == "/api/cdnv/suggest-fix":
                     body = self._read_json_body()
                     ba = str(body.get("branch_a") or "").strip()

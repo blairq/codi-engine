@@ -811,7 +811,49 @@
   }
   .console-drawer.collapsed .console-body { display: none; }
 
-  .toast {
+  /* Modals */
+.codi-modal-backdrop {
+  position: fixed; inset: 0; z-index: 900;
+  background: rgba(5, 9, 14, 0.72); backdrop-filter: blur(4px);
+  display: none; align-items: center; justify-content: center; padding: 20px;
+}
+.codi-modal-backdrop.open { display: flex; }
+.codi-modal {
+  width: 100%; max-width: 560px; max-height: 88vh; overflow-y: auto;
+  background: var(--surface, #111824); border: 1px solid var(--border-2, #33455c);
+  border-radius: 10px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  padding: 20px 22px; display: flex; flex-direction: column; gap: 14px;
+}
+.codi-modal-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--border, #26354a);
+}
+.codi-modal-head h3 { margin: 0; font-size: 15px; font-weight: 700; }
+.codi-modal-foot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding-top: 10px; border-top: 1px solid var(--border, #26354a);
+}
+.tree-legend {
+  display: flex; gap: 14px; flex-wrap: wrap; align-items: center;
+  font-size: 11.5px; color: var(--text-2); margin-bottom: 10px;
+}
+.tree-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.tree-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.assist-pill {
+  background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #bae6fd; border-radius: 999px; padding: 3px 10px; font-size: 11.5px; cursor: pointer;
+}
+.assist-pill:hover { background: rgba(56, 189, 248, 0.18); }
+.node-type-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.node-type-card {
+  text-align: left; padding: 10px 12px; border-radius: 7px; cursor: pointer;
+  background: var(--bg, #0b1017); border: 1px solid var(--border, #26354a); color: var(--text-1);
+}
+.node-type-card.active { border-color: #10b981; background: rgba(16, 185, 129, 0.09); }
+.node-type-card strong { display: block; font-size: 12.5px; margin-bottom: 3px; }
+.node-type-card span { display: block; font-size: 11px; color: var(--muted); line-height: 1.35; }
+
+.toast {
     position: fixed;
     top: 64px;
     right: 20px;
@@ -986,11 +1028,36 @@
           <button type="button" class="btn btn-primary btn-sm" onclick="importCsvText()" data-i18n="s2_btn_apply_csv">Procesar e importar CSV</button>
         </div>
 
+        <!-- AI / GUIDED TREE ASSISTANT -->
+        <div class="panel-box section-block" style="border-color:rgba(56,189,248,0.32);background:linear-gradient(180deg,rgba(15,28,44,0.72),rgba(11,16,23,0.9));">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <div>
+              <strong style="font-size:13.5px;color:#38bdf8;">✨ Asistente de Diseño de Árbol (IA / Guiado)</strong>
+              <div style="font-size:12px;color:var(--text-2);margin-top:2px;">Describí qué tiene que controlar tu modelo y el asistente te arma los sub-routers, ramas hoja (.toolpack) y tools con parámetros listos para editar.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="assist-pill" onclick="fillTreePrompt('Domótica de casa: luces, aire acondicionado, música, cámaras de seguridad y persianas')">Domótica</button>
+              <button type="button" class="assist-pill" onclick="fillTreePrompt('Soporte técnico SaaS: tickets, facturación, usuarios, estado de servidores y logs')">Soporte SaaS</button>
+              <button type="button" class="assist-pill" onclick="fillTreePrompt('E-commerce: catálogo de productos, carrito, seguimiento de envíos, devoluciones y cupones')">E-commerce</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;">
+            <textarea id="s2-assist-prompt" rows="2" style="flex:1;min-width:260px;" placeholder="Ej: Quiero un asistente para manejar calendario, audio, deploys de kubernetes y tickets de soporte..."></textarea>
+            <button type="button" class="btn btn-primary" id="btn-s2-assist" onclick="runTreeAssistant()">✨ Generar Árbol</button>
+          </div>
+          <div id="s2-assist-status" style="font-size:12px;color:var(--text-2);margin-top:6px;"></div>
+        </div>
+
         <div class="section-block">
           <h2 class="section-heading">
             <span data-i18n="s2_svg_title">Topología del Tool Tree en vivo</span>
             <span class="mono" style="font-size:12px;color:var(--muted);" id="s2-counts">0 branches · 0 tools</span>
           </h2>
+          <div class="tree-legend">
+            <span class="tree-legend-item"><span class="tree-dot" style="background:#33455c;border:1px solid #64748b;"></span><strong>Root Router</strong> (clase 0 = prosa sin LoRA)</span>
+            <span class="tree-legend-item"><span class="tree-dot" style="background:#171429;border:1px dashed #a78bfa;"></span><strong>Sub-router</strong> (agrupa 2+ ramas relacionadas, ej. <span class="mono">workspace</span>)</span>
+            <span class="tree-legend-item"><span class="tree-dot" style="background:#111720;border:1px solid #10b981;"></span><strong>Rama Hoja (.toolpack)</strong> (ideal 2–6 tools; click para editar)</span>
+          </div>
           <div class="tree-svg-wrap" id="tree-svg-wrap"></div>
         </div>
 
@@ -998,15 +1065,18 @@
           <div class="crud-grid">
             <div class="crud-col">
               <div class="crud-col-head">
-                <span data-i18n="branches">Ramas</span>
-                <button type="button" class="btn btn-sm" onclick="addBranch()">+ <span data-i18n="add">Añadir</span></button>
+                <span data-i18n="branches">Ramas & Sub-routers</span>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="btn btn-sm" onclick="openBranchModal(null, 'subrouter')" title="Crear un sub-router agrupador (ej. workspace)">+ Sub-router</button>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="openBranchModal(null, 'leaf')">+ Rama</button>
+                </div>
               </div>
               <div class="crud-list" id="crud-branches"></div>
             </div>
             <div class="crud-col">
               <div class="crud-col-head">
                 <span data-i18n="tools">Herramientas</span>
-                <button type="button" class="btn btn-sm" onclick="addTool()">+ <span data-i18n="add">Añadir</span></button>
+                <button type="button" class="btn btn-primary btn-sm" onclick="openToolModal()">+ <span data-i18n="add">Tool</span></button>
               </div>
               <div class="crud-list" id="crud-tools"></div>
             </div>
@@ -1408,6 +1478,104 @@
   </div>
   <div class="console-body" id="console-body"></div>
 </section>
+
+<!-- ==================== MODALS (Branch/Sub-router & Tool) ==================== -->
+<div class="codi-modal-backdrop" id="modal-branch" onclick="if(event.target===this)closeModal('modal-branch')">
+  <div class="codi-modal">
+    <div class="codi-modal-head">
+      <h3 id="mb-title">Nueva Rama / Sub-router</h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-branch')">✕</button>
+    </div>
+    <div class="node-type-grid" id="mb-type-grid">
+      <button type="button" class="node-type-card active" id="mb-type-leaf" onclick="setModalBranchType('leaf')">
+        <strong>🟩 Rama Hoja (.toolpack)</strong>
+        <span>Contiene herramientas reales (ideal 2–6). Entrena 1 LoRA propio.</span>
+      </button>
+      <button type="button" class="node-type-card" id="mb-type-subrouter" onclick="setModalBranchType('subrouter')">
+        <strong>🟪 Sub-router (Agrupador)</strong>
+        <span>Carpeta intermedia (ej. <span class="mono">workspace</span>) para agrupar 2+ ramas y mejorar CDNV.</span>
+      </button>
+    </div>
+    <div class="field">
+      <label id="mb-name-lbl">Nombre de la rama (snake_case)</label>
+      <input type="text" id="mb-name" class="mono" placeholder="ej: audio, camaras, workspace" oninput="updateBranchModalPreview()" />
+    </div>
+    <div id="mb-leaf-fields" style="display:flex;flex-direction:column;gap:12px;">
+      <div class="field">
+        <label>Ubicación en el árbol (Sub-router padre)</label>
+        <select id="mb-parent-sel" class="mono" onchange="onBranchParentSelChange()">
+          <option value="">Raíz (Nivel 1 — directo del Root Router)</option>
+        </select>
+      </div>
+      <div class="field" id="mb-parent-custom-wrap" style="display:none;">
+        <label>Nombre del nuevo sub-router padre (ej. workspace o ops/k8s)</label>
+        <input type="text" id="mb-parent-custom" class="mono" placeholder="workspace" oninput="updateBranchModalPreview()" />
+      </div>
+      <div class="field">
+        <label>Descripción de la rama (ayuda a distinguirla en CDNV)</label>
+        <input type="text" id="mb-desc" placeholder="ej: Control de volumen, micrófonos y reproducción de audio." />
+      </div>
+    </div>
+    <div id="mb-subrouter-fields" style="display:none;flex-direction:column;gap:10px;">
+      <div style="font-size:12px;color:var(--text-2);">Elegí qué ramas existentes querés agrupar debajo de este sub-router:</div>
+      <div id="mb-subrouter-children" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+    </div>
+    <div style="padding:8px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--border);font-size:12px;" class="mono">
+      Ruta: <span id="mb-path-preview" style="color:#34d399;">root → ...</span>
+    </div>
+    <div class="codi-modal-foot">
+      <button type="button" class="btn btn-danger btn-sm" id="mb-btn-del" style="margin-right:auto;display:none;" onclick="deleteBranchFromModal()">Eliminar rama</button>
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-branch')">Cancelar</button>
+      <button type="button" class="btn btn-success btn-sm" onclick="submitBranchModal()">Guardar</button>
+    </div>
+  </div>
+</div>
+
+<div class="codi-modal-backdrop" id="modal-tool" onclick="if(event.target===this)closeModal('modal-tool')">
+  <div class="codi-modal">
+    <div class="codi-modal-head">
+      <h3>Nueva Herramienta (Tool)</h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-tool')">✕</button>
+    </div>
+    <div class="field-grid">
+      <div class="field">
+        <label>Nombre (snake_case)</label>
+        <input type="text" id="mt-name" class="mono" placeholder="ej: set_volume" />
+      </div>
+      <div class="field">
+        <label>Rama destino (.toolpack)</label>
+        <select id="mt-branch" class="mono"></select>
+      </div>
+    </div>
+    <div class="field">
+      <label>Descripción clara (cuanto más específica, menor CDNV)</label>
+      <input type="text" id="mt-desc" placeholder="ej: Ajusta el volumen de un canal de audio entre 0 y 100." />
+    </div>
+    <div class="field-grid">
+      <div class="field">
+        <label>Parámetro principal (opcional)</label>
+        <input type="text" id="mt-param-name" class="mono" placeholder="ej: level" />
+      </div>
+      <div class="field">
+        <label>Tipo</label>
+        <select id="mt-param-type" class="mono">
+          <option value="string">string</option>
+          <option value="integer">integer</option>
+          <option value="number">number</option>
+          <option value="boolean">boolean</option>
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label>Descripción del parámetro</label>
+      <input type="text" id="mt-param-desc" placeholder="ej: Nivel de volumen deseado (0 a 100)." />
+    </div>
+    <div class="codi-modal-foot">
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-tool')">Cancelar</button>
+      <button type="button" class="btn btn-success btn-sm" onclick="submitToolModal()">Crear Tool</button>
+    </div>
+  </div>
+</div>
 
 <div class="toast" id="toast"></div>
 
@@ -2071,12 +2239,13 @@ function renderCrud() {
     const p = String(branches[b].parent || "").trim();
     const depth = computeBranchDepth(b, branches);
     return `
-      <button type="button" class="crud-item ${state.selBranch === b ? "active" : ""}" onclick="selectBranch('${esc(b)}')" title="${p ? `Parent: ${esc(p)}` : "Root child (Level 1)"}">
-        <span style="overflow:hidden;text-overflow:ellipsis;">${p ? `<span style="color:#a78bfa;opacity:.85;">${esc(p)}/</span>` : ""}${esc(b)}</span>
-        <span style="opacity:.7">L${depth} · ${cnt}</span>
-      </button>
+      <div class="crud-item ${state.selBranch === b ? "active" : ""}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;" onclick="selectBranch('${esc(b)}')" title="${p ? `Sub-router padre: ${esc(p)}` : "Hija de la Raíz (Nivel 1)"}">
+        <span style="overflow:hidden;text-overflow:ellipsis;flex:1;">${p ? `<span style="color:#a78bfa;opacity:.9;">${esc(p)}/</span>` : ""}${esc(b)}</span>
+        <span style="opacity:.7;font-size:11px;">L${depth} · ${cnt}</span>
+        <button type="button" class="btn btn-sm" style="padding:1px 6px;font-size:11px;" title="Editar rama / mover de sub-router" onclick="event.stopPropagation();openBranchModal('${esc(b)}','leaf')">✎</button>
+      </div>
     `;
-  }).join("") : `<div class="empty-state" style="padding:12px;">0</div>`;
+  }).join("") : `<div class="empty-state" style="padding:12px;">Sin ramas aún. Usá ✨ Asistente o + Rama.</div>`;
 
   const curBranch = state.selBranch ? branches[state.selBranch] : null;
   const toolNames = curBranch ? (curBranch.tools || []) : [];
@@ -2163,47 +2332,262 @@ function updateBranchParent(val) {
   renderWizardFooter();
 }
 
-function addBranch() {
-  const name = prompt("New branch name (lowercase, no spaces):");
-  if (!name) return;
-  const clean = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
-  if (!clean) return;
-  const parentRaw = prompt("Parent branch path (empty = Level 1, e.g. 'workspace' or 'devops/k8s'):", "");
-  const parent = String(parentRaw || "").trim().replace(/^\/+|\/+$/g, "");
-  if (!state.treeSpec.branches) state.treeSpec.branches = {};
-  if (!state.treeSpec.branches[clean]) {
-    state.treeSpec.branches[clean] = { parent, description: `${clean} tools`, tools: [] };
-  }
-  state.selBranch = clean;
-  state.selTool = null;
-  renderTreeSvg();
-  renderCrud();
-  renderWizardFooter();
+function fillTreePrompt(txt) {
+  const el = document.getElementById("s2-assist-prompt");
+  if (el) { el.value = txt; el.focus(); }
 }
 
-function addTool() {
-  if (!state.selBranch) { showToast("Create or select a branch first", "err"); return; }
-  const name = prompt(`New tool name in branch '${state.selBranch}':`, `${state.selBranch}_action`);
-  if (!name) return;
-  const clean = name.trim().replace(/[^a-zA-Z0-9_]/g, "_");
-  if (!clean) return;
-  const br = state.treeSpec.branches[state.selBranch];
+async function runTreeAssistant() {
+  const promptEl = document.getElementById("s2-assist-prompt");
+  const stEl = document.getElementById("s2-assist-status");
+  const btn = document.getElementById("btn-s2-assist");
+  const txt = (promptEl && promptEl.value || "").trim();
+  if (!txt) { showToast("Describí primero qué herramientas querés generar.", "err"); if (promptEl) promptEl.focus(); return; }
+  if (btn) btn.disabled = true;
+  if (stEl) stEl.textContent = "Diseñando árbol N-nivel y tools...";
+  try {
+    const res = await api("/api/tools/assist-tree", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: txt,
+        language: state.lang,
+        api_base: document.getElementById("c-api-base").value.trim(),
+        model: document.getElementById("c-model").value.trim(),
+        api_key: document.getElementById("c-api-key").value
+      })
+    });
+    await refreshWorkspace();
+    const bCount = Object.keys((res.tree_spec && res.tree_spec.branches) || {}).length;
+    const tCount = (res.tools_schema || []).length;
+    const note = res.teacher_note ? ` (${res.teacher_note})` : "";
+    if (stEl) stEl.innerHTML = `<span class="chip ok">${esc(res.source || "ok")}</span> Generadas <strong>${bCount} ramas</strong> y <strong>${tCount} tools</strong>${esc(note)}. Revisalas abajo o tocá <strong>Siguiente: Paso 3 →</strong>.`;
+    showToast(`Árbol generado: ${bCount} ramas · ${tCount} tools`, "ok");
+  } catch (e) {
+    if (stEl) stEl.textContent = "Error: " + e.message;
+    showToast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove("open");
+}
+
+function _existingSubrouters() {
+  const set = new Set();
+  Object.values((state.treeSpec && state.treeSpec.branches) || {}).forEach(m => {
+    const p = String((m && m.parent) || "").trim().replace(/^\/+|\/+$/g, "");
+    if (p) set.add(p);
+  });
+  return Array.from(set).sort();
+}
+
+function setModalBranchType(kind) {
+  state._mbType = kind;
+  document.getElementById("mb-type-leaf").classList.toggle("active", kind === "leaf");
+  document.getElementById("mb-type-subrouter").classList.toggle("active", kind === "subrouter");
+  document.getElementById("mb-leaf-fields").style.display = kind === "leaf" ? "flex" : "none";
+  document.getElementById("mb-subrouter-fields").style.display = kind === "subrouter" ? "flex" : "none";
+  document.getElementById("mb-name-lbl").textContent = kind === "subrouter"
+    ? "Nombre del Sub-router agrupador (ej. workspace, ops)"
+    : "Nombre de la rama hoja .toolpack (snake_case)";
+  updateBranchModalPreview();
+}
+
+function onBranchParentSelChange() {
+  const sel = document.getElementById("mb-parent-sel").value;
+  document.getElementById("mb-parent-custom-wrap").style.display = sel === "__custom__" ? "block" : "none";
+  updateBranchModalPreview();
+}
+
+function updateBranchModalPreview() {
+  const rawName = (document.getElementById("mb-name").value || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_") || "...";
+  const prev = document.getElementById("mb-path-preview");
+  if (!prev) return;
+  if (state._mbType === "subrouter") {
+    prev.textContent = `root → [${rawName} sub-router] → ramas seleccionadas (Nivel 2)`;
+    return;
+  }
+  const sel = document.getElementById("mb-parent-sel").value;
+  const parent = sel === "__custom__"
+    ? (document.getElementById("mb-parent-custom").value || "").trim().replace(/^\/+|\/+$/g, "")
+    : sel;
+  prev.textContent = parent ? `root → ${parent.split("/").join(" → ")} → ${rawName} (Nivel ${parent.split("/").length + 1})` : `root → ${rawName} (Nivel 1)`;
+}
+
+function openBranchModal(editName = null, mode = "leaf") {
+  state._mbEdit = editName || null;
+  const branches = (state.treeSpec && state.treeSpec.branches) || {};
+  const titleEl = document.getElementById("mb-title");
+  const delBtn = document.getElementById("mb-btn-del");
+  const typeGrid = document.getElementById("mb-type-grid");
+  const nameInput = document.getElementById("mb-name");
+  const descInput = document.getElementById("mb-desc");
+  const parentSel = document.getElementById("mb-parent-sel");
+  const customWrap = document.getElementById("mb-parent-custom-wrap");
+  const customInp = document.getElementById("mb-parent-custom");
+
+  const subs = _existingSubrouters();
+  parentSel.innerHTML = `<option value="">Raíz (Nivel 1 — directo del Root Router)</option>`
+    + subs.map(s => `<option value="${esc(s)}">Sub-router: ${esc(s)}</option>`).join("")
+    + `<option value="__custom__">+ Crear nuevo sub-router padre...</option>`;
+
+  // Populate sub-router children checkboxes
+  const chBox = document.getElementById("mb-subrouter-children");
+  const bNames = Object.keys(branches);
+  chBox.innerHTML = bNames.length ? bNames.map(b => `
+    <label class="checkbox-row" style="background:var(--bg);border:1px solid var(--border);padding:5px 9px;border-radius:5px;font-size:12px;">
+      <input type="checkbox" class="mb-sub-cb" value="${esc(b)}" /> <span class="mono">${esc(b)}</span>
+    </label>
+  `).join("") : `<span style="font-size:12px;color:var(--muted);">Aún no hay ramas creadas. Primero creá 2 ramas hoja y luego agrupalas.</span>`;
+
+  if (editName && branches[editName]) {
+    titleEl.textContent = `Editar rama '${editName}'`;
+    typeGrid.style.display = "none";
+    delBtn.style.display = "inline-flex";
+    setModalBranchType("leaf");
+    nameInput.value = editName;
+    nameInput.readOnly = true;
+    descInput.value = branches[editName].description || "";
+    const curP = String(branches[editName].parent || "").trim();
+    if (curP && subs.includes(curP)) {
+      parentSel.value = curP;
+      customWrap.style.display = "none";
+    } else if (curP) {
+      parentSel.value = "__custom__";
+      customInp.value = curP;
+      customWrap.style.display = "block";
+    } else {
+      parentSel.value = "";
+      customWrap.style.display = "none";
+    }
+  } else {
+    titleEl.textContent = mode === "subrouter" ? "Nuevo Sub-router (Agrupador)" : "Nueva Rama / Sub-router";
+    typeGrid.style.display = "grid";
+    delBtn.style.display = "none";
+    nameInput.readOnly = false;
+    nameInput.value = "";
+    descInput.value = "";
+    parentSel.value = "";
+    customInp.value = "";
+    customWrap.style.display = "none";
+    setModalBranchType(mode);
+  }
+  updateBranchModalPreview();
+  document.getElementById("modal-branch").classList.add("open");
+  setTimeout(() => nameInput.focus(), 50);
+}
+
+function submitBranchModal() {
+  const clean = (document.getElementById("mb-name").value || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  if (!clean) { showToast("Ingresá un nombre válido (ej. audio, workspace).", "err"); return; }
+  if (!state.treeSpec.branches) state.treeSpec.branches = {};
+
+  if (state._mbType === "subrouter") {
+    const picked = Array.from(document.querySelectorAll(".mb-sub-cb:checked")).map(cb => cb.value);
+    if (!picked.length) {
+      showToast("Tildá al menos 1 rama existente para meter dentro del sub-router (o creá una rama hoja y asignale este padre).", "err");
+      return;
+    }
+    picked.forEach(b => {
+      if (state.treeSpec.branches[b]) state.treeSpec.branches[b].parent = clean;
+    });
+    closeModal("modal-branch");
+    renderTreeSvg(); renderCrud(); renderWizardFooter();
+    showToast(`Sub-router '${clean}' creado con ${picked.length} rama(s). Tocá Guardar para persistir.`, "ok");
+    return;
+  }
+
+  const sel = document.getElementById("mb-parent-sel").value;
+  const parent = (sel === "__custom__" ? document.getElementById("mb-parent-custom").value : sel).trim().replace(/^\/+|\/+$/g, "");
+  const desc = (document.getElementById("mb-desc").value || "").trim() || `${clean} tools`;
+
+  if (state._mbEdit && state.treeSpec.branches[state._mbEdit]) {
+    state.treeSpec.branches[state._mbEdit].parent = parent;
+    state.treeSpec.branches[state._mbEdit].description = desc;
+    state.selBranch = state._mbEdit;
+  } else {
+    if (!state.treeSpec.branches[clean]) {
+      state.treeSpec.branches[clean] = { parent, description: desc, tools: [] };
+    } else {
+      state.treeSpec.branches[clean].parent = parent;
+      state.treeSpec.branches[clean].description = desc;
+    }
+    state.selBranch = clean;
+    state.selTool = null;
+  }
+  closeModal("modal-branch");
+  renderTreeSvg(); renderCrud(); renderWizardFooter();
+  showToast(`Rama '${clean}' lista. Tocá Guardar cuando termines.`, "ok");
+}
+
+function deleteBranchFromModal() {
+  const b = state._mbEdit;
+  if (!b || !state.treeSpec.branches[b]) return;
+  const tools = state.treeSpec.branches[b].tools || [];
+  delete state.treeSpec.branches[b];
+  state.toolsSchema = state.toolsSchema.filter(x => !(x.function && tools.includes(x.function.name)));
+  const rest = Object.keys(state.treeSpec.branches);
+  state.selBranch = rest[0] || null;
+  state.selTool = null;
+  closeModal("modal-branch");
+  renderTreeSvg(); renderCrud(); renderWizardFooter();
+  showToast(`Rama '${b}' eliminada.`, "ok");
+}
+
+function openToolModal() {
+  const bNames = Object.keys((state.treeSpec && state.treeSpec.branches) || {});
+  if (!bNames.length) { showToast("Primero creá una rama (botón + Rama) o usá ✨ Asistente.", "err"); openBranchModal(null, "leaf"); return; }
+  const sel = document.getElementById("mt-branch");
+  sel.innerHTML = bNames.map(b => `<option value="${esc(b)}" ${b === state.selBranch ? "selected" : ""}>${esc(b)}</option>`).join("");
+  document.getElementById("mt-name").value = "";
+  document.getElementById("mt-desc").value = "";
+  document.getElementById("mt-param-name").value = "";
+  document.getElementById("mt-param-type").value = "string";
+  document.getElementById("mt-param-desc").value = "";
+  document.getElementById("modal-tool").classList.add("open");
+  setTimeout(() => document.getElementById("mt-name").focus(), 50);
+}
+
+function submitToolModal() {
+  const branch = document.getElementById("mt-branch").value;
+  const clean = (document.getElementById("mt-name").value || "").trim().replace(/[^a-zA-Z0-9_]/g, "_");
+  if (!clean) { showToast("Ingresá el nombre de la tool (ej. set_volume).", "err"); return; }
+  const desc = (document.getElementById("mt-desc").value || "").trim() || `Execute ${clean}.`;
+  const pName = (document.getElementById("mt-param-name").value || "").trim().replace(/[^a-zA-Z0-9_]/g, "_");
+  const pType = document.getElementById("mt-param-type").value || "string";
+  const pDesc = (document.getElementById("mt-param-desc").value || "").trim();
+
+  const br = state.treeSpec.branches[branch];
   if (!br.tools.includes(clean)) br.tools.push(clean);
+  const props = {};
+  const req = [];
+  if (pName) {
+    props[pName] = { type: pType, description: pDesc || pName };
+    req.push(pName);
+  }
   if (!state.toolsSchema.some(x => x.function && x.function.name === clean)) {
     state.toolsSchema.push({
       type: "function",
-      function: {
-        name: clean,
-        description: `Execute ${clean}.`,
-        parameters: { type: "object", properties: { target: { type: "string", description: "Target item." } }, required: ["target"] }
-      }
+      function: { name: clean, description: desc, parameters: { type: "object", properties: props, required: req } }
     });
   }
+  state.selBranch = branch;
   state.selTool = clean;
-  renderTreeSvg();
-  renderCrud();
-  renderWizardFooter();
+  closeModal("modal-tool");
+  renderTreeSvg(); renderCrud(); renderWizardFooter();
+  showToast(`Tool '${clean}' agregada a '${branch}'.`, "ok");
 }
+
+function addBranch() { openBranchModal(null, "leaf"); }
+function addTool() { openToolModal(); }
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { closeModal("modal-branch"); closeModal("modal-tool"); }
+});
 
 function deleteSelectedTool() {
   if (!state.selBranch || !state.selTool) return;
