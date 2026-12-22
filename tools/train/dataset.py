@@ -104,16 +104,13 @@ def normalize_kind(raw: Optional[str], completion: str = "") -> str:
     return "other"
 
 
-DEFAULT_SHORT_SYSTEM = (
-    "Sos un asistente de control y consulta en vivo. "
-    "Usá <tool_call> cuando corresponda ejecutar una acción y respondé breve y claro si es consulta."
-)
+DEFAULT_SHORT_SYSTEM = ""
 
 
 def strip_tools_from_prompt(prompt: str, short_system: str = DEFAULT_SHORT_SYSTEM) -> str:
-    """Reemplaza el bloque system gigante (con <tools>...</tools>) por un system prompt
-    corto para hornear las herramientas directamente en los pesos del LoRA (bake-tools),
-    bajando el prefijo de ~11.7k tokens a ~35 tokens."""
+    """Elimina el bloque system gigante (con <tools>...</tools>) para hornear las herramientas
+    directamente en los pesos del LoRA (bake-tools). Si short_system está vacío (default),
+    no inyecta ningún system prompt por defecto."""
     sys_start = f"{CHATML_IM_START}system\n"
     if prompt.startswith(sys_start):
         end = prompt.find(CHATML_IM_END)
@@ -121,7 +118,10 @@ def strip_tools_from_prompt(prompt: str, short_system: str = DEFAULT_SHORT_SYSTE
             rest = prompt[end + len(CHATML_IM_END) :]
             if rest.startswith("\n"):
                 rest = rest[1:]
-            return f"{sys_start}{short_system.strip()}{CHATML_IM_END}\n{rest}"
+            ss = short_system.strip()
+            if ss:
+                return f"{sys_start}{ss}{CHATML_IM_END}\n{rest}"
+            return rest
     # Fallback si no tiene bloque system ChatML pero sí <tools>...</tools>
     i0 = prompt.find("<tools>")
     i1 = prompt.find("</tools>")

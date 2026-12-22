@@ -1,12 +1,17 @@
 # Build & CMake
 build/
 build-vulkan/
+build-cpu/
+build-metal/
 dist/
 *.o
 *.a
 *.so
+*.dylib
 *.cubin
 *.ptx
+*.air
+*.metallib
 test_format_parity_bin
 
 # Python
@@ -18,13 +23,16 @@ __pycache__/
 
 # Model artifacts & large binaries
 *.bacodi
+*.bacodi.mtp
+*.bacodi.prefix.txt
 *.codi
 *.bin
 *.npy
+*.pt
 *.safetensors
+*.log
 
 # IDE / OS
 .vscode/
 .idea/
 .DS_Store
-build-cpu/

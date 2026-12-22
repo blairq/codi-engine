@@ -41,7 +41,35 @@ make bench CPU_THREADS=16 CUDA_DEV=0
 
 ---
 
-## Exportar un modelo Hugging Face + LoRA a `.bacodi`
+## Entrenamiento genérico (`tools/train/`) — Tool Calling, Prosa y CODI
+
+El repo incluye un pipeline **100 % agnóstico del dominio** (sin ningún system prompt ni herramientas hardcodeadas) para entrenar adaptadores LoRA en cualquier idioma, tanto en **SFT estándar** como en **CODI real (`K` pasos de estado interno latente continuo con BPTT)**, y exportar directamente a `.bacodi`:
+
+```bash
+# 1. Inspeccionar corpus JSONL (formato prompt/completion o OpenAI messages)
+python3 tools/train/codi_train.py inspect --data /ruta/al/corpus --prefer-codi
+
+# 2. Pipeline completo: inspect -> train (CODI K pasos) -> export (.bacodi w4 + e8)
+python3 tools/train/codi_train.py all \
+  --config tools/train/example_config.json \
+  --data /ruta/al/corpus --output /ruta/salida --codi-steps 4 --bake-tools --fsdp
+```
+
+- **`--bake-tools` (activo por defecto):** elimina definiciones gigantes de `<tools>` del prompt para hornear las herramientas en los pesos del LoRA (baja el prefijo de `11.747` tokens a `0` / lo que pase el usuario, sin inyectar ningún system prompt propio).
+- **Barrido real de `K` (pasos CODI) en `v10-codi-es-w4lm8g32.bacodi` (`30` tool calls + `10` charlas en RTX 3090):**
+
+| `K` | `FnName` | `FnExact` | `Prosa OK` | `TTFT` *(935 tok)* | `Total` |
+|---:|---:|---:|---:|---:|---:|
+| `K = 0` | `28/30` (`93,3%`) | `24/30` (`80,0%`) | `10/10` | `1.757 ms` | `1.946 ms` |
+| **`K = 1`** | **`29/30` (`96,7%`)** | **`25/30` (`83,3%`)** | `0/10`\* | `1.774 ms` | `1.955 ms` |
+| `K = 2` | `29/30` (`96,7%`) | `25/30` (`83,3%`) | `0/10`\* | `1.783 ms` | `1.965 ms` |
+| `K = 4` | `29/30` (`96,7%`) | `25/30` (`83,3%`) | `0/10`\* | `1.796 ms` | `1.978 ms` |
+
+*\*En `v10-codi-es`, las charlas tenían `0/4082` trazas `<think>` y el Alumno solo corría `K` pasos cuando había `<think>`. Ya corregido en `tools/train/trainer_codi.py` para futuras corridas.*
+
+---
+
+## Exportar manualmente un modelo Hugging Face + LoRA a `.bacodi`
 
 ```bash
 # Perfil w4_lm8_g32 (~2,26 GB, máxima precisión: FnExact 96,7% / 98,15%)
