@@ -62,6 +62,7 @@ class PrepareBaseConfig:
     vocab_max: int = 49152
     codi_steps: int = 4
     data_path: Optional[str] = None
+    vocab_corpus: Optional[str] = None
     no_prefix_snapshot: bool = True
     n_calib: int = 12
     rotate_hadamard: bool = True
@@ -95,11 +96,14 @@ def _build_general_active_vocab(
       5. Any tokens present in optional `extra_examples`.
       6. Lowest-ID BPE merges (highest frequency in BPE training) up to `vocab_max`.
     """
-    full_vocab = int(getattr(tokenizer, "vocab_size", 0) or len(tokenizer))
+    full_vocab = max(int(getattr(tokenizer, "vocab_size", 0) or 0), len(tokenizer))
     target_v = min(int(vocab_max), full_vocab) if full_vocab > 0 else int(vocab_max)
 
     must_have: set[int] = set(range(min(256, target_v)))
     for tid in getattr(tokenizer, "all_special_ids", []) or []:
+        if tid is not None and 0 <= int(tid) < full_vocab:
+            must_have.add(int(tid))
+    for tid in (getattr(tokenizer, "added_tokens_decoder", {}) or {}).keys():
         if tid is not None and 0 <= int(tid) < full_vocab:
             must_have.add(int(tid))
 
@@ -241,9 +245,10 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model)
 
     extra_examples: list[CorpusExample] = []
-    if cfg.data_path:
+    vocab_src = cfg.vocab_corpus or cfg.data_path
+    if vocab_src:
         tr_ex, va_ex, _, _ = load_splits(
-            cfg.data_path,
+            vocab_src,
             prefer_codi=(cfg.codi_steps > 0),
             tokenizer=tokenizer,
             use_chat_template=cfg.use_chat_template,
