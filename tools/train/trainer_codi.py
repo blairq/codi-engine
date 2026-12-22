@@ -124,10 +124,31 @@ def _patch_hybrid_gdn() -> None:
     if getattr(q.Qwen3_5GatedDeltaNet, "_codi_prefix_patched", False):
         return
     import inspect
-    if "cache" in inspect.signature(q.Qwen3_5GatedDeltaNet.forward).parameters:
+    orig_fwd = q.Qwen3_5GatedDeltaNet.forward
+    if "cache" in inspect.signature(orig_fwd).parameters:
+        def forward_native_oop(self, hidden_states, cache=None, attention_mask=None, **kwargs):
+            if cache is not None and torch.is_grad_enabled() and hasattr(cache, "get_recurrent_state"):
+                orig_get_rec = cache.get_recurrent_state
+                orig_get_conv = getattr(cache, "get_conv_state", None)
+                def _safe_get_rec(layer_idx, state_idx=0):
+                    t = orig_get_rec(layer_idx, state_idx=state_idx)
+                    return t.clone() if t is not None else None
+                cache.get_recurrent_state = _safe_get_rec
+                if orig_get_conv is not None:
+                    def _safe_get_conv(layer_idx, state_idx=0):
+                        t = orig_get_conv(layer_idx, state_idx=state_idx)
+                        return t.clone() if t is not None else None
+                    cache.get_conv_state = _safe_get_conv
+                try:
+                    return orig_fwd(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+                finally:
+                    cache.get_recurrent_state = orig_get_rec
+                    if orig_get_conv is not None:
+                        cache.get_conv_state = orig_get_conv
+            return orig_fwd(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        q.Qwen3_5GatedDeltaNet.forward = forward_native_oop
         q.Qwen3_5GatedDeltaNet._codi_prefix_patched = True
         return
-    orig_fwd = q.Qwen3_5GatedDeltaNet.forward
 
     def forward(self, hidden_states, cache_params=None, attention_mask=None):
         B, L, _ = hidden_states.shape

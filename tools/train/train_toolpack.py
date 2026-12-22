@@ -1094,11 +1094,43 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
 
         import inspect
         _gdn_native_cache = "cache" in inspect.signature(Qwen3_5GatedDeltaNet.forward).parameters
+        _orig_gdn_fwd = Qwen3_5GatedDeltaNet.forward
+
+        def _gdn_forward_native_oop(
+            self: Any,
+            hidden_states: torch.Tensor,
+            cache: Any = None,
+            attention_mask: Any = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            if cache is not None and torch.is_grad_enabled() and hasattr(cache, "get_recurrent_state"):
+                orig_get_rec = cache.get_recurrent_state
+                orig_get_conv = getattr(cache, "get_conv_state", None)
+                def _safe_get_rec(layer_idx: int, state_idx: int = 0) -> Any:
+                    t = orig_get_rec(layer_idx, state_idx=state_idx)
+                    return t.clone() if t is not None else None
+                cache.get_recurrent_state = _safe_get_rec
+                if orig_get_conv is not None:
+                    def _safe_get_conv(layer_idx: int, state_idx: int = 0) -> Any:
+                        t = orig_get_conv(layer_idx, state_idx=state_idx)
+                        return t.clone() if t is not None else None
+                    cache.get_conv_state = _safe_get_conv
+                try:
+                    return _orig_gdn_fwd(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+                finally:
+                    cache.get_recurrent_state = orig_get_rec
+                    if orig_get_conv is not None:
+                        cache.get_conv_state = orig_get_conv
+            return _orig_gdn_fwd(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+
         for _mod in model.modules():
             if hasattr(_mod, "recurrent_gated_delta_rule"):
                 _mod.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
-            if isinstance(_mod, Qwen3_5GatedDeltaNet) and not _gdn_native_cache:
-                _mod.forward = types.MethodType(_gdn_forward_with_cached_continuation, _mod)
+            if isinstance(_mod, Qwen3_5GatedDeltaNet):
+                _mod.forward = types.MethodType(
+                    _gdn_forward_native_oop if _gdn_native_cache else _gdn_forward_with_cached_continuation,
+                    _mod,
+                )
     except Exception:
         pass
 
