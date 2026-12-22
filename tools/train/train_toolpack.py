@@ -972,6 +972,15 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         bias="none",
         task_type="CAUSAL_LM",
     )
+    # Patch GDN recurrent rule for autograd backward (fla fused_recurrent has no backward)
+    try:
+        from transformers.models.qwen3_5.modeling_qwen3_5 import torch_recurrent_gated_delta_rule
+        for _mod in model.modules():
+            if hasattr(_mod, "recurrent_gated_delta_rule"):
+                _mod.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
+    except Exception:
+        pass
+
     peft_model = get_peft_model(model, lora_cfg)
     peft_model.train()
 
@@ -1078,7 +1087,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     # ------------------------------------------------------------------
     # Phase 4: calibrar_router
     # ------------------------------------------------------------------
-    _tp('fase=calibrar_router tope=120 detalle="Calibrating branch router in z_{K-1} space"')
+    _tp('fase=calibrar_router detalle="Calibrating branch router in z_{K-1} space"')
     _tp('hecho=0 total=2 unidad=pasos detalle="Fitting prototype & linear probe"')
 
     r_res = fit_binary_branch_router(z_pos, z_neg)
@@ -1120,7 +1129,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             b_w = lin.lora_B["default"].weight.detach().cpu().to(torch.float64).numpy()
             lora_pairs.append((layer_idx, tid, lin, a_w, b_w))
 
-    _tp(f'fase=rotar_exportar tope=300 detalle="Rotating {len(lora_pairs)} LoRA pairs in FP64 & writing .toolpack"')
+    _tp(f'fase=rotar_exportar detalle="Rotating {len(lora_pairs)} LoRA pairs in FP64 & writing .toolpack"')
     _tp(f'hecho=0 total={max(1, len(lora_pairs))} unidad=tensores detalle="Starting FP64 Hadamard rotation"')
 
     trie_json = build_branch_trie_json(
@@ -1320,7 +1329,7 @@ def train_router(cfg: RouterTrainConfig) -> dict[str, Any]:
     latents_np = {k: np.stack(v, axis=0) for k, v in latents_by_label.items()}
 
     # Phase 3: Fit joint classifier per level & update Section 1B in-place
-    _tp(f'fase=calibrar_actualizar tope=120 detalle="Fitting joint router & updating {len(pack_paths)} pack(s)"')
+    _tp(f'fase=calibrar_actualizar detalle="Fitting joint router & updating {len(pack_paths)} pack(s)"')
     report: dict[str, Any] = {}
     updated = 0
 
