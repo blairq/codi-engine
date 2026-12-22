@@ -1426,6 +1426,50 @@ class StudioApp:
         report = self._read_json(out_json) or {}
         job.finish(rc, {"eval_report": report})
 
+    @staticmethod
+    def _bump_patch_version(ver: str) -> str:
+        m = re.match(r"^(v?)(\d+)\.(\d+)\.(\d+)(.*)$", (ver or "").strip())
+        if not m:
+            return "v1.0.1"
+        prefix, maj, min_, pat, suffix = m.groups()
+        return f"{prefix or 'v'}{maj}.{min_}.{int(pat) + 1}{suffix}"
+
+    def _resolve_next_version(self, requested: str, repo_id: str, token: str = "") -> str:
+        """Fetch existing remote codi-manifest.json (if any) and auto-bump version if already released."""
+        rel_dir = self.workdir / "release"
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        local_mf_path = rel_dir / "codi-manifest.json"
+
+        # Pull remote codi-manifest.json when local copy is missing or belongs to another repo
+        local_mf = self._read_json(local_mf_path) or {}
+        if repo_id and "/" in repo_id and (not local_mf or local_mf.get("repo_id") != repo_id):
+            try:
+                from huggingface_hub import hf_hub_download  # type: ignore
+
+                dl = hf_hub_download(
+                    repo_id=repo_id,
+                    filename="codi-manifest.json",
+                    token=token or None,
+                )
+                shutil.copy2(dl, local_mf_path)
+                local_mf = self._read_json(local_mf_path) or {}
+            except Exception:
+                pass
+
+        existing_versions = {
+            str(r.get("version") or "").strip()
+            for r in (local_mf.get("releases") or [])
+            if isinstance(r, dict)
+        }
+        cur = (requested or "").strip()
+        if not cur or cur.lower() == "auto":
+            cur = str(local_mf.get("latest_release") or "v1.0.0").strip()
+            if cur in existing_versions:
+                cur = self._bump_patch_version(cur)
+        while cur in existing_versions:
+            cur = self._bump_patch_version(cur)
+        return cur
+
     def _job_manifest(self, job: Job, params: dict[str, Any]) -> None:
         bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
         if not bacodi:
@@ -1434,7 +1478,11 @@ class StudioApp:
             return
 
         repo_id = str(params.get("repo_id") or self.load_state().get("repo_id") or "org/my-codi-tooltree").strip()
-        version = str(params.get("version") or self.load_state().get("version") or "v1.0.0").strip()
+        token = str(params.get("token") or "").strip()
+        req_ver = str(params.get("version") or self.load_state().get("version") or "v1.0.0").strip()
+        version = self._resolve_next_version(req_ver, repo_id, token=token)
+        if version != req_ver:
+            job.emit({"type": "log", "line": f"[studio] Version {req_ver!r} already in codi-manifest.json -> auto-bumped to {version}"})
         base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
         language = str(params.get("language") or "en").strip()
         description = str(params.get("description") or "Modular codi-engine Tool Tree bundle").strip()
@@ -1473,27 +1521,32 @@ class StudioApp:
         manifest_json = self._read_json(self.workdir / "release" / "codi-manifest.json")
         readme_path = self.workdir / "release" / "README.md"
         readme_md = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
-        job.finish(rc, {"manifest": manifest_json, "readme": readme_md})
+        job.finish(rc, {"manifest": manifest_json, "readme": readme_md, "version": version})
 
     def _job_publish_hf(self, job: Job, params: dict[str, Any]) -> None:
         repo_id = str(params.get("repo_id") or self.load_state().get("repo_id") or "").strip()
-        version = str(params.get("version") or self.load_state().get("version") or "v1.0.0").strip()
         token = str(params.get("token") or "").strip()
+        req_ver = str(params.get("version") or self.load_state().get("version") or "v1.0.0").strip()
         private = bool(params.get("private", True))
         tag_toolpacks = bool(params.get("tag_toolpacks", True))
         dry_run = bool(params.get("dry_run", False))
-        commit_message = str(params.get("commit_message") or f"Release {version}: codi-engine Tool Tree").strip()
 
         if not repo_id:
             job.emit({"type": "log", "line": "[studio] Missing Hugging Face repo_id (e.g. org/my-codi-model)."})
             job.finish(1, {"error": "Missing repo_id"})
             return
 
+        version = self._resolve_next_version(req_ver, repo_id, token=token)
+        if version != req_ver:
+            job.emit({"type": "log", "line": f"[studio] Version {req_ver!r} already released -> auto-bumped to {version}"})
+        commit_message = str(params.get("commit_message") or f"Release {version}: codi-engine Tool Tree").strip()
+
         # Save edited README if provided before publishing
         custom_readme = params.get("readme")
         if isinstance(custom_readme, str) and custom_readme.strip():
             (self.workdir / "release" / "README.md").write_text(custom_readme, encoding="utf-8")
 
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
         cmd = [
             self.python_exe,
             "-u",
@@ -1510,12 +1563,18 @@ class StudioApp:
             "--private" if private else "--no-private",
             "--tag-toolpacks" if tag_toolpacks else "--no-tag-toolpacks",
         ]
+        if bacodi and Path(bacodi).is_file():
+            cmd.extend(["--bacodi", bacodi, "--toolpacks", str(self.workdir / "toolpacks"), "--stage-files"])
+            if list((self.workdir / "routers").glob("*.codirouter")):
+                cmd.extend(["--routers", str(self.workdir / "routers")])
         if dry_run:
             cmd.append("--dry-run")
 
         # Pass HF token strictly via environment variable; never log it
         env_extra = {"HF_TOKEN": token} if token else None
         rc = self._run_subprocess(job, cmd, env_extra=env_extra)
+        if rc == 0 and not dry_run:
+            self.save_state({"repo_id": repo_id, "version": self._bump_patch_version(version)})
         job.finish(rc, {"repo_id": repo_id, "version": version, "dry_run": dry_run})
 
 
