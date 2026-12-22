@@ -63,6 +63,7 @@ public:
     void close();
 
     bool is_open() const noexcept { return base_ != nullptr; }
+    const uint8_t* base_ptr() const noexcept { return base_; }
     uint64_t file_size() const noexcept { return file_size_; }
     const fmt::FileHeader& header() const noexcept { return header_; }
     const ModelManifest& manifest() const noexcept { return manifest_; }
