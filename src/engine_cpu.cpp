@@ -2691,6 +2691,7 @@ struct CpuEngine {
     std::vector<float> slot_last_top_conf;
     std::vector<float> slot_last_prose_score;
     codi::tp::RouterConfigInternal router_cfg{};
+    codi::tp::MlpRouterTree mlp_router{};
 
     bool bind_tensor(const std::string& name, CpuTensor& out, std::string* err_out) {
         const auto* te = file.find_tensor(name);
@@ -5234,7 +5235,9 @@ struct CpuEngine {
             cands.push_back(std::move(c));
         }
 
-        auto res = codi::tp::evaluate_tool_tree_router(slot_x_res[slot_id].data(), D, cands, router_cfg, max_k);
+        auto res = mlp_router.has_root()
+            ? mlp_router.evaluate(slot_x_res[slot_id].data(), D, cands, router_cfg, max_k)
+            : codi::tp::evaluate_tool_tree_router(slot_x_res[slot_id].data(), D, cands, router_cfg, max_k);
         slot_last_top_conf[slot_id] = res.top_confidence;
         slot_last_prose_score[slot_id] = res.prose_score;
         *out_n_selected = res.n_selected;
@@ -5293,6 +5296,15 @@ struct CpuEngine {
         out_cfg->max_active_packs = router_cfg.max_active_packs;
         out_cfg->commit_steps = router_cfg.commit_steps;
         return true;
+    }
+
+    bool load_router(const char* path, std::string* err_out = nullptr) {
+        if (!path || path[0] == '\0') {
+            mlp_router.clear();
+            return true;
+        }
+        const uint32_t sign_seed = file.has_hadamard() ? file.hadamard().meta.sign_seed : 0u;
+        return mlp_router.load_node(path, file.manifest().hidden_size, is_rotated, sign_seed, err_out);
     }
 
     size_t get_toolpack_trie_json(uint32_t pack_id, char* out_buf, size_t buf_cap) const {
@@ -6206,6 +6218,22 @@ size_t codi_engine_get_toolpack_trie_json(codi_engine_t* eng,
                                           size_t buf_cap) {
     if (!eng || pack_id == 0) return 0;
     return eng->eng->get_toolpack_trie_json(pack_id, out_buf, buf_cap);
+}
+
+int codi_engine_load_router(codi_engine_t* eng,
+                            const char* router_path,
+                            char* err_buf,
+                            size_t err_cap) {
+    if (!eng) {
+        codi::cpu::copy_err("eng is null", err_buf, err_cap);
+        return -1;
+    }
+    std::string err;
+    if (!eng->eng->load_router(router_path, &err)) {
+        codi::cpu::copy_err(err, err_buf, err_cap);
+        return -1;
+    }
+    return 0;
 }
 
 int codi_cpu_set_threads(codi_engine_t* eng, int32_t num_threads) {

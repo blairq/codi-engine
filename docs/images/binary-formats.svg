@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 610" width="1180" height="610" role="img" aria-label="Anatomía binaria de los formatos .bacodi, .toolpack (CODITP01) y .codirouter (CODIRT01)">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1C"/>
+      <stop offset="100%" stop-color="#11192E"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .t { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 700; fill: #F8FAFC; }
+    .s { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 500; fill: #94A3B8; }
+    .b { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 700; }
+    .m { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #CBD5E1; }
+  </style>
+
+  <rect x="0" y="0" width="1180" height="610" rx="18" fill="url(#bg2)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <text x="32" y="38" class="t" font-size="20">Anatomía Binaria: .bacodi · .toolpack (CODITP01) · .codirouter (CODIRT01)</text>
+  <text x="32" y="59" class="s" font-size="12.5">Little-endian POD verificado con static_assert · Secciones alineadas a 16 KB (mmap zero-copy Linux + Metal Apple Silicon) · Tensores a 256 B</text>
+
+  <!-- ==================== ROW 1: .bacodi ==================== -->
+  <rect x="28" y="80" width="1124" height="172" rx="14" fill="#0D1628" stroke="#38BDF8" stroke-width="1.4"/>
+  <text x="46" y="106" class="b" font-size="13.5" fill="#38BDF8">1. MODELO BASE CONGELADO — .bacodi (Magic "CODI" v1 · 1,55–2,26 GB · 16 KB page align)</text>
+  <text x="1134" y="106" text-anchor="end" class="m" font-size="11" fill="#7DD3FC">include/codi/format.hpp</text>
+
+  <!-- SHA-256 bracket over Sec 0..3 -->
+  <path d="M 48 126 L 48 119 L 642 119 L 642 126" fill="none" stroke="#34D399" stroke-width="1.4"/>
+  <text x="345" y="116" text-anchor="middle" class="b" font-size="9.5" fill="#34D399">SHA-256 header_and_dir_sha256 [0 .. weights_off)</text>
+
+  <!-- Blocks for .bacodi -->
+  <!-- P0 -->
+  <rect x="46" y="132" width="118" height="98" rx="8" fill="#13294B" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="105" y="151" text-anchor="middle" class="b" font-size="10.5" fill="#7DD3FC">Página 0</text>
+  <text x="105" y="168" text-anchor="middle" class="m" font-size="9.5">FileHeader</text>
+  <text x="105" y="183" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">256 B + pad</text>
+  <text x="105" y="198" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">flags · offsets</text>
+  <text x="105" y="218" text-anchor="middle" class="b" font-size="9" fill="#38BDF8">0x00000</text>
+
+  <!-- 1A + 1B -->
+  <rect x="172" y="132" width="144" height="98" rx="8" fill="#14233C" stroke="#60A5FA" stroke-width="1.1"/>
+  <text x="244" y="151" text-anchor="middle" class="b" font-size="10.5" fill="#93C5FD">Sec 1A + 1B</text>
+  <text x="244" y="168" text-anchor="middle" class="m" font-size="9.5">Manifest JSON</text>
+  <text x="244" y="183" text-anchor="middle" class="m" font-size="9.5">TensorEntry[N]</text>
+  <text x="244" y="198" text-anchor="middle" class="m" font-size="9" fill="#94A3B8">128 B/u · XXH3-64</text>
+  <text x="244" y="218" text-anchor="middle" class="b" font-size="9" fill="#60A5FA">align 16 KB</text>
+
+  <!-- 2 Hadamard -->
+  <rect x="324" y="132" width="154" height="98" rx="8" fill="#18223D" stroke="#818CF8" stroke-width="1.1"/>
+  <text x="401" y="151" text-anchor="middle" class="b" font-size="10.5" fill="#A5B4FC">Sec 2: Hadamard</text>
+  <text x="401" y="168" text-anchor="middle" class="m" font-size="9.5">HadamardCodiMeta</text>
+  <text x="401" y="183" text-anchor="middle" class="m" font-size="9.2" fill="#C7D2FE">Q_res = diag(s)(H20⊗H128)</text>
+  <text x="401" y="198" text-anchor="middle" class="m" font-size="9" fill="#94A3B8">signs · H20 · gamma_final</text>
+  <text x="401" y="218" text-anchor="middle" class="b" font-size="9" fill="#818CF8">H512 / H256 / H128</text>
+
+  <!-- 3 Vocab -->
+  <rect x="486" y="132" width="156" height="98" rx="8" fill="#132934" stroke="#2DD4BF" stroke-width="1.1"/>
+  <text x="564" y="151" text-anchor="middle" class="b" font-size="10.5" fill="#5EEAD4">Sec 3: Vocab Podado</text>
+  <text x="564" y="168" text-anchor="middle" class="m" font-size="9.5">BPE + act↔orig maps</text>
+  <text x="564" y="183" text-anchor="middle" class="m" font-size="9.2" fill="#99F6E4">32k–49k + 256 bytes</text>
+  <text x="564" y="198" text-anchor="middle" class="m" font-size="9" fill="#94A3B8">embed/lm_head INT8</text>
+  <text x="564" y="218" text-anchor="middle" class="b" font-size="9" fill="#2DD4BF">0 UNK · -1,19 GB</text>
+
+  <!-- 4 Weights -->
+  <rect x="650" y="132" width="174" height="98" rx="8" fill="#1D2234" stroke="#FBBF24" stroke-width="1.2"/>
+  <text x="737" y="151" text-anchor="middle" class="b" font-size="10.5" fill="#FCD34D">Sec 4: Pesos Base</text>
+  <text x="737" y="168" text-anchor="middle" class="m" font-size="9.5">W4_SYM_G32 (2,26 GB)</text>
+  <text x="737" y="183" text-anchor="middle" class="m" font-size="9.5">E8P 2-bit / W3 (1,55 GB)</text>
+  <text x="737" y="198" text-anchor="middle" class="m" font-size="9" fill="#94A3B8">RMSNorm absorbidas</text>
+  <text x="737" y="218" text-anchor="middle" class="b" font-size="9" fill="#FBBF24">tensores align 256 B</text>
+
+  <!-- 5 Snapshot -->
+  <rect x="832" y="132" width="166" height="98" rx="8" fill="#0F2922" stroke="#34D399" stroke-width="1.1"/>
+  <text x="915" y="151" text-anchor="middle" class="b" font-size="10.5" fill="#6EE7B7">Sec 5: Prefix Snap</text>
+  <text x="915" y="168" text-anchor="middle" class="m" font-size="9.5">24× GDN (FP32)</text>
+  <text x="915" y="183" text-anchor="middle" class="m" font-size="9.5">8× KV INT8 H256</text>
+  <text x="915" y="198" text-anchor="middle" class="m" font-size="9" fill="#94A3B8">Zero-Copy read-only</text>
+  <text x="915" y="218" text-anchor="middle" class="b" font-size="9" fill="#34D399">restore = 0,2 ms</text>
+
+  <!-- 6 Extras -->
+  <rect x="1006" y="132" width="130" height="98" rx="8" fill="#231932" stroke="#C084FC" stroke-width="1.1"/>
+  <text x="1071" y="151" text-anchor="middle" class="b" font-size="10.5" fill="#E9D5FF">Sec 6: Extras</text>
+  <text x="1071" y="168" text-anchor="middle" class="m" font-size="9.5">TrieNodeCSR (8 B)</text>
+  <text x="1071" y="183" text-anchor="middle" class="m" font-size="9.5">TrieEdgeCSR (8 B)</text>
+  <text x="1071" y="198" text-anchor="middle" class="m" font-size="9" fill="#94A3B8">opcional mmproj</text>
+  <text x="1071" y="218" text-anchor="middle" class="b" font-size="9" fill="#C084FC">align 16 KB</text>
+
+  <!-- ==================== ROW 2: .toolpack ==================== -->
+  <rect x="28" y="268" width="1124" height="176" rx="14" fill="#131026" stroke="#A78BFA" stroke-width="1.4"/>
+  <text x="46" y="294" class="b" font-size="13.5" fill="#C4B5FD">2. RAMA ENCHUFABLE EN CALIENTE — .toolpack (Magic "CODITP01" · 4,5–26,7 MiB · 16 KB align)</text>
+  <text x="1134" y="294" text-anchor="end" class="m" font-size="11" fill="#DDD6FE">include/codi/toolpack.hpp</text>
+
+  <!-- SHA-256 bracket over Sec 0..2 -->
+  <path d="M 48 314 L 48 307 L 690 307 L 690 314" fill="none" stroke="#34D399" stroke-width="1.4"/>
+  <text x="369" y="304" text-anchor="middle" class="b" font-size="9.5" fill="#34D399">SHA-256 header_and_dir_sha256 + base_fingerprint_sha256</text>
+
+  <!-- TP P0 -->
+  <rect x="46" y="320" width="136" height="104" rx="8" fill="#21163E" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="114" y="339" text-anchor="middle" class="b" font-size="10.5" fill="#DDD6FE">Página 0</text>
+  <text x="114" y="356" text-anchor="middle" class="m" font-size="9.4">CodiToolpackHeader</text>
+  <text x="114" y="371" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">256 B · rank · seed</text>
+  <text x="114" y="386" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">flags · base_fp</text>
+  <text x="114" y="410" text-anchor="middle" class="b" font-size="9" fill="#A78BFA">0x00000 (16 KB)</text>
+
+  <!-- TP 1A -->
+  <rect x="190" y="320" width="136" height="104" rx="8" fill="#1C1838" stroke="#818CF8" stroke-width="1.1"/>
+  <text x="258" y="339" text-anchor="middle" class="b" font-size="10.5" fill="#C7D2FE">Sec 1A: Meta</text>
+  <text x="258" y="356" text-anchor="middle" class="m" font-size="9.5">Metadata JSON</text>
+  <text x="258" y="371" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">rama · tools[]</text>
+  <text x="258" y="386" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">perfil · origen</text>
+  <text x="258" y="410" text-anchor="middle" class="b" font-size="9" fill="#818CF8">UTF-8 · 16 KB</text>
+
+  <!-- TP 1B Router -->
+  <rect x="334" y="320" width="186" height="104" rx="8" fill="#2A1D3D" stroke="#F59E0B" stroke-width="1.2"/>
+  <text x="427" y="339" text-anchor="middle" class="b" font-size="10.5" fill="#FDE68A">Sec 1B: Router Meta</text>
+  <text x="427" y="356" text-anchor="middle" class="m" font-size="9.4">RouterMeta (192 B)</text>
+  <text x="427" y="371" text-anchor="middle" class="m" font-size="9.2" fill="#FEF3C7">branch · parent · depth</text>
+  <text x="427" y="386" text-anchor="middle" class="m" font-size="9.2" fill="#FCD34D">prototype[D] + [w[D]] + [neg]</text>
+  <text x="427" y="410" text-anchor="middle" class="b" font-size="9" fill="#F59E0B">en espacio Q_res^T</text>
+
+  <!-- TP 2 Dir -->
+  <rect x="528" y="320" width="162" height="104" rx="8" fill="#1C1B36" stroke="#A78BFA" stroke-width="1.1"/>
+  <text x="609" y="339" text-anchor="middle" class="b" font-size="10.5" fill="#DDD6FE">Sec 2: Dir LoRA</text>
+  <text x="609" y="356" text-anchor="middle" class="m" font-size="9.4">LoraEntry[K] (64 B)</text>
+  <text x="609" y="371" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">disperso (layer, target)</text>
+  <text x="609" y="386" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">offsets + XXH3-64</text>
+  <text x="609" y="410" text-anchor="middle" class="b" font-size="9" fill="#A78BFA">12 target_ids</text>
+
+  <!-- TP 3 Weights -->
+  <rect x="698" y="320" width="234" height="104" rx="8" fill="#25153B" stroke="#E879F9" stroke-width="1.3"/>
+  <text x="815" y="339" text-anchor="middle" class="b" font-size="10.5" fill="#F5D0FE">Sec 3: LoRA FP16 Rotados</text>
+  <text x="815" y="356" text-anchor="middle" class="m" font-size="9.4">A_rot [r, in] · B_rot [out, r]</text>
+  <text x="815" y="371" text-anchor="middle" class="m" font-size="9.2" fill="#F0ABFC">Pre-rotados en FP64 (Q_res / H_blk)</text>
+  <text x="815" y="386" text-anchor="middle" class="m" font-size="9.2" fill="#E9D5FF">Balanceo norma c·A / c⁻¹·B (α/r plegado)</text>
+  <text x="815" y="410" text-anchor="middle" class="b" font-size="9" fill="#E879F9">tensores align 256 B</text>
+
+  <!-- TP 4 Trie -->
+  <rect x="940" y="320" width="196" height="104" rx="8" fill="#0F2922" stroke="#34D399" stroke-width="1.2"/>
+  <text x="1038" y="339" text-anchor="middle" class="b" font-size="10.5" fill="#6EE7B7">Sec 4: Trie Embebido</text>
+  <text x="1038" y="356" text-anchor="middle" class="m" font-size="9.4">TrieHeader (32 B)</text>
+  <text x="1038" y="371" text-anchor="middle" class="m" font-size="9.2" fill="#A7F3D0">CSR binario + JSON UTF-8</text>
+  <text x="1038" y="386" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">Constrained + Speculative</text>
+  <text x="1038" y="410" text-anchor="middle" class="b" font-size="9" fill="#34D399">unión Trie_i ∪ Trie_j</text>
+
+  <!-- ==================== ROW 3: .codirouter ==================== -->
+  <rect x="28" y="460" width="1124" height="126" rx="14" fill="#1C160C" stroke="#FBBF24" stroke-width="1.4"/>
+  <text x="46" y="486" class="b" font-size="13.5" fill="#FCD34D">3. ROUTER MLP JERÁRQUICO SIDECAR — .codirouter (Magic "CODIRT01" · ~2,5 MiB · 1 archivo por nodo padre)</text>
+  <text x="1134" y="486" text-anchor="end" class="m" font-size="11" fill="#FDE68A">MlpRouterTree (niveles 1..4)</text>
+
+  <!-- RT Header -->
+  <rect x="46" y="502" width="212" height="68" rx="8" fill="#2B2110" stroke="#FBBF24" stroke-width="1.2"/>
+  <text x="152" y="522" text-anchor="middle" class="b" font-size="10.5" fill="#FDE68A">CodiRouterHeader (64 B)</text>
+  <text x="152" y="539" text-anchor="middle" class="m" font-size="9.3">CODIRT01 · v1 · D · H · C</text>
+  <text x="152" y="555" text-anchor="middle" class="m" font-size="9.2" fill="#FCD34D">is_rotated · sign_seed · T</text>
+
+  <!-- RT Meta -->
+  <rect x="268" y="502" width="270" height="68" rx="8" fill="#261E11" stroke="#F59E0B" stroke-width="1.1"/>
+  <text x="403" y="522" text-anchor="middle" class="b" font-size="10.5" fill="#FDE68A">Metadata JSON UTF-8</text>
+  <text x="403" y="539" text-anchor="middle" class="m" font-size="9.2">{"parent": "", "classes": ["prose",</text>
+  <text x="403" y="555" text-anchor="middle" class="m" font-size="9.2" fill="#FCD34D">"audio", "video", "calendar", "devops"]}</text>
+
+  <!-- RT W1/b1 -->
+  <rect x="548" y="502" width="286" height="68" rx="8" fill="#251C12" stroke="#FB923C" stroke-width="1.1"/>
+  <text x="691" y="522" text-anchor="middle" class="b" font-size="10.5" fill="#FDBA74">Capa 1 FP32: h = SiLU(W1·x_unit + b1)</text>
+  <text x="691" y="539" text-anchor="middle" class="m" font-size="9.3">W1 [H × D] rotado Q_res^T · b1 [H]</text>
+  <text x="691" y="555" text-anchor="middle" class="m" font-size="9.2" fill="#94A3B8">H = 256..384 · x_unit = RMSNorm(z_{K-1})</text>
+
+  <!-- RT W2/b2 -->
+  <rect x="844" y="502" width="292" height="68" rx="8" fill="#2A1B14" stroke="#F472B6" stroke-width="1.1"/>
+  <text x="990" y="522" text-anchor="middle" class="b" font-size="10.5" fill="#F9A8D4">Capa 2 FP32: Softmax Enmascarado</text>
+  <text x="990" y="539" text-anchor="middle" class="m" font-size="9.3">W2 [C × H] · b2 [C] · temp T</text>
+  <text x="990" y="555" text-anchor="middle" class="m" font-size="9.2" fill="#6EE7B7">Solo evalúa ramas cargadas (Hot-Plug)</text>
+</svg>

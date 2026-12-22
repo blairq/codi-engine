@@ -51,7 +51,26 @@ class CodiHTTPServer(ThreadingHTTPServer):
         self.metrics = metrics
         self.api_key = api_key  # None => auth disabled
         self.created_ts = int(time.time())
+        self.toolpacks_dir: Path | None = None
+        self.known_toolpacks: dict[str, dict[str, Any]] = {}  # abs_path -> {name, path, file_bytes}
         super().__init__(server_address, CodiRequestHandler)
+
+    def register_toolpack_path(self, path: str | Path, branch_name: str | None = None) -> None:
+        p = Path(path).expanduser().resolve()
+        key = str(p)
+        size = p.stat().st_size if p.is_file() else 0
+        self.known_toolpacks[key] = {
+            "name": branch_name or p.stem,
+            "path": key,
+            "file_bytes": size,
+        }
+
+    def scan_toolpacks_dir(self) -> None:
+        if self.toolpacks_dir and self.toolpacks_dir.is_dir():
+            for p in sorted(self.toolpacks_dir.glob("*.toolpack")):
+                key = str(p.resolve())
+                if key not in self.known_toolpacks:
+                    self.register_toolpack_path(p)
 
 
 class CodiRequestHandler(BaseHTTPRequestHandler):
@@ -244,8 +263,46 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
         if route == "/v1/toolpacks":
             if not self._check_auth():
                 return
+            self.server.scan_toolpacks_dir()
             packs = self.server.runtime.list_toolpacks()
             rcfg = self.server.runtime.get_router_config()
+            loaded_by_name: dict[str, Any] = {}
+            loaded_by_path: dict[str, Any] = {}
+            for p in packs:
+                loaded_by_name[p.branch_name] = p
+                if getattr(p, "path", None):
+                    rp = str(Path(p.path).expanduser().resolve())
+                    loaded_by_path[rp] = p
+                    self.server.register_toolpack_path(rp, branch_name=p.branch_name)
+            catalog = []
+            seen_names: set[str] = set()
+            for kpath, meta in sorted(self.server.known_toolpacks.items(), key=lambda kv: kv[1]["name"]):
+                lp = loaded_by_path.get(kpath) or loaded_by_name.get(meta["name"])
+                seen_names.add(meta["name"])
+                catalog.append(
+                    {
+                        "name": lp.branch_name if lp else meta["name"],
+                        "path": kpath,
+                        "file_bytes": lp.file_bytes if lp else meta["file_bytes"],
+                        "loaded": lp is not None,
+                        "pack_id": lp.pack_id if lp else None,
+                        "lora_rank_max": lp.lora_rank_max if lp else 0,
+                        "parent_branch": lp.parent_branch if lp else "",
+                    }
+                )
+            for p in packs:
+                if p.branch_name not in seen_names:
+                    catalog.append(
+                        {
+                            "name": p.branch_name,
+                            "path": getattr(p, "path", "") or "",
+                            "file_bytes": p.file_bytes,
+                            "loaded": True,
+                            "pack_id": p.pack_id,
+                            "lora_rank_max": p.lora_rank_max,
+                            "parent_branch": p.parent_branch,
+                        }
+                    )
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -253,6 +310,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     "count": len(packs),
                     "router_config": rcfg.to_dict(),
                     "data": [p.to_dict() for p in packs],
+                    "catalog": catalog,
                 },
             )
             return
@@ -322,6 +380,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             info = self.server.runtime.load_toolpack(path.strip())
+            self.server.register_toolpack_path(path.strip(), branch_name=info.branch_name)
         except FileNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
             return
@@ -497,6 +556,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Path to .toolpack file to preload at startup (repeatable)",
     )
+    ap.add_argument(
+        "--toolpacks-dir",
+        default=None,
+        help="Directory of .toolpack files to expose as toggleable checkboxes in the Web UI",
+    )
+    ap.add_argument(
+        "--router",
+        default=None,
+        help="Optional CODIRT01 MLP router file (.codirouter) to load at startup",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -519,12 +588,24 @@ def main(argv: list[str] | None = None) -> int:
         toolpacks=args.toolpack,
         mock=args.mock,
     )
+    if args.router:
+        rp = Path(args.router).expanduser()
+        if rp.is_dir():
+            for rf in sorted(rp.glob("*.codirouter")):
+                runtime.load_router(rf)
+        else:
+            runtime.load_router(rp)
     metrics = PrometheusMetrics()
     scheduler = ContinuousBatchScheduler(runtime, metrics)
     scheduler.start()
 
     api_key = None if args.no_auth else args.api_key
     httpd = CodiHTTPServer((args.host, args.port), runtime, scheduler, metrics, api_key)
+    for tp_p in args.toolpack:
+        httpd.register_toolpack_path(tp_p)
+    if args.toolpacks_dir:
+        httpd.toolpacks_dir = Path(args.toolpacks_dir).expanduser().resolve()
+        httpd.scan_toolpacks_dir()
 
     def _shutdown(signum: int, _frame: Any) -> None:
         sys.stderr.write(f"\n[codi-server] Señal {signum} recibida, cerrando...\n")

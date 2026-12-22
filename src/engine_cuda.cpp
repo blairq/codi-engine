@@ -288,6 +288,7 @@ struct Engine::Impl {
     std::vector<float> slot_last_top_conf;
     std::vector<float> slot_last_prose_score;
     codi::tp::RouterConfigInternal router_cfg{};
+    codi::tp::MlpRouterTree mlp_router{};
     std::vector<HibernatedToolpack> hibernated_toolpacks;
 
     ~Impl() {
@@ -1417,6 +1418,9 @@ struct Engine::Impl {
 
     bool run_codi_batch(const uint32_t* slot_ids, size_t batch_size, uint32_t num_steps, uint32_t* out_first_tokens) {
         if (hibernated || !slot_ids || !out_first_tokens || batch_size == 0) return false;
+        if (batch_size == 1 && slot_ids[0] == 0) {
+            return run_codi_and_sample_graph(num_steps, &out_first_tokens[0]);
+        }
         for (size_t i = 0; i < batch_size; ++i) {
             if (slot_ids[i] >= max_slots) return false;
         }
@@ -2037,7 +2041,9 @@ struct Engine::Impl {
             cands.push_back(std::move(c));
         }
 
-        auto res = codi::tp::evaluate_tool_tree_router(h_x.data(), D, cands, router_cfg, max_k);
+        auto res = mlp_router.has_root()
+            ? mlp_router.evaluate(h_x.data(), D, cands, router_cfg, max_k)
+            : codi::tp::evaluate_tool_tree_router(h_x.data(), D, cands, router_cfg, max_k);
         slot_last_top_conf[slot_id] = res.top_confidence;
         slot_last_prose_score[slot_id] = res.prose_score;
         *out_n_selected = res.n_selected;
@@ -2101,6 +2107,15 @@ struct Engine::Impl {
         out_cfg->max_active_packs = router_cfg.max_active_packs;
         out_cfg->commit_steps = router_cfg.commit_steps;
         return true;
+    }
+
+    bool load_router(const char* path, std::string* err_out = nullptr) {
+        if (!path || path[0] == '\0') {
+            mlp_router.clear();
+            return true;
+        }
+        const uint32_t sign_seed = file.has_hadamard() ? file.hadamard().meta.sign_seed : 0u;
+        return mlp_router.load_node(path, file.manifest().hidden_size, is_rotated, sign_seed, err_out);
     }
 
     size_t get_toolpack_trie_json(uint32_t pack_id, char* out_buf, size_t buf_cap) const {
@@ -2391,6 +2406,7 @@ struct CapiBridge {
     static bool set_router_config(Engine& e, const codi_router_config_t* cfg);
     static bool get_router_config(Engine& e, codi_router_config_t* out_cfg);
     static size_t get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out_buf, size_t buf_cap);
+    static bool load_router(Engine& e, const char* path, std::string* err_out);
 };
 
 bool CapiBridge::run_codi_graph(Engine& e, uint32_t k, uint32_t* out_tok) {
@@ -2499,5 +2515,8 @@ bool CapiBridge::get_router_config(Engine& e, codi_router_config_t* out_cfg) {
 }
 size_t CapiBridge::get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out_buf, size_t buf_cap) {
     return e.impl_->get_toolpack_trie_json(pack_id, out_buf, buf_cap);
+}
+bool CapiBridge::load_router(Engine& e, const char* path, std::string* err_out) {
+    return e.impl_->load_router(path, err_out);
 }
 } // namespace codi

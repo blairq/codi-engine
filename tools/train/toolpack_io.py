@@ -1204,3 +1204,74 @@ def update_toolpack_router(
         fh.write(tail_bytes)
     tmp_path.replace(src_path)
     return new_h
+
+
+def write_codirouter(
+    out_path: str | Path,
+    *,
+    classes: Sequence[str],
+    w1: np.ndarray,
+    b1: np.ndarray,
+    w2: np.ndarray,
+    b2: np.ndarray,
+    parent_branch: str = "",
+    temperature: float = 1.0,
+    rotate_hadamard: bool = False,
+    signs: Optional[np.ndarray] = None,
+    h_outer: Optional[np.ndarray] = None,
+    sign_seed: int = 0,
+) -> Path:
+    """Exporta un router MLP de 2 capas en formato binario CODIRT01 (~2.5 MiB).
+
+    `parent_branch=""` es el router raíz (Nivel 1); cualquier otro nombre (ej. `"camaras"`)
+    registra un mini-router de sub-rama (Niveles 2..4) independiente del resto del árbol.
+    """
+    w1_arr = np.asarray(w1, dtype=np.float64)
+    b1_arr = np.asarray(b1, dtype=np.float32).reshape(-1)
+    w2_arr = np.asarray(w2, dtype=np.float32)
+    b2_arr = np.asarray(b2, dtype=np.float32).reshape(-1)
+
+    h_dim, d_dim = w1_arr.shape
+    c_dim = len(classes)
+    if b1_arr.shape != (h_dim,) or w2_arr.shape != (c_dim, h_dim) or b2_arr.shape != (c_dim,):
+        raise ValueError(
+            f"Incompatible MLP router shapes: w1={w1_arr.shape}, b1={b1_arr.shape}, "
+            f"w2={w2_arr.shape}, b2={b2_arr.shape}, classes={c_dim}"
+        )
+
+    if rotate_hadamard:
+        if signs is None:
+            raise ValueError("rotate_hadamard=True requires signs array")
+        w1_rot = np.empty((h_dim, d_dim), dtype=np.float32)
+        for j in range(h_dim):
+            w1_rot[j] = rotate_vector_q_res_fp64(w1_arr[j], signs, h_outer).astype(np.float32)
+    else:
+        w1_rot = w1_arr.astype(np.float32)
+
+    meta_obj = {"parent": str(parent_branch), "classes": list(classes)}
+    meta_bytes = json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    hdr = struct.pack(
+        "<8sIIIIIQfI20s",
+        b"CODIRT01",
+        1,
+        int(d_dim),
+        int(h_dim),
+        int(c_dim),
+        1 if rotate_hadamard else 0,
+        int(sign_seed) if rotate_hadamard else 0,
+        float(temperature),
+        len(meta_bytes),
+        b"\x00" * 20,
+    )
+    assert len(hdr) == 64
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(dst, "wb") as fh:
+        fh.write(hdr)
+        fh.write(meta_bytes)
+        fh.write(np.ascontiguousarray(w1_rot, dtype=np.float32).tobytes())
+        fh.write(np.ascontiguousarray(b1_arr, dtype=np.float32).tobytes())
+        fh.write(np.ascontiguousarray(w2_arr, dtype=np.float32).tobytes())
+        fh.write(np.ascontiguousarray(b2_arr, dtype=np.float32).tobytes())
+    return dst

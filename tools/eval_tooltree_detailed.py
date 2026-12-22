@@ -19,6 +19,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "python"))
 
 from codi_runtime import CodiRuntime
+from codi_runtime.schema_constrainer import ToolSchemaConstrainer
+from codi_dev.format_io import BacodiFile
 from tools.train.dataset import strip_tools_from_prompt
 
 FN_RE = re.compile(r"<function=([^>\s]+)>")
@@ -45,6 +47,8 @@ def main() -> int:
     ap.add_argument("--max-per-branch", type=int, default=40)
     ap.add_argument("--max-prose", type=int, default=20)
     ap.add_argument("--show-errors", type=int, default=8)
+    ap.add_argument("--router", type=Path, default=None, help="Ruta opcional a router MLP CODIRT01 (.codirouter)")
+    ap.add_argument("--constrained-schema", action="store_true", help="Restringe <function=...> y <parameter=...> al Trie del pack")
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
@@ -64,6 +68,18 @@ def main() -> int:
         for tp in sorted(args.toolpacks.glob("*.toolpack")):
             info = rt.load_toolpack(tp)
             loaded.append(info)
+        if args.router:
+            if args.router.is_dir():
+                for rf in sorted(args.router.glob("*.codirouter")):
+                    rt.load_router(rf)
+                    print(f"Cargado router MLP nodo: {rf.name}", flush=True)
+            else:
+                rt.load_router(args.router)
+                print(f"Cargado router MLP: {args.router}", flush=True)
+        act_to_orig = None
+        if args.constrained_schema:
+            with BacodiFile(args.base_bacodi, verify_sha256=False) as bf:
+                act_to_orig = bf.vocab.act_to_orig.copy()
         branch_names = {i.branch_name for i in loaded}
         print(f"Cargados {len(loaded)} toolpacks: {sorted(branch_names)}", flush=True)
         print(f'@@TP hecho=1 total=1 unidad=motores detalle="{len(loaded)} packs cargados"', flush=True)
@@ -130,9 +146,13 @@ def main() -> int:
                 if b in routed_names:
                     st["route_ok"] += 1
 
+            constrainer = None
             if dec.packs:
                 rt.set_slot_toolpacks(0, [p.pack_id for p in dec.packs], [p.weight for p in dec.packs])
                 commit_k = args.commit_steps
+                if args.constrained_schema and act_to_orig is not None:
+                    schemas = [rt.get_pack_schema(p.pack_id) for p in dec.packs]
+                    constrainer = ToolSchemaConstrainer(rt.tokenizer, act_to_orig, schemas)
             else:
                 rt.set_slot_toolpacks(0, [], [])
                 commit_k = 0
@@ -144,6 +164,14 @@ def main() -> int:
             max_t = 64 if b != "prose" else 36
             while len(gen) < max_t and cur not in eos:
                 cur = rt.decode_batch([0], [cur])[0]
+                if constrainer is not None:
+                    cur_txt = rt.decode(gen, skip_special_tokens=False)
+                    allowed = constrainer.get_allowed_orig_tokens(cur_txt)
+                    if allowed and cur not in allowed:
+                        logits = rt.copy_last_logits()
+                        picked = constrainer.pick_constrained_token(logits, allowed)
+                        if picked is not None:
+                            cur = picked
                 if cur in eos:
                     break
                 gen.append(cur)

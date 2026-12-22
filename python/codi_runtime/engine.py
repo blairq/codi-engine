@@ -872,6 +872,15 @@ class CodiRuntime:
             ]
             L.codi_engine_get_toolpack_trie_json.restype = ctypes.c_size_t
 
+        if hasattr(L, "codi_engine_load_router"):
+            L.codi_engine_load_router.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            L.codi_engine_load_router.restype = ctypes.c_int
+
     def _load_prefix_text(self) -> None:
         if not self.model_path:
             return
@@ -1506,6 +1515,9 @@ class CodiRuntime:
                     if got > 0:
                         try:
                             raw_json = jbuf.raw[:got].decode("utf-8", errors="replace").rstrip("\x00")
+                            if not hasattr(self, "_pack_schemas"):
+                                self._pack_schemas = {}
+                            self._pack_schemas[pack_id] = json.loads(raw_json)
                             self._pack_tries[pack_id] = ToolSpecTrie.from_json_spec(
                                 self.tokenizer,
                                 raw_json,
@@ -1515,6 +1527,31 @@ class CodiRuntime:
                         except Exception:
                             pass
             return found
+
+    def load_router(self, router_path: str | Path | None) -> None:
+        """Carga (o descarga si router_path es None/'') un router MLP sidecar CODIRT01."""
+        if self.mock or not self._lib or not self._handle:
+            return
+        if not hasattr(self._lib, "codi_engine_load_router"):
+            raise RuntimeError("La librería compilada no soporta codi_engine_load_router")
+        p_bytes = str(router_path).encode("utf-8") if router_path else b""
+        err = ctypes.create_string_buffer(512)
+        rc = self._lib.codi_engine_load_router(self._handle, p_bytes, err, ctypes.sizeof(err))
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_load_router falló: {err.value.decode('utf-8', errors='replace')}")
+
+    def copy_last_logits(self):
+        """Copia el vector de logits [V_act] del último decode/run_codi en slot 0."""
+        import numpy as np
+        v_act = int(self.info.active_vocab_size)
+        buf = np.empty(v_act, dtype=np.float32)
+        got = int(self._lib.codi_engine_copy_last_logits(
+            self._handle, buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.c_size_t(v_act)
+        ))
+        return buf[:got]
+
+    def get_pack_schema(self, pack_id: int) -> dict[str, Any] | None:
+        return getattr(self, "_pack_schemas", {}).get(pack_id)
 
     def unload_toolpack(self, pack_id: int) -> None:
         pid = int(pack_id)

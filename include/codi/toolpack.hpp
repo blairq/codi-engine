@@ -10,11 +10,13 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace codi::tp {
@@ -879,5 +881,482 @@ inline RouterResult evaluate_tool_tree_router(const float* x_res,
     }
     return res;
 }
+
+// -----------------------------------------------------------------------------
+// Router MLP de 2 capas opcional (formato binario CODIRT01, sidecar ~2.5 MiB)
+// Compatible 100% con hot-plug: mapea cada clase por branch_name a los packs cargados.
+// -----------------------------------------------------------------------------
+#pragma pack(push, 1)
+struct CodiRouterHeader {
+    char     magic[8];        // "CODIRT01"
+    uint32_t version;         // 1
+    uint32_t hidden_size;     // D (ej. 2560)
+    uint32_t mlp_hidden;      // H (ej. 256 o 384)
+    uint32_t num_classes;     // C = 1 (prose) + M (ramas)
+    uint32_t is_rotated;      // 1 si W1 está rotada por Q_res^T
+    uint64_t sign_seed;       // debe coincidir con .bacodi si is_rotated == 1
+    float    temperature;     // > 0 (default 1.0)
+    uint32_t meta_json_bytes; // JSON UTF-8: {"classes": ["prose", "audio", ...]}
+    uint8_t  reserved[20];
+};
+#pragma pack(pop)
+static_assert(sizeof(CodiRouterHeader) == 64, "CodiRouterHeader must be 64 bytes");
+
+class MlpRouterFile {
+public:
+    bool loaded() const noexcept { return loaded_; }
+    const std::string& parent_branch() const noexcept { return parent_branch_; }
+    const std::vector<std::string>& classes() const noexcept { return classes_; }
+    void unload() noexcept {
+        loaded_ = false;
+        parent_branch_.clear();
+        classes_.clear();
+        w1_.clear();
+        b1_.clear();
+        w2_.clear();
+        b2_.clear();
+    }
+
+    bool load(const std::string& path,
+              uint32_t expected_D,
+              bool expected_rotated,
+              uint64_t expected_sign_seed,
+              std::string* err_out = nullptr) {
+        unload();
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            if (err_out) *err_out = "Cannot open CODIRT01 router file: " + path;
+            return false;
+        }
+        const size_t fsize = static_cast<size_t>(ifs.tellg());
+        if (fsize < sizeof(CodiRouterHeader)) {
+            if (err_out) *err_out = "Router file too small";
+            return false;
+        }
+        ifs.seekg(0, std::ios::beg);
+        CodiRouterHeader hdr{};
+        if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) {
+            if (err_out) *err_out = "Failed to read router header";
+            return false;
+        }
+        if (std::memcmp(hdr.magic, "CODIRT01", 8) != 0 || hdr.version != 1) {
+            if (err_out) *err_out = "Invalid CODIRT01 magic or version";
+            return false;
+        }
+        if (hdr.hidden_size != expected_D) {
+            if (err_out) *err_out = "Router hidden_size mismatch";
+            return false;
+        }
+        if ((hdr.is_rotated != 0) != expected_rotated) {
+            if (err_out) *err_out = "Router rotation mode mismatch with base .bacodi";
+            return false;
+        }
+        if (expected_rotated && hdr.sign_seed != expected_sign_seed) {
+            if (err_out) *err_out = "Router sign_seed mismatch with base .bacodi";
+            return false;
+        }
+        if (hdr.mlp_hidden == 0 || hdr.num_classes < 2) {
+            if (err_out) *err_out = "Invalid router dimensions";
+            return false;
+        }
+
+        const size_t w1_elems = static_cast<size_t>(hdr.mlp_hidden) * hdr.hidden_size;
+        const size_t b1_elems = static_cast<size_t>(hdr.mlp_hidden);
+        const size_t w2_elems = static_cast<size_t>(hdr.num_classes) * hdr.mlp_hidden;
+        const size_t b2_elems = static_cast<size_t>(hdr.num_classes);
+        const size_t expected_sz = sizeof(hdr) + hdr.meta_json_bytes +
+                                   (w1_elems + b1_elems + w2_elems + b2_elems) * sizeof(float);
+        if (fsize < expected_sz) {
+            if (err_out) *err_out = "Truncated CODIRT01 router file";
+            return false;
+        }
+
+        std::string meta_json(hdr.meta_json_bytes, '\0');
+        if (hdr.meta_json_bytes > 0 && !ifs.read(meta_json.data(), hdr.meta_json_bytes)) {
+            if (err_out) *err_out = "Failed to read router metadata JSON";
+            return false;
+        }
+        // Parsear "parent": "..." opcional (default "" = raíz) y "classes": [...]
+        parent_branch_.clear();
+        const size_t ppos = meta_json.find("\"parent\"");
+        if (ppos != std::string::npos) {
+            const size_t colon = meta_json.find(':', ppos);
+            if (colon != std::string::npos) {
+                const size_t q1 = meta_json.find('"', colon + 1);
+                if (q1 != std::string::npos) {
+                    const size_t q2 = meta_json.find('"', q1 + 1);
+                    if (q2 != std::string::npos) {
+                        parent_branch_ = meta_json.substr(q1 + 1, q2 - q1 - 1);
+                    }
+                }
+            }
+        }
+        classes_.clear();
+        const size_t kpos = meta_json.find("\"classes\"");
+        if (kpos != std::string::npos) {
+            const size_t lb = meta_json.find('[', kpos);
+            const size_t rb = (lb != std::string::npos) ? meta_json.find(']', lb) : std::string::npos;
+            if (lb != std::string::npos && rb != std::string::npos) {
+                size_t p = lb + 1;
+                while (p < rb) {
+                    size_t q1 = meta_json.find('"', p);
+                    if (q1 == std::string::npos || q1 >= rb) break;
+                    size_t q2 = meta_json.find('"', q1 + 1);
+                    if (q2 == std::string::npos || q2 >= rb) break;
+                    classes_.push_back(meta_json.substr(q1 + 1, q2 - q1 - 1));
+                    p = q2 + 1;
+                }
+            }
+        }
+        if (classes_.size() != hdr.num_classes) {
+            if (err_out) *err_out = "Router classes count mismatch in metadata JSON";
+            return false;
+        }
+
+        w1_.resize(w1_elems);
+        b1_.resize(b1_elems);
+        w2_.resize(w2_elems);
+        b2_.resize(b2_elems);
+        if (!ifs.read(reinterpret_cast<char*>(w1_.data()), static_cast<std::streamsize>(w1_elems * sizeof(float))) ||
+            !ifs.read(reinterpret_cast<char*>(b1_.data()), static_cast<std::streamsize>(b1_elems * sizeof(float))) ||
+            !ifs.read(reinterpret_cast<char*>(w2_.data()), static_cast<std::streamsize>(w2_elems * sizeof(float))) ||
+            !ifs.read(reinterpret_cast<char*>(b2_.data()), static_cast<std::streamsize>(b2_elems * sizeof(float)))) {
+            unload();
+            if (err_out) *err_out = "Failed to read router weight tensors";
+            return false;
+        }
+
+        D_ = hdr.hidden_size;
+        H_ = hdr.mlp_hidden;
+        C_ = hdr.num_classes;
+        temperature_ = (hdr.temperature > 1e-6f) ? hdr.temperature : 1.0f;
+        loaded_ = true;
+        return true;
+    }
+
+    // Evalúa este nodo MLP sobre un conjunto de nombres elegibles (hojas o sub-ramas con descendientes cargados).
+    struct NodeScore {
+        std::string name;
+        float prob = 0.0f;
+    };
+
+    bool score_node(const float* x_unit,
+                    uint32_t D,
+                    const std::vector<std::string>& eligible_names,
+                    std::vector<NodeScore>& out_scores,
+                    float& out_prose_score) const {
+        out_scores.clear();
+        out_prose_score = 0.0f;
+        if (!loaded_ || !x_unit || D != D_ || eligible_names.empty()) return false;
+
+        std::vector<float> h(H_);
+        for (uint32_t j = 0; j < H_; ++j) {
+            float z = detail::dot_f32(w1_.data() + static_cast<size_t>(j) * D, x_unit, D) + b1_[j];
+            h[j] = z * detail::sigmoid_f32(z);
+        }
+
+        const bool has_prose = (!classes_.empty() && classes_[0] == "prose");
+        const size_t start_c = has_prose ? 1 : 0;
+        float prose_logit = has_prose ? ((detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_) : -1e30f;
+
+        struct RawC { std::string name; float logit; };
+        std::vector<RawC> cands;
+        float max_l = has_prose ? prose_logit : -1e30f;
+        for (size_t c = start_c; c < C_; ++c) {
+            const std::string& cname = classes_[c];
+            if (std::find(eligible_names.begin(), eligible_names.end(), cname) != eligible_names.end()) {
+                float l = (detail::dot_f32(w2_.data() + c * H_, h.data(), H_) + b2_[c]) / temperature_;
+                if (l > max_l) max_l = l;
+                cands.push_back({cname, l});
+            }
+        }
+        if (cands.empty()) return false;
+
+        double exp_prose = has_prose ? std::exp(static_cast<double>(prose_logit - max_l)) : 0.0;
+        double denom = exp_prose;
+        for (const auto& rc : cands) denom += std::exp(static_cast<double>(rc.logit - max_l));
+        out_prose_score = has_prose ? static_cast<float>(exp_prose / denom) : 0.0f;
+        for (const auto& rc : cands) {
+            out_scores.push_back({rc.name, static_cast<float>(std::exp(static_cast<double>(rc.logit - max_l)) / denom)});
+        }
+        std::sort(out_scores.begin(), out_scores.end(), [](const NodeScore& a, const NodeScore& b) {
+            return a.prob > b.prob;
+        });
+        return true;
+    }
+
+    RouterResult evaluate(const float* x_res,
+                          uint32_t D,
+                          const std::vector<RouterCandidate>& packs,
+                          const RouterConfigInternal& cfg,
+                          size_t max_k) const {
+        RouterResult res{};
+        res.n_selected = 0;
+        res.top_confidence = 0.0f;
+        res.prose_score = 1.0f;
+        if (!loaded_ || !x_res || D != D_ || packs.empty() || max_k == 0 || cfg.max_active_packs == 0) {
+            return res;
+        }
+
+        // 1. x_unit = x_res / ||x_res||_2 * sqrt(D)
+        double norm_sq = 0.0;
+        for (uint32_t i = 0; i < D; ++i) {
+            double v = static_cast<double>(x_res[i]);
+            norm_sq += v * v;
+        }
+        const float scale = std::sqrt(static_cast<float>(D)) / (static_cast<float>(std::sqrt(norm_sq)) + 1e-8f);
+        std::vector<float> x_unit(D);
+        for (uint32_t i = 0; i < D; ++i) x_unit[i] = x_res[i] * scale;
+
+        // 2. Hidden layer: h = SiLU(W1 @ x_unit + b1)
+        std::vector<float> h(H_);
+        for (uint32_t j = 0; j < H_; ++j) {
+            float z = detail::dot_f32(w1_.data() + static_cast<size_t>(j) * D, x_unit.data(), D) + b1_[j];
+            h[j] = z * detail::sigmoid_f32(z);
+        }
+
+        // 3. Output logits para prose (clase 0) y cada rama actualmente cargada
+        float prose_logit = (detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_;
+        struct Cand {
+            size_t pack_idx;
+            float  logit;
+            float  prob;
+            uint32_t priority;
+            uint32_t pack_id;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(packs.size());
+        float max_l = prose_logit;
+        for (size_t c = 1; c < C_; ++c) {
+            // Buscar pack cargado con branch_name == classes_[c]
+            for (size_t pi = 0; pi < packs.size(); ++pi) {
+                if (packs[pi].branch_name == classes_[c]) {
+                    float l = (detail::dot_f32(w2_.data() + c * H_, h.data(), H_) + b2_[c]) / temperature_;
+                    if (l > max_l) max_l = l;
+                    cands.push_back({pi, l, 0.0f, packs[pi].priority, packs[pi].pack_id});
+                    break;
+                }
+            }
+        }
+        if (cands.empty()) {
+            return res;
+        }
+
+        double exp_prose = std::exp(static_cast<double>(prose_logit - max_l));
+        double denom = exp_prose;
+        for (auto& cd : cands) {
+            denom += std::exp(static_cast<double>(cd.logit - max_l));
+        }
+        res.prose_score = static_cast<float>(exp_prose / denom);
+        for (auto& cd : cands) {
+            cd.prob = static_cast<float>(std::exp(static_cast<double>(cd.logit - max_l)) / denom);
+        }
+
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.prob != b.prob) return a.prob > b.prob;
+            if (a.priority != b.priority) return a.priority > b.priority;
+            return a.pack_id < b.pack_id;
+        });
+
+        const auto& top1 = cands[0];
+        res.top_confidence = top1.prob;
+        // Corte Prosa: si prose gana o 1 - prose_score < prose_threshold -> 0 packs
+        if (res.prose_score >= top1.prob || (1.0f - res.prose_score) < cfg.prose_threshold) {
+            return res;
+        }
+
+        std::vector<Cand> selected;
+        selected.push_back(top1);
+        const size_t cap_k = std::min<size_t>({max_k, static_cast<size_t>(cfg.max_active_packs), MAX_ACTIVE_PACKS_PER_SLOT});
+        if (cap_k >= 2 && cands.size() >= 2) {
+            const auto& top2 = cands[1];
+            if (top2.prob >= cfg.multi_branch_tau && top2.prob >= cfg.multi_branch_ratio * top1.prob) {
+                selected.push_back(top2);
+            }
+        }
+
+        res.n_selected = static_cast<uint32_t>(selected.size());
+        if (selected.size() == 1) {
+            res.pack_ids[0] = selected[0].pack_id;
+            res.weights[0] = 1.0f;
+        } else {
+            float sum_q = 0.0f;
+            for (const auto& s : selected) sum_q += s.prob;
+            const float inv_sum = (sum_q > 1e-8f) ? (cfg.merge_gain / sum_q) : (cfg.merge_gain / static_cast<float>(selected.size()));
+            for (size_t i = 0; i < selected.size(); ++i) {
+                res.pack_ids[i] = selected[i].pack_id;
+                res.weights[i] = selected[i].prob * inv_sum;
+            }
+        }
+        return res;
+    }
+
+private:
+    bool loaded_ = false;
+    std::string parent_branch_;
+    uint32_t D_ = 0;
+    uint32_t H_ = 0;
+    uint32_t C_ = 0;
+    float temperature_ = 1.0f;
+    std::vector<std::string> classes_;
+    std::vector<float> w1_;
+    std::vector<float> b1_;
+    std::vector<float> w2_;
+    std::vector<float> b2_;
+};
+
+// Árbol jerárquico de routers MLP por nodo padre (Nivel 1 raíz "" -> Niveles 2..4 sub-ramas).
+// Permite re-entrenar únicamente el mini-router de una sub-rama sin tocar la raíz ni otras ramas.
+class MlpRouterTree {
+public:
+    bool has_root() const noexcept {
+        auto it = nodes_.find("");
+        return it != nodes_.end() && it->second.loaded();
+    }
+    void clear() noexcept { nodes_.clear(); }
+
+    bool load_node(const std::string& path,
+                   uint32_t expected_D,
+                   bool expected_rotated,
+                   uint64_t expected_sign_seed,
+                   std::string* err_out = nullptr) {
+        MlpRouterFile f;
+        if (!f.load(path, expected_D, expected_rotated, expected_sign_seed, err_out)) {
+            return false;
+        }
+        std::string key = f.parent_branch();
+        nodes_[key] = std::move(f);
+        return true;
+    }
+
+    RouterResult evaluate(const float* x_res,
+                          uint32_t D,
+                          const std::vector<RouterCandidate>& packs,
+                          const RouterConfigInternal& cfg,
+                          size_t max_k) const {
+        RouterResult res{};
+        res.n_selected = 0;
+        res.top_confidence = 0.0f;
+        res.prose_score = 1.0f;
+        auto root_it = nodes_.find("");
+        if (root_it == nodes_.end() || !root_it->second.loaded() || !x_res || D == 0 ||
+            packs.empty() || max_k == 0 || cfg.max_active_packs == 0) {
+            return res;
+        }
+
+        // Mapa rápido de hojas cargadas por branch_name
+        std::unordered_map<std::string, size_t> pack_by_name;
+        for (size_t i = 0; i < packs.size(); ++i) {
+            pack_by_name[packs[i].branch_name] = i;
+        }
+
+        // Helper recursivo: ¿tiene este nodo (hoja o sub-rama) al menos un pack cargado?
+        auto has_active_descendant = [&](const std::string& name, auto&& self_ref, uint32_t depth) -> bool {
+            if (pack_by_name.count(name)) return true;
+            if (depth >= MAX_TREE_DEPTH) return false;
+            auto it = nodes_.find(name);
+            if (it == nodes_.end()) return false;
+            for (const auto& ch : it->second.classes()) {
+                if (ch == "prose") continue;
+                if (self_ref(ch, self_ref, depth + 1)) return true;
+            }
+            return false;
+        };
+
+        // Calcular x_unit una sola vez para todos los niveles
+        double norm_sq = 0.0;
+        for (uint32_t i = 0; i < D; ++i) {
+            double v = static_cast<double>(x_res[i]);
+            norm_sq += v * v;
+        }
+        const float scale = std::sqrt(static_cast<float>(D)) / (static_cast<float>(std::sqrt(norm_sq)) + 1e-8f);
+        std::vector<float> x_unit(D);
+        for (uint32_t i = 0; i < D; ++i) x_unit[i] = x_res[i] * scale;
+
+        // Nivel 1 (raíz)
+        std::vector<std::string> root_eligible;
+        for (const auto& cname : root_it->second.classes()) {
+            if (cname == "prose") continue;
+            if (has_active_descendant(cname, has_active_descendant, 1)) {
+                root_eligible.push_back(cname);
+            }
+        }
+        std::vector<MlpRouterFile::NodeScore> root_scores;
+        float prose_score = 1.0f;
+        if (!root_it->second.score_node(x_unit.data(), D, root_eligible, root_scores, prose_score) || root_scores.empty()) {
+            return res;
+        }
+
+        res.prose_score = prose_score;
+        res.top_confidence = root_scores[0].prob;
+        if (prose_score >= root_scores[0].prob || (1.0f - prose_score) < cfg.prose_threshold) {
+            return res;
+        }
+
+        // Selección top-1 vs top-2 en Nivel 1
+        std::vector<MlpRouterFile::NodeScore> chosen;
+        chosen.push_back(root_scores[0]);
+        const size_t cap_k = std::min<size_t>({max_k, static_cast<size_t>(cfg.max_active_packs), MAX_ACTIVE_PACKS_PER_SLOT});
+        if (cap_k >= 2 && root_scores.size() >= 2) {
+            if (root_scores[1].prob >= cfg.multi_branch_tau &&
+                root_scores[1].prob >= cfg.multi_branch_ratio * root_scores[0].prob) {
+                chosen.push_back(root_scores[1]);
+            }
+        }
+
+        // Descenso jerárquico Niveles 2..MAX_TREE_DEPTH
+        struct ResolvedLeaf { size_t pack_idx; float score; };
+        std::vector<ResolvedLeaf> leaves;
+        for (auto cur : chosen) {
+            std::string cur_name = cur.name;
+            float cur_score = cur.prob;
+            for (uint32_t depth = 1; depth < MAX_TREE_DEPTH; ++depth) {
+                auto nit = nodes_.find(cur_name);
+                if (nit == nodes_.end() || !nit->second.loaded()) break;
+                std::vector<std::string> ch_elig;
+                for (const auto& ch : nit->second.classes()) {
+                    if (ch == "prose") continue;
+                    if (has_active_descendant(ch, has_active_descendant, depth + 1)) {
+                        ch_elig.push_back(ch);
+                    }
+                }
+                std::vector<MlpRouterFile::NodeScore> ch_scores;
+                float ch_prose = 0.0f;
+                if (!nit->second.score_node(x_unit.data(), D, ch_elig, ch_scores, ch_prose) || ch_scores.empty()) {
+                    break;
+                }
+                cur_name = ch_scores[0].name;
+                cur_score *= ch_scores[0].prob;
+            }
+            auto pit = pack_by_name.find(cur_name);
+            if (pit != pack_by_name.end()) {
+                leaves.push_back({pit->second, cur_score});
+            }
+        }
+
+        if (leaves.empty()) {
+            res.n_selected = 0;
+            res.prose_score = 1.0f;
+            return res;
+        }
+        res.n_selected = static_cast<uint32_t>(leaves.size());
+        if (leaves.size() == 1) {
+            res.pack_ids[0] = packs[leaves[0].pack_idx].pack_id;
+            res.weights[0] = 1.0f;
+        } else {
+            float sum_q = 0.0f;
+            for (const auto& lf : leaves) sum_q += lf.score;
+            const float inv_sum = (sum_q > 1e-8f) ? (cfg.merge_gain / sum_q) : (cfg.merge_gain / static_cast<float>(leaves.size()));
+            for (size_t i = 0; i < leaves.size(); ++i) {
+                res.pack_ids[i] = packs[leaves[i].pack_idx].pack_id;
+                res.weights[i] = leaves[i].score * inv_sum;
+            }
+        }
+        return res;
+    }
+
+private:
+    std::unordered_map<std::string, MlpRouterFile> nodes_;
+};
 
 } // namespace codi::tp

@@ -221,6 +221,13 @@ size_t codi_engine_get_toolpack_trie_json(codi_engine_t* eng,
                                           char* out_buf,
                                           size_t buf_cap);
 
+// Carga (o descarga si path == NULL o "") un router MLP sidecar opcional (formato CODIRT01).
+// Cuando está cargado, codi_engine_route_slot() lo usa manteniendo compatibilidad hot-plug por branch_name.
+int codi_engine_load_router(codi_engine_t* eng,
+                            const char* router_path,
+                            char* err_buf,
+                            size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

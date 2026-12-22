@@ -1275,24 +1275,81 @@
       if (!resp.ok) return;
       const payload = await resp.json();
       const packs = payload.data || [];
-      document.getElementById('ttPacksCount').textContent = String(packs.length);
-      if (packs.length === 0) {
-        listEl.innerHTML = '<div class="tt-meta">Sin .toolpack cargados (modo base / prosa)</div>';
+      const catalog = payload.catalog || packs.map(p => ({
+        name: p.branch_name,
+        path: p.path || '',
+        file_bytes: p.file_bytes || 0,
+        loaded: true,
+        pack_id: p.pack_id,
+        lora_rank_max: p.lora_rank_max || 0,
+        parent_branch: p.parent_branch || ''
+      }));
+      document.getElementById('ttPacksCount').textContent = `${packs.length}/${catalog.length}`;
+      if (catalog.length === 0) {
+        listEl.innerHTML = '<div class="tt-meta">Sin .toolpack disponibles (modo base / prosa)</div>';
         return;
       }
-      listEl.innerHTML = packs.map(p => {
-        const indent = p.parent_branch ? 'padding-left:14px;' : '';
-        const sizeMb = ((p.file_bytes || 0) / (1024 * 1024)).toFixed(1);
-        return `<div class="tt-item" style="${indent}">
-          <div class="tt-item-info">
-            <span class="tt-branch">${escapeHtml(p.branch_name)}</span>
-            <span class="tt-meta">id=${p.pack_id} · r=${p.lora_rank_max} · ${sizeMb} MiB · ${escapeHtml(p.status || 'loaded')}</span>
-          </div>
-          <button type="button" class="tt-del-btn" data-pack-id="${p.pack_id}" title="Descargar pack">×</button>
+      listEl.innerHTML = catalog.map(item => {
+        const indent = item.parent_branch ? 'padding-left:14px;' : '';
+        const sizeMb = ((item.file_bytes || 0) / (1024 * 1024)).toFixed(1);
+        const checked = item.loaded ? 'checked' : '';
+        const stateColor = item.loaded ? 'var(--green)' : 'var(--muted)';
+        const stateLabel = item.loaded ? `ACTIVA · id=${item.pack_id} · r=${item.lora_rank_max}` : 'inactiva (clic para cargar)';
+        return `<div class="tt-item" style="${indent};opacity:${item.loaded ? '1' : '0.68'}">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
+            <input type="checkbox" class="tt-toggle-chk" ${checked}
+              data-path="${escapeHtml(item.path)}"
+              data-pack-id="${item.pack_id || ''}"
+              data-name="${escapeHtml(item.name)}"
+              style="width:15px;height:15px;accent-color:var(--green);cursor:pointer;flex-shrink:0;" />
+            <div class="tt-item-info">
+              <span class="tt-branch">${escapeHtml(item.name)}</span>
+              <span class="tt-meta" style="color:${stateColor}">${sizeMb} MiB · ${stateLabel}</span>
+            </div>
+          </label>
         </div>`;
       }).join('');
-      listEl.querySelectorAll('.tt-del-btn').forEach(btn => {
-        btn.addEventListener('click', () => unloadToolpack(Number(btn.dataset.packId)));
+      listEl.querySelectorAll('.tt-toggle-chk').forEach(chk => {
+        chk.addEventListener('change', async (ev) => {
+          const el = ev.currentTarget;
+          const stEl = document.getElementById('ttStatusMsg');
+          el.disabled = true;
+          try {
+            if (el.checked) {
+              const path = el.dataset.path;
+              if (!path) {
+                el.checked = false;
+                stEl.style.color = 'var(--red)';
+                stEl.textContent = 'Sin ruta de archivo para recargar esta capa';
+                return;
+              }
+              stEl.style.color = 'var(--muted)';
+              stEl.textContent = `Cargando ${el.dataset.name}...`;
+              const r = await fetch('/v1/toolpacks/load', {
+                method: 'POST',
+                headers: authHeaders(),
+                body: JSON.stringify({ path })
+              });
+              const d = await r.json().catch(() => ({}));
+              if (!r.ok) {
+                el.checked = false;
+                stEl.style.color = 'var(--red)';
+                stEl.textContent = `Error: ${d.error?.message || r.statusText}`;
+                return;
+              }
+              stEl.style.color = 'var(--green)';
+              stEl.textContent = `Capa activada: ${el.dataset.name}`;
+            } else {
+              const pid = Number(el.dataset.packId);
+              if (pid > 0) {
+                await unloadToolpack(pid);
+              }
+            }
+          } finally {
+            el.disabled = false;
+            await refreshToolpacks();
+          }
+        });
       });
     } catch (_) {}
   }

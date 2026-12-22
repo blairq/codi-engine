@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 540" width="1180" height="540" role="img" aria-label="Arquitectura general y bucle de estados internos CODI en codi-engine">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0A0F1E"/>
+      <stop offset="100%" stop-color="#111A33"/>
+    </linearGradient>
+    <linearGradient id="codiGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E2A47"/>
+      <stop offset="100%" stop-color="#132042"/>
+    </linearGradient>
+    <linearGradient id="routerGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2D1B4E"/>
+      <stop offset="100%" stop-color="#1E173B"/>
+    </linearGradient>
+    <linearGradient id="accentCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="accentViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#FBBF24"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#A78BFA"/>
+    </marker>
+  </defs>
+
+  <style>
+    .title { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 700; fill: #F8FAFC; }
+    .sub { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 500; fill: #94A3B8; }
+    .lbl { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 600; fill: #E2E8F0; }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #CBD5E1; }
+    .badge { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 700; }
+  </style>
+
+  <!-- Main canvas -->
+  <rect x="0" y="0" width="1180" height="540" rx="18" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="40" class="title" font-size="20">codi-engine — Arquitectura del Motor &amp; Bucle Latente Continuo CODI</text>
+  <text x="32" y="61" class="sub" font-size="12.5">Inferencia híbrida Qwen3.5 (24× GDN + 8× QSA) en espacio Hadamard Q_res · 0 &lt;tools&gt; en prompt · Hot-Plug Tool Tree</text>
+
+  <!-- Pill right header -->
+  <rect x="936" y="22" width="212" height="30" rx="15" fill="#0F172A" stroke="#22D3EE" stroke-width="1"/>
+  <text x="1042" y="41" text-anchor="middle" class="badge" font-size="11" fill="#22D3EE">C++20 · 0 PyTorch · 0 Spills</text>
+
+  <!-- STAGE 1: Prefill -->
+  <rect x="32" y="96" width="188" height="270" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.4"/>
+  <rect x="32" y="96" width="188" height="32" rx="14" fill="#1E293B"/>
+  <rect x="32" y="114" width="188" height="14" fill="#1E293B"/>
+  <text x="126" y="117" text-anchor="middle" class="badge" font-size="11.5" fill="#93C5FD">1. PREFILL BASE</text>
+
+  <rect x="48" y="144" width="156" height="56" rx="9" fill="#172036" stroke="#3B82F6" stroke-width="1"/>
+  <text x="126" y="167" text-anchor="middle" class="lbl" font-size="12">Prompt de Usuario</text>
+  <text x="126" y="186" text-anchor="middle" class="mono" font-size="10.5" fill="#93C5FD">0 &lt;tools&gt; · 0 sysprompt</text>
+
+  <line x1="126" y1="200" x2="126" y2="224" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+
+  <rect x="48" y="228" width="156" height="72" rx="9" fill="#172036" stroke="#334155" stroke-width="1"/>
+  <text x="126" y="249" text-anchor="middle" class="lbl" font-size="12">prefill_slot()</text>
+  <text x="126" y="267" text-anchor="middle" class="mono" font-size="10" fill="#94A3B8">Base congelado (0 LoRA)</text>
+  <text x="126" y="284" text-anchor="middle" class="mono" font-size="10" fill="#34D399">embed INT8 · Q_res^T</text>
+
+  <rect x="48" y="314" width="156" height="38" rx="8" fill="#0C2438" stroke="#22D3EE" stroke-width="1"/>
+  <text x="126" y="337" text-anchor="middle" class="mono" font-size="11.5" fill="#22D3EE">h_pre → z_0 ∈ ℝ^2560</text>
+
+  <!-- Arrow Stage 1 -> Stage 2 -->
+  <line x1="220" y1="230" x2="254" y2="230" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrCyan)"/>
+
+  <!-- STAGE 2: CODI Latent Loop -->
+  <rect x="258" y="96" width="328" height="270" rx="14" fill="url(#codiGlow)" stroke="#22D3EE" stroke-width="1.8"/>
+  <rect x="258" y="96" width="328" height="32" rx="14" fill="#0E3A5C"/>
+  <rect x="258" y="114" width="328" height="14" fill="#0E3A5C"/>
+  <text x="422" y="117" text-anchor="middle" class="badge" font-size="11.5" fill="#67E8F9">2. BUCLE LATENTE CODI (K PASOS CONTINUOS)</text>
+
+  <!-- No lm_head pill -->
+  <rect x="278" y="138" width="288" height="24" rx="12" fill="#082032" stroke="#0284C7" stroke-width="1"/>
+  <text x="422" y="154" text-anchor="middle" class="mono" font-size="10.2" fill="#7DD3FC">Sin lm_head · Sin tokens discretos · 0 syncs CPU</text>
+
+  <!-- Bridge block -->
+  <rect x="278" y="176" width="132" height="62" rx="9" fill="#0B192C" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="344" y="198" text-anchor="middle" class="lbl" font-size="11.5">CODI Bridge</text>
+  <text x="344" y="216" text-anchor="middle" class="mono" font-size="10" fill="#7DD3FC">RMSNorm(z_k)</text>
+  <text x="344" y="230" text-anchor="middle" class="mono" font-size="9.5" fill="#94A3B8">Kronecker H20⊗H128</text>
+
+  <line x1="410" y1="207" x2="434" y2="207" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+
+  <!-- 32 Hybrid Layers block -->
+  <rect x="438" y="176" width="132" height="62" rx="9" fill="#0B192C" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="504" y="198" text-anchor="middle" class="lbl" font-size="11.5">32 Capas Híbridas</text>
+  <text x="504" y="215" text-anchor="middle" class="mono" font-size="10" fill="#34D399">24× GDN (O(1) mem)</text>
+  <text x="504" y="229" text-anchor="middle" class="mono" font-size="10" fill="#A78BFA">8× QSA (KV INT8)</text>
+
+  <!-- Feedback loop path -->
+  <path d="M 504 238 L 504 268 L 344 268 L 344 242" fill="none" stroke="#22D3EE" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#arrCyan)"/>
+  <rect x="368" y="256" width="112" height="22" rx="11" fill="#0E3A5C" stroke="#22D3EE" stroke-width="1"/>
+  <text x="424" y="271" text-anchor="middle" class="badge" font-size="10.2" fill="#E0F2FE">repetir k = 0..K-1</text>
+
+  <!-- State update & output -->
+  <rect x="278" y="294" width="288" height="58" rx="9" fill="#091526" stroke="#1E3A5F" stroke-width="1"/>
+  <text x="422" y="314" text-anchor="middle" class="mono" font-size="11" fill="#67E8F9">Salida latente: z_{K-1} en base rotada Q_res^T</text>
+  <text x="422" y="332" text-anchor="middle" class="sub" font-size="10.5">Actualiza estado GDN + KV del slot in-place</text>
+  <text x="422" y="346" text-anchor="middle" class="mono" font-size="9.5" fill="#94A3B8">CUDA Graph persistente: K=4 + lm_head = 15,1 ms (RTX 3090)</text>
+
+  <!-- Arrow Stage 2 -> Stage 3 -->
+  <line x1="586" y1="230" x2="618" y2="230" stroke="#FBBF24" stroke-width="2.2" marker-end="url(#arrAmber)"/>
+
+  <!-- STAGE 3: Router -->
+  <rect x="622" y="96" width="222" height="270" rx="14" fill="url(#routerGrad)" stroke="#FBBF24" stroke-width="1.6"/>
+  <rect x="622" y="96" width="222" height="32" rx="14" fill="#3B2361"/>
+  <rect x="622" y="114" width="222" height="14" fill="#3B2361"/>
+  <text x="733" y="117" text-anchor="middle" class="badge" font-size="11.5" fill="#FDE68A">3. TOOL TREE ROUTER</text>
+
+  <rect x="638" y="142" width="190" height="60" rx="9" fill="#17122B" stroke="#F59E0B" stroke-width="1"/>
+  <text x="733" y="162" text-anchor="middle" class="lbl" font-size="11.5">route_slot(z_{K-1})</text>
+  <text x="733" y="179" text-anchor="middle" class="mono" font-size="10" fill="#FDE68A">Read-only · &lt; 0,02 ms</text>
+  <text x="733" y="194" text-anchor="middle" class="mono" font-size="9.8" fill="#CBD5E1">MlpRouterTree / CODIRT01</text>
+
+  <rect x="638" y="214" width="190" height="72" rx="9" fill="#17122B" stroke="#7C3AED" stroke-width="1"/>
+  <text x="733" y="234" text-anchor="middle" class="lbl" font-size="11.5">Softmax Conjunto</text>
+  <text x="733" y="251" text-anchor="middle" class="mono" font-size="9.8" fill="#DDD6FE">q_prose vs ramas activas</text>
+  <text x="733" y="266" text-anchor="middle" class="mono" font-size="9.8" fill="#A78BFA">Descenso niveles 1 → 4</text>
+  <text x="733" y="280" text-anchor="middle" class="mono" font-size="9.5" fill="#34D399">Máscara Hot-Plug en vivo</text>
+
+  <rect x="638" y="298" width="190" height="54" rx="9" fill="#141024" stroke="#475569" stroke-width="1"/>
+  <text x="733" y="317" text-anchor="middle" class="mono" font-size="10" fill="#34D399">Prosa: 0 packs (0,00 ms)</text>
+  <text x="733" y="332" text-anchor="middle" class="mono" font-size="10" fill="#C4B5FD">Top-1: 1× LoRA (g=1,0)</text>
+  <text x="733" y="346" text-anchor="middle" class="mono" font-size="10" fill="#F9A8D4">Top-2: g1·L1 + g2·L2</text>
+
+  <!-- Split Arrows Stage 3 -> Stage 4 -->
+  <path d="M 844 185 L 868 185 L 868 162 L 884 162" fill="none" stroke="#34D399" stroke-width="2" marker-end="url(#arrGreen)"/>
+  <path d="M 844 265 L 868 265 L 868 292 L 884 292" fill="none" stroke="#A78BFA" stroke-width="2" marker-end="url(#arrViolet)"/>
+
+  <!-- STAGE 4A: Prosa Path -->
+  <rect x="888" y="96" width="260" height="122" rx="14" fill="#0B221D" stroke="#10B981" stroke-width="1.6"/>
+  <rect x="888" y="96" width="260" height="28" rx="14" fill="#0F352B"/>
+  <rect x="888" y="112" width="260" height="12" fill="#0F352B"/>
+  <text x="1018" y="115" text-anchor="middle" class="badge" font-size="11" fill="#6EE7B7">4A. RUTA PROSA (0 LoRA)</text>
+  <text x="1018" y="146" text-anchor="middle" class="lbl" font-size="11.5">lm_head(z_{K-1}) → Decode Base</text>
+  <text x="1018" y="166" text-anchor="middle" class="mono" font-size="10" fill="#A7F3D0">commit_steps = 0 · 0 capas extra</text>
+  <text x="1018" y="185" text-anchor="middle" class="mono" font-size="10.2" fill="#34D399">242,3 tok/s (RTX 3090) · 0% forgetting</text>
+  <text x="1018" y="204" text-anchor="middle" class="sub" font-size="10">Bit-idéntico al modelo base congelado</text>
+
+  <!-- STAGE 4B: Tool Commit + Decode -->
+  <rect x="888" y="232" width="260" height="134" rx="14" fill="#1C1430" stroke="#A78BFA" stroke-width="1.6"/>
+  <rect x="888" y="232" width="260" height="28" rx="14" fill="#2E1D52"/>
+  <rect x="888" y="248" width="260" height="12" fill="#2E1D52"/>
+  <text x="1018" y="251" text-anchor="middle" class="badge" font-size="11" fill="#DDD6FE">4B. RUTA TOOL (1–2 .toolpack)</text>
+  <text x="1018" y="280" text-anchor="middle" class="lbl" font-size="11.5">commit_steps=1 (Base + Σ g_m·LoRA_m)</text>
+  <text x="1018" y="299" text-anchor="middle" class="mono" font-size="10" fill="#C4B5FD">lm_head(z_K) + Decode en espacio Q_res</text>
+  <text x="1018" y="318" text-anchor="middle" class="mono" font-size="10" fill="#FDE68A">+ Especulación Trie Lossless (1,8–2,7×)</text>
+  <text x="1018" y="337" text-anchor="middle" class="mono" font-size="10" fill="#E9D5FF">201,7 tok/s (top-1) · 180,1 tok/s (top-2)</text>
+  <text x="1018" y="354" text-anchor="middle" class="sub" font-size="9.8">Sin des-rotar ni re-rotar activaciones</text>
+
+  <!-- Bottom Multi-Backend Strip -->
+  <rect x="32" y="394" width="1116" height="118" rx="14" fill="#0D1426" stroke="#334155" stroke-width="1.3"/>
+  <text x="52" y="420" class="badge" font-size="11.5" fill="#94A3B8">C ABI UNIFICADA — include/codi/c_api.h (Concurrencia Nivel 2 + Prefix KV Zero-Copy + Hot-Plug .toolpack)</text>
+
+  <!-- Backend 1: CUDA -->
+  <rect x="52" y="434" width="256" height="62" rx="10" fill="#11221A" stroke="#22C55E" stroke-width="1.2"/>
+  <text x="68" y="455" class="badge" font-size="12" fill="#4ADE80">CUDA PTX</text>
+  <text x="294" y="455" text-anchor="end" class="mono" font-size="10" fill="#86EFAC">libcodi.so</text>
+  <text x="68" y="473" class="mono" font-size="9.8" fill="#CBD5E1">6 super-kernels · sm_75..89 + PTX</text>
+  <text x="68" y="488" class="mono" font-size="9.8" fill="#86EFAC">CUDA Graph · 272,6 tok/s (B=8)</text>
+
+  <!-- Backend 2: Metal -->
+  <rect x="324" y="434" width="256" height="62" rx="10" fill="#181D2E" stroke="#60A5FA" stroke-width="1.2"/>
+  <text x="340" y="455" class="badge" font-size="12" fill="#93C5FD">Apple Metal 3.0</text>
+  <text x="566" y="455" text-anchor="end" class="mono" font-size="10" fill="#BFDBFE">.dylib</text>
+  <text x="340" y="473" class="mono" font-size="9.8" fill="#CBD5E1">25 kernels MSL · Zero-Copy 16 KB</text>
+  <text x="340" y="488" class="mono" font-size="9.8" fill="#93C5FD">Open 31 ms · 51,3 tok/s (M1 Pro)</text>
+
+  <!-- Backend 3: Vulkan -->
+  <rect x="596" y="434" width="256" height="62" rx="10" fill="#251624" stroke="#F472B6" stroke-width="1.2"/>
+  <text x="612" y="455" class="badge" font-size="12" fill="#F9A8D4">Vulkan 1.2 / 1.3</text>
+  <text x="838" y="455" text-anchor="end" class="mono" font-size="10" fill="#FBCFE8">SPIR-V</text>
+  <text x="612" y="473" class="mono" font-size="9.8" fill="#CBD5E1">Wave32/64 auto · WMMA FP16</text>
+  <text x="612" y="488" class="mono" font-size="9.8" fill="#F9A8D4">AMD · Intel Arc/Xe · NVIDIA</text>
+
+  <!-- Backend 4: CPU -->
+  <rect x="868" y="434" width="260" height="62" rx="10" fill="#221D14" stroke="#FBBF24" stroke-width="1.2"/>
+  <text x="884" y="455" class="badge" font-size="12" fill="#FCD34D">CPU Multi-ISA</text>
+  <text x="1114" y="455" text-anchor="end" class="mono" font-size="10" fill="#FDE68A">mmap 0-copy</text>
+  <text x="884" y="473" class="mono" font-size="9.8" fill="#CBD5E1">AVX-512 · AVX2+F16C · Scalar</text>
+  <text x="884" y="488" class="mono" font-size="9.8" fill="#FCD34D">69,8 tok/s (B=8) · iGPU libre</text>
+</svg>

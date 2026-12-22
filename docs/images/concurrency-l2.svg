@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 460" width="1180" height="460" role="img" aria-label="Concurrencia Nivel 2 con Prefix KV Zero-Copy y slots heterogéneos">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090F1E"/>
+      <stop offset="100%" stop-color="#111C35"/>
+    </linearGradient>
+    <marker id="arrSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrEm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+  </defs>
+  <style>
+    .t { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 700; fill: #F8FAFC; }
+    .s { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 500; fill: #94A3B8; }
+    .b { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 700; }
+    .m { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #CBD5E1; }
+  </style>
+
+  <rect x="0" y="0" width="1180" height="460" rx="18" fill="url(#bg3)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <text x="32" y="38" class="t" font-size="20">Concurrencia Nivel 2 — Continuous Batching Heterogéneo + Prefix KV Zero-Copy</text>
+  <text x="32" y="59" class="s" font-size="12.5">1 lectura de pesos base por paso de batch · 82,5 MB/slot · 16 slots concurrentes en 1,60 GB · 0, 1 o 2 .toolpacks por slot en el mismo batch</text>
+
+  <!-- LEFT COLUMN: Shared Read-Only Memory -->
+  <rect x="30" y="82" width="380" height="350" rx="14" fill="#0D182C" stroke="#38BDF8" stroke-width="1.5"/>
+  <rect x="30" y="82" width="380" height="32" rx="14" fill="#0F2D4A"/>
+  <rect x="30" y="100" width="380" height="14" fill="#0F2D4A"/>
+  <text x="220" y="103" text-anchor="middle" class="b" font-size="11.5" fill="#7DD3FC">MEMORIA COMPARTIDA READ-ONLY (1× EN VRAM/RAM)</text>
+
+  <!-- Base weights -->
+  <rect x="48" y="130" width="344" height="74" rx="10" fill="#14233C" stroke="#60A5FA" stroke-width="1.2"/>
+  <text x="64" y="152" class="b" font-size="12" fill="#93C5FD">Pesos Base .bacodi (Congelados)</text>
+  <text x="64" y="171" class="m" font-size="10.2">w4_lm8_g32: 2,26 GB · e8_mlp_w3_gdn: 1,55 GB</text>
+  <text x="64" y="189" class="m" font-size="10" fill="#34D399">Leídos 1 sola vez para todo el batch B</text>
+
+  <!-- Shared Prefix KV -->
+  <rect x="48" y="218" width="344" height="86" rx="10" fill="#0D2922" stroke="#34D399" stroke-width="1.4"/>
+  <text x="64" y="240" class="b" font-size="12" fill="#6EE7B7">Buffer Prefix KV INT8 Zero-Copy</text>
+  <text x="64" y="259" class="m" font-size="10.2">Prefijo compartido (p. ej. 11.747 tok) sin copiar</text>
+  <text x="64" y="276" class="m" font-size="10.2" fill="#A7F3D0">8× capas QSA H256 compartidas entre 16 slots</text>
+  <text x="64" y="293" class="b" font-size="9.8" fill="#34D399">-6,86× VRAM en CUDA (566,3 → 82,5 MB/slot)</text>
+
+  <!-- Toolpack Pool -->
+  <rect x="48" y="318" width="344" height="98" rx="10" fill="#1D1536" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="64" y="340" class="b" font-size="12" fill="#DDD6FE">Pool Hot-Plug de .toolpacks (hasta 64)</text>
+  <rect x="64" y="352" width="72" height="24" rx="6" fill="#2E1D52" stroke="#A78BFA"/>
+  <text x="100" y="368" text-anchor="middle" class="m" font-size="10" fill="#E9D5FF">audio</text>
+  <rect x="144" y="352" width="72" height="24" rx="6" fill="#2E1D52" stroke="#A78BFA"/>
+  <text x="180" y="368" text-anchor="middle" class="m" font-size="10" fill="#E9D5FF">video</text>
+  <rect x="224" y="352" width="78" height="24" rx="6" fill="#2E1D52" stroke="#A78BFA"/>
+  <text x="263" y="368" text-anchor="middle" class="m" font-size="10" fill="#E9D5FF">calendar</text>
+  <rect x="310" y="352" width="68" height="24" rx="6" fill="#2E1D52" stroke="#A78BFA"/>
+  <text x="344" y="368" text-anchor="middle" class="m" font-size="10" fill="#E9D5FF">devops</text>
+  <text x="64" y="401" class="m" font-size="9.8" fill="#C4B5FD">Carga/descarga &lt; 10 ms GPU · &lt; 2 ms CPU (mmap)</text>
+
+  <!-- Connecting arrows -->
+  <line x1="410" y1="168" x2="454" y2="168" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrSky)"/>
+  <line x1="410" y1="260" x2="454" y2="260" stroke="#34D399" stroke-width="2" marker-end="url(#arrEm)"/>
+  <line x1="410" y1="364" x2="454" y2="364" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrSky)"/>
+
+  <!-- RIGHT PANEL: Active Heterogeneous Slots -->
+  <rect x="458" y="82" width="692" height="350" rx="14" fill="#0F172A" stroke="#475569" stroke-width="1.4"/>
+  <rect x="458" y="82" width="692" height="32" rx="14" fill="#1E293B"/>
+  <rect x="458" y="100" width="692" height="14" fill="#1E293B"/>
+  <text x="804" y="103" text-anchor="middle" class="b" font-size="11.5" fill="#E2E8F0">BATCH ACTIVO CONTINUOUS BATCHING (HASTA 16 SLOTS = 1,60 GB TOTAL)</text>
+
+  <!-- Slot 0 -->
+  <rect x="476" y="128" width="656" height="46" rx="9" fill="#0C221D" stroke="#10B981" stroke-width="1.2"/>
+  <text x="492" y="149" class="b" font-size="11.5" fill="#6EE7B7">Slot 0</text>
+  <text x="492" y="165" class="m" font-size="9.5" fill="#94A3B8">82,5 MB privado</text>
+  <rect x="608" y="137" width="166" height="28" rx="6" fill="#091815" stroke="#10B981"/>
+  <text x="691" y="155" text-anchor="middle" class="m" font-size="10" fill="#A7F3D0">24× GDN + 2048 KV sufijo</text>
+  <rect x="786" y="137" width="176" height="28" rx="6" fill="#13382C" stroke="#34D399"/>
+  <text x="874" y="155" text-anchor="middle" class="b" font-size="10" fill="#6EE7B7">PROSA · 0 LoRA</text>
+  <text x="1116" y="155" text-anchor="end" class="m" font-size="10" fill="#34D399">0,00 ms overhead</text>
+
+  <!-- Slot 1 -->
+  <rect x="476" y="184" width="656" height="46" rx="9" fill="#181530" stroke="#818CF8" stroke-width="1.2"/>
+  <text x="492" y="205" class="b" font-size="11.5" fill="#C7D2FE">Slot 1</text>
+  <text x="492" y="221" class="m" font-size="9.5" fill="#94A3B8">82,5 MB privado</text>
+  <rect x="608" y="193" width="166" height="28" rx="6" fill="#121026" stroke="#6366F1"/>
+  <text x="691" y="211" text-anchor="middle" class="m" font-size="10" fill="#C7D2FE">24× GDN + 2048 KV sufijo</text>
+  <rect x="786" y="193" width="176" height="28" rx="6" fill="#261E54" stroke="#818CF8"/>
+  <text x="874" y="211" text-anchor="middle" class="b" font-size="10" fill="#E0E7FF">TOP-1 · calendar (1,0)</text>
+  <text x="1116" y="211" text-anchor="end" class="m" font-size="10" fill="#C7D2FE">+ Trie calendar</text>
+
+  <!-- Slot 2 -->
+  <rect x="476" y="240" width="656" height="46" rx="9" fill="#241430" stroke="#E879F9" stroke-width="1.2"/>
+  <text x="492" y="261" class="b" font-size="11.5" fill="#F5D0FE">Slot 2</text>
+  <text x="492" y="277" class="m" font-size="9.5" fill="#94A3B8">82,5 MB privado</text>
+  <rect x="608" y="249" width="166" height="28" rx="6" fill="#1A0E24" stroke="#C084FC"/>
+  <text x="691" y="267" text-anchor="middle" class="m" font-size="10" fill="#F5D0FE">24× GDN + 2048 KV sufijo</text>
+  <rect x="786" y="249" width="176" height="28" rx="6" fill="#3B1952" stroke="#E879F9"/>
+  <text x="874" y="267" text-anchor="middle" class="b" font-size="10" fill="#FAE8FF">TOP-2 · audio + video</text>
+  <text x="1116" y="267" text-anchor="end" class="m" font-size="10" fill="#F0ABFC">g1+g2=1 · Trie₁∪Trie₂</text>
+
+  <!-- Slot 3 -->
+  <rect x="476" y="296" width="656" height="46" rx="9" fill="#231D12" stroke="#FBBF24" stroke-width="1.2"/>
+  <text x="492" y="317" class="b" font-size="11.5" fill="#FDE68A">Slot 3</text>
+  <text x="492" y="333" class="m" font-size="9.5" fill="#94A3B8">82,5 MB privado</text>
+  <rect x="608" y="305" width="166" height="28" rx="6" fill="#1A150D" stroke="#D97706"/>
+  <text x="691" y="323" text-anchor="middle" class="m" font-size="10" fill="#FDE68A">24× GDN + 2048 KV sufijo</text>
+  <rect x="786" y="305" width="176" height="28" rx="6" fill="#3B2B10" stroke="#FBBF24"/>
+  <text x="874" y="323" text-anchor="middle" class="b" font-size="10" fill="#FEF3C7">NIVEL 2 · devops/git</text>
+  <text x="1116" y="323" text-anchor="end" class="m" font-size="10" fill="#FCD34D">sub-rama + Trie</text>
+
+  <!-- Summary Footer inside right panel -->
+  <rect x="476" y="356" width="656" height="60" rx="10" fill="#131F38" stroke="#38BDF8" stroke-width="1.1"/>
+  <text x="496" y="380" class="b" font-size="11" fill="#38BDF8">Slots 4..15 disponibles · reset_slot(restore_prefix=1) = 0,224 ms CUDA / 3,37 ms CPU</text>
+  <text x="496" y="401" class="m" font-size="10.5" fill="#E2E8F0">RTX 3090: 272,6 tok/s (B=8) · Ryzen 9 7950X AVX-512: 69,8 tok/s (B=8, 3,49×) · Paridad 96/96 bit-exacta</text>
+</svg>
