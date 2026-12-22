@@ -583,6 +583,35 @@ __device__ __forceinline__ void load_x_batch_tile256_h2(const float* __restrict_
     }
 }
 
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1));
+#else
+    // Turing sm_75 Tensor Core nativo: 2x m16n8k8 con exactamente el mismo layout de fragmentos
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a2), "r"(a3), "r"(b1));
+#endif
+}
+
 template <int GROUP_SIZE>
 __global__ void k_gemm_w4_repacked(const float* __restrict__ x_batch,
                                    const uint32_t* __restrict__ w_rep,
@@ -654,15 +683,7 @@ __global__ void k_gemm_w4_repacked(const float* __restrict__ x_batch,
                 b1 = *reinterpret_cast<const uint32_t*>(&hb1);
             }
 
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                "{%0, %1, %2, %3}, "
-                "{%4, %5, %6, %7}, "
-                "{%8, %9}, "
-                "{%0, %1, %2, %3};"
-                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                  "r"(b0), "r"(b1));
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
         __syncthreads();
     }
@@ -770,15 +791,7 @@ __global__ void k_gemm_w2_e8(const float* __restrict__ x_batch,
                 b1 = *reinterpret_cast<const uint32_t*>(&hb1);
             }
 
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                "{%0, %1, %2, %3}, "
-                "{%4, %5, %6, %7}, "
-                "{%8, %9}, "
-                "{%0, %1, %2, %3};"
-                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                  "r"(b0), "r"(b1));
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
         __syncthreads();
     }

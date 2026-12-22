@@ -707,7 +707,14 @@ public:
             PcGemvFp pc{w.out_f, w.in_f, has_bias, add_res};
             vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         }
-        uint32_t groups = (w.out_f + 3u) / 4u;
+        uint32_t rows_per_wg = 4u;
+        if (w.dtype == fmt::Dtype::W4_SYM_G32 || w.dtype == fmt::Dtype::W4_SYM_G64 ||
+            w.dtype == fmt::Dtype::W8_SYM_PC ||
+            w.dtype == fmt::Dtype::W2_LLOYD_G64 || w.dtype == fmt::Dtype::W3_LLOYD_G64 ||
+            w.dtype == fmt::Dtype::W2_E8_G64) {
+            rows_per_wg = 8u;
+        }
+        uint32_t groups = (w.out_f + rows_per_wg - 1u) / rows_per_wg;
         vkCmdDispatch(cmd, groups, 1, 1);
         cmd_compute_barrier(cmd);
     }

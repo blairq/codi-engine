@@ -17,7 +17,7 @@ add_library(codi::headers ALIAS codi_headers)
 option(CODI_BUILD_TESTS "Build C++ unit tests" ON)
 option(CODI_ENABLE_CUDA "Build CUDA/PTX backend" ON)
 option(CODI_ENABLE_VULKAN "Build Vulkan 1.2+ SPIR-V backend if Vulkan and glslc are available" ON)
-set(CODI_CUDA_ARCH "86" CACHE STRING "CUDA SM architecture (default 86 for RTX 3090)")
+set(CODI_CUDA_ARCH "75-real;80-real;86-real;89-real;89-virtual" CACHE STRING "CUDA SM architectures (Turing/Ampere/Ada + PTX forward-compat Blackwell)")
 
 if(CODI_ENABLE_CUDA)
     enable_language(CUDA)

@@ -546,7 +546,8 @@ def stage_bench_puerta(cli_path: Path, device_index: int) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pipeline automático de release de codi-engine")
     parser.add_argument("--device", type=int, default=0, help="Índice de GPU CUDA (default 0)")
-    parser.add_argument("--cuda-arch", default="86", help="Arquitectura SM CUDA (default 86)")
+    parser.add_argument("--cuda-arch", default="75-real;80-real;86-real;89-real;89-virtual",
+                        help="Arquitecturas SM CUDA (default: Turing 75, Ampere 80/86, Ada 89 + PTX 89)")
     parser.add_argument("--build-dir", default=str(ROOT / "build"))
     parser.add_argument("--report-out", default=str(ROOT / "build" / "release_report.json"))
     args = parser.parse_args(argv)

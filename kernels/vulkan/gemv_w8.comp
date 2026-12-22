@@ -1,13 +1,16 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Canonical .bacodi W8_SYM_PC GEMV (INT8 per-channel + FP16 scales).
-// 4 rows per workgroup, 64 threads per row -> Wave32 & Wave64 portable.
-layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+// Optimized Canonical .bacodi W8_SYM_PC GEMV (INT8 per-channel + FP16 scales).
+// - 8 rows/WG x 32 threads/row (256 threads/WG)
+// - Preloads x into shared memory as packed FP16 (s_x_h2, 8x reuse across rows!)
+// - Vectorized uvec4 (16 B = 16 int8 weights per load!)
+// - Wave32 fast path (1 subgroup/row, 0 reduction barriers) + Wave64 fallback (Vega/GCN5)
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf     { vec4 x4[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf     { uint w_u32[]; };
-layout(set = 0, binding = 2) readonly buffer ScaleBuf { uint s_u32[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf     { vec4  x4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf     { uvec4 w128[]; };
+layout(set = 0, binding = 2) readonly buffer ScaleBuf { uint  s_u32[]; };
 layout(set = 0, binding = 3) readonly buffer BiasBuf  { float bias[]; };
 layout(set = 0, binding = 4) buffer YBuf              { float y[]; };
 
@@ -18,44 +21,79 @@ layout(push_constant) uniform PC {
     uint add_residual;
 } pc;
 
-shared float s_row[4][16];
+shared uint  s_x_h2[5120]; // up to in_f = 10240 (20 KB)
+shared float s_row[8][32]; // Wave64 fallback
+
+float dot4_i8(uint word, vec4 xv) {
+    int iw = int(word);
+    vec4 wv = vec4(
+        float(bitfieldExtract(iw, 0, 8)),
+        float(bitfieldExtract(iw, 8, 8)),
+        float(bitfieldExtract(iw, 16, 8)),
+        float(bitfieldExtract(iw, 24, 8))
+    );
+    return dot(wv, xv);
+}
+
+vec4 load_x4_smem(uint h2_idx) {
+    vec2 a = unpackHalf2x16(s_x_h2[h2_idx]);
+    vec2 b = unpackHalf2x16(s_x_h2[h2_idx + 1u]);
+    return vec4(a.x, a.y, b.x, b.y);
+}
 
 void main() {
-    uint tx = gl_LocalInvocationID.x;
-    uint ty = gl_LocalInvocationID.y;
-    uint row = gl_WorkGroupID.x * 4u + ty;
+    uint tx  = gl_LocalInvocationID.x;
+    uint ty  = gl_LocalInvocationID.y;
+    uint tid = ty * 32u + tx;
+    uint row = gl_WorkGroupID.x * 8u + ty;
+
+    bool use_smem = (pc.in_f <= 10240u);
+    if (use_smem) {
+        uint n_x4 = pc.in_f >> 2u;
+        for (uint i = tid; i < n_x4; i += 256u) {
+            vec4 v = x4[i];
+            s_x_h2[i * 2u + 0u] = packHalf2x16(v.xy);
+            s_x_h2[i * 2u + 1u] = packHalf2x16(v.zw);
+        }
+        barrier();
+    }
 
     float acc = 0.0;
     if (row < pc.out_f) {
-        uint k4 = pc.in_f >> 2u;
-        uint row_base = row * k4;
-        for (uint i = tx; i < k4; i += 64u) {
-            uint word = w_u32[row_base + i];
-            int iw = int(word);
-            vec4 wv = vec4(
-                float(bitfieldExtract(iw, 0, 8)),
-                float(bitfieldExtract(iw, 8, 8)),
-                float(bitfieldExtract(iw, 16, 8)),
-                float(bitfieldExtract(iw, 24, 8))
-            );
-            acc += dot(wv, x4[i]);
+        uint k16 = pc.in_f >> 4u; // 16 int8s = 1 uvec4
+        uint row_base = row * k16;
+        for (uint i = tx; i < k16; i += 32u) {
+            uvec4 blk = w128[row_base + i];
+            if (use_smem) {
+                uint xb = i << 3u; // i * 8 half2s (= 16 floats)
+                acc += dot4_i8(blk.x, load_x4_smem(xb + 0u));
+                acc += dot4_i8(blk.y, load_x4_smem(xb + 2u));
+                acc += dot4_i8(blk.z, load_x4_smem(xb + 4u));
+                acc += dot4_i8(blk.w, load_x4_smem(xb + 6u));
+            } else {
+                uint xb = i << 2u; // i * 4 vec4s (= 16 floats)
+                acc += dot4_i8(blk.x, x4[xb + 0u]);
+                acc += dot4_i8(blk.y, x4[xb + 1u]);
+                acc += dot4_i8(blk.z, x4[xb + 2u]);
+                acc += dot4_i8(blk.w, x4[xb + 3u]);
+            }
         }
     }
 
-    float sg = subgroupAdd(acc);
-    uint sg_size = min(gl_SubgroupSize, 64u);
-    uint sub_in_row = tx / sg_size;
-    if ((tx % sg_size) == 0u) {
-        s_row[ty][sub_in_row] = sg;
+    float tot;
+    if (gl_SubgroupSize == 32u) {
+        tot = subgroupAdd(acc);
+    } else {
+        s_row[ty][tx] = acc;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (tx < s) s_row[ty][tx] += s_row[ty][tx + s];
+            barrier();
+        }
+        tot = s_row[ty][0];
     }
-    barrier();
 
     if (tx == 0u && row < pc.out_f) {
-        uint n_sub = 64u / sg_size;
-        float tot = 0.0;
-        for (uint s = 0u; s < n_sub; ++s) {
-            tot += s_row[ty][s];
-        }
         vec2 sh = unpackHalf2x16(s_u32[row >> 1u]);
         float sc = ((row & 1u) == 0u) ? sh.x : sh.y;
         tot *= sc;

@@ -1,13 +1,16 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Canonical .bacodi W2_LLOYD_G64 (bits=2) and W3_LLOYD_G64 (bits=3) GEMV.
-// 4 rows per workgroup, 64 threads per row -> Wave32 & Wave64 portable.
-layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+// Optimized Canonical .bacodi W2_LLOYD_G64 (bits=2) and W3_LLOYD_G64 (bits=3) GEMV.
+// - 8 rows/WG x 32 threads/row (256 threads/WG)
+// - Compact LDS (1 KB -> max CU occupancy!) + L1-cached vec4 x4[] loads
+// - 1 complete group (64 weights) per thread iteration -> 16x fewer hi1/scale loads, 0 divisions!
+// - Wave32 fast path (1 subgroup/row, 0 reduction barriers) + Wave64 fallback (Vega/GCN5)
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf     { float x[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf     { uint w_u32[]; };
-layout(set = 0, binding = 2) readonly buffer ScaleBuf { uint s_u32[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf     { vec4  x4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf     { uint  w_u32[]; };
+layout(set = 0, binding = 2) readonly buffer ScaleBuf { uint  s_u32[]; };
 layout(set = 0, binding = 3) readonly buffer BiasBuf  { float bias[]; };
 layout(set = 0, binding = 4) buffer YBuf              { float y[]; };
 
@@ -25,12 +28,12 @@ const float LLOYD_3B[8] = float[8](
      0.2450942,  0.7560053,  1.3439093,  2.1519457
 );
 
-shared float s_row[4][16];
+shared float s_row[8][32]; // Wave64 fallback
 
 void main() {
-    uint tx = gl_LocalInvocationID.x;
-    uint ty = gl_LocalInvocationID.y;
-    uint row = gl_WorkGroupID.x * 4u + ty;
+    uint tx  = gl_LocalInvocationID.x;
+    uint ty  = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.x * 8u + ty;
 
     float acc = 0.0;
     if (row < pc.out_f) {
@@ -39,57 +42,84 @@ void main() {
         uint row_w_base = row * n_groups * words_per_g;
         uint row_s_base = row * n_groups;
 
-        // Each group has 16 bytes of lo2 (4 weights per byte).
-        // Parallelize across (group, byte_in_group) = n_groups * 16 items!
-        uint total_bytes = n_groups * 16u;
-        for (uint idx = tx; idx < total_bytes; idx += 64u) {
-            uint g = idx >> 4u;
-            uint b = idx & 15u;
+        for (uint g = tx; g < n_groups; g += 32u) {
             uint s_idx = row_s_base + g;
             vec2 sh = unpackHalf2x16(s_u32[s_idx >> 1u]);
             float sc = ((s_idx & 1u) == 0u) ? sh.x : sh.y;
 
             uint g_base = row_w_base + g * words_per_g;
-            uint lo_word = w_u32[g_base + (b >> 2u)];
-            uint lo_byte = (lo_word >> ((b & 3u) * 8u)) & 0xFFu;
-            uint base_k = g * 64u + b;
-
+            float p = 0.0;
             if (pc.bits == 2u) {
-                float p = LLOYD_2B[lo_byte & 3u] * x[base_k]
-                        + LLOYD_2B[(lo_byte >> 2u) & 3u] * x[base_k + 16u]
-                        + LLOYD_2B[(lo_byte >> 4u) & 3u] * x[base_k + 32u]
-                        + LLOYD_2B[(lo_byte >> 6u) & 3u] * x[base_k + 48u];
-                acc = fma(p, sc, acc);
+                for (uint w = 0u; w < 4u; ++w) {
+                    uint lw = w_u32[g_base + w];
+                    uint xb = (g << 4u) + w;
+                    uint b0 = lw & 0xFFu;
+                    uint b1 = (lw >> 8u) & 0xFFu;
+                    uint b2 = (lw >> 16u) & 0xFFu;
+                    uint b3 = (lw >> 24u) & 0xFFu;
+                    p += dot(vec4(LLOYD_2B[b0 & 3u], LLOYD_2B[b1 & 3u], LLOYD_2B[b2 & 3u], LLOYD_2B[b3 & 3u]), x4[xb + 0u]);
+                    p += dot(vec4(LLOYD_2B[(b0 >> 2u) & 3u], LLOYD_2B[(b1 >> 2u) & 3u], LLOYD_2B[(b2 >> 2u) & 3u], LLOYD_2B[(b3 >> 2u) & 3u]), x4[xb + 4u]);
+                    p += dot(vec4(LLOYD_2B[(b0 >> 4u) & 3u], LLOYD_2B[(b1 >> 4u) & 3u], LLOYD_2B[(b2 >> 4u) & 3u], LLOYD_2B[(b3 >> 4u) & 3u]), x4[xb + 8u]);
+                    p += dot(vec4(LLOYD_2B[(b0 >> 6u) & 3u], LLOYD_2B[(b1 >> 6u) & 3u], LLOYD_2B[(b2 >> 6u) & 3u], LLOYD_2B[(b3 >> 6u) & 3u]), x4[xb + 12u]);
+                }
             } else {
                 uint hi0 = w_u32[g_base + 4u];
                 uint hi1 = w_u32[g_base + 5u];
-                uint i0 = (lo_byte & 3u) | (((hi0 >> b) & 1u) << 2u);
-                uint i1 = ((lo_byte >> 2u) & 3u) | (((hi0 >> (b + 16u)) & 1u) << 2u);
-                uint i2 = ((lo_byte >> 4u) & 3u) | (((hi1 >> b) & 1u) << 2u);
-                uint i3 = ((lo_byte >> 6u) & 3u) | (((hi1 >> (b + 16u)) & 1u) << 2u);
-                float p = LLOYD_3B[i0] * x[base_k]
-                        + LLOYD_3B[i1] * x[base_k + 16u]
-                        + LLOYD_3B[i2] * x[base_k + 32u]
-                        + LLOYD_3B[i3] * x[base_k + 48u];
-                acc = fma(p, sc, acc);
+                for (uint w = 0u; w < 4u; ++w) {
+                    uint lw = w_u32[g_base + w];
+                    uint xb = (g << 4u) + w;
+                    uint sh0 = w << 2u;
+                    uint sh1 = sh0 + 16u;
+                    uint b0 = lw & 0xFFu;
+                    uint b1 = (lw >> 8u) & 0xFFu;
+                    uint b2 = (lw >> 16u) & 0xFFu;
+                    uint b3 = (lw >> 24u) & 0xFFu;
+
+                    vec4 v0 = vec4(
+                        LLOYD_3B[(b0 & 3u) | (((hi0 >> (sh0 + 0u)) & 1u) << 2u)],
+                        LLOYD_3B[(b1 & 3u) | (((hi0 >> (sh0 + 1u)) & 1u) << 2u)],
+                        LLOYD_3B[(b2 & 3u) | (((hi0 >> (sh0 + 2u)) & 1u) << 2u)],
+                        LLOYD_3B[(b3 & 3u) | (((hi0 >> (sh0 + 3u)) & 1u) << 2u)]
+                    );
+                    vec4 v1 = vec4(
+                        LLOYD_3B[((b0 >> 2u) & 3u) | (((hi0 >> (sh1 + 0u)) & 1u) << 2u)],
+                        LLOYD_3B[((b1 >> 2u) & 3u) | (((hi0 >> (sh1 + 1u)) & 1u) << 2u)],
+                        LLOYD_3B[((b2 >> 2u) & 3u) | (((hi0 >> (sh1 + 2u)) & 1u) << 2u)],
+                        LLOYD_3B[((b3 >> 2u) & 3u) | (((hi0 >> (sh1 + 3u)) & 1u) << 2u)]
+                    );
+                    vec4 v2 = vec4(
+                        LLOYD_3B[((b0 >> 4u) & 3u) | (((hi1 >> (sh0 + 0u)) & 1u) << 2u)],
+                        LLOYD_3B[((b1 >> 4u) & 3u) | (((hi1 >> (sh0 + 1u)) & 1u) << 2u)],
+                        LLOYD_3B[((b2 >> 4u) & 3u) | (((hi1 >> (sh0 + 2u)) & 1u) << 2u)],
+                        LLOYD_3B[((b3 >> 4u) & 3u) | (((hi1 >> (sh0 + 3u)) & 1u) << 2u)]
+                    );
+                    vec4 v3 = vec4(
+                        LLOYD_3B[((b0 >> 6u) & 3u) | (((hi1 >> (sh1 + 0u)) & 1u) << 2u)],
+                        LLOYD_3B[((b1 >> 6u) & 3u) | (((hi1 >> (sh1 + 1u)) & 1u) << 2u)],
+                        LLOYD_3B[((b2 >> 6u) & 3u) | (((hi1 >> (sh1 + 2u)) & 1u) << 2u)],
+                        LLOYD_3B[((b3 >> 6u) & 3u) | (((hi1 >> (sh1 + 3u)) & 1u) << 2u)]
+                    );
+                    p += dot(v0, x4[xb + 0u]) + dot(v1, x4[xb + 4u]) + dot(v2, x4[xb + 8u]) + dot(v3, x4[xb + 12u]);
+                }
             }
+            acc = fma(p, sc, acc);
         }
     }
 
-    float sg = subgroupAdd(acc);
-    uint sg_size = min(gl_SubgroupSize, 64u);
-    uint sub_in_row = tx / sg_size;
-    if ((tx % sg_size) == 0u) {
-        s_row[ty][sub_in_row] = sg;
+    float tot;
+    if (gl_SubgroupSize == 32u) {
+        tot = subgroupAdd(acc);
+    } else {
+        s_row[ty][tx] = acc;
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (tx < s) s_row[ty][tx] += s_row[ty][tx + s];
+            barrier();
+        }
+        tot = s_row[ty][0];
     }
-    barrier();
 
     if (tx == 0u && row < pc.out_f) {
-        uint n_sub = 64u / sg_size;
-        float tot = 0.0;
-        for (uint s = 0u; s < n_sub; ++s) {
-            tot += s_row[ty][s];
-        }
         if (pc.has_bias != 0u) tot += bias[row];
         y[row] = (pc.add_residual != 0u) ? (y[row] + tot) : tot;
     }
