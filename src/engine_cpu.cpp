@@ -3,8 +3,10 @@
 
 #include "engine_cpu.hpp"
 #include "bacodi_mmap.hpp"
+#include "codi/toolpack.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -113,6 +115,54 @@ inline float fp16_to_f32(uint16_t h) noexcept {
     return _cvtsh_ss(h);
 #else
     return fp16_to_f32_scalar(h);
+#endif
+}
+
+inline float dot_fp16_f32(const uint16_t* __restrict__ w, const float* __restrict__ x, uint32_t n) noexcept {
+    uint32_t k = 0;
+#if defined(CODI_ISA_AVX512)
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    for (; k + 32 <= n; k += 32) {
+        __m512 w0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k)));
+        __m512 w1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k + 16)));
+        acc0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + k), acc0);
+        acc1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x + k + 16), acc1);
+    }
+    __m512 acc = _mm512_add_ps(acc0, acc1);
+    for (; k + 16 <= n; k += 16) {
+        __m512 w0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k)));
+        acc = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + k), acc);
+    }
+    float sum = _mm512_reduce_add_ps(acc);
+    for (; k < n; ++k) sum += fp16_to_f32(w[k]) * x[k];
+    return sum;
+#elif defined(CODI_ISA_AVX2)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; k + 16 <= n; k += 16) {
+        __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k)));
+        __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k + 8)));
+        acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + k), acc0);
+        acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + k + 8), acc1);
+    }
+    __m256 acc = _mm256_add_ps(acc0, acc1);
+    for (; k + 8 <= n; k += 8) {
+        __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + k)));
+        acc = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + k), acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s128 = _mm_add_ps(lo, hi);
+    s128 = _mm_hadd_ps(s128, s128);
+    s128 = _mm_hadd_ps(s128, s128);
+    float sum = _mm_cvtss_f32(s128);
+    for (; k < n; ++k) sum += fp16_to_f32(w[k]) * x[k];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (; k < n; ++k) sum += fp16_to_f32_scalar(w[k]) * x[k];
+    return sum;
 #endif
 }
 
@@ -2616,6 +2666,32 @@ struct CpuEngine {
     static constexpr uint32_t kMaxVerifyTokens = 16;
     MtpCpu mtp;
 
+    // Registro Tool Tree / Hot-Plug .toolpack (CODITP01, zero-copy mmap)
+    struct LoraSiteCpu {
+        const uint16_t* A = nullptr; // [rank, in_f] FP16
+        const uint16_t* B = nullptr; // [out_f, rank] FP16
+        uint16_t rank = 0;
+        uint32_t in_f = 0;
+        uint32_t out_f = 0;
+    };
+    struct LoadedToolpackCpu {
+        bool active = false;
+        uint32_t pack_id = 0;
+        codi::tp::ToolpackFile file;
+        std::vector<LoraSiteCpu> sites; // [num_layers * 12]
+    };
+    struct SlotLoraDescCpu {
+        uint32_t n_packs = 0;
+        uint32_t pack_slot[codi::tp::MAX_ACTIVE_PACKS_PER_SLOT]{};
+        float    weight[codi::tp::MAX_ACTIVE_PACKS_PER_SLOT]{};
+    };
+    std::array<LoadedToolpackCpu, codi::tp::MAX_LOADED_TOOLPACKS> toolpacks{};
+    uint32_t next_pack_id = 1;
+    std::vector<SlotLoraDescCpu> slot_lora;
+    std::vector<float> slot_last_top_conf;
+    std::vector<float> slot_last_prose_score;
+    codi::tp::RouterConfigInternal router_cfg{};
+
     bool bind_tensor(const std::string& name, CpuTensor& out, std::string* err_out) {
         const auto* te = file.find_tensor(name);
         if (!te) {
@@ -2892,6 +2968,9 @@ struct CpuEngine {
         slot_cur_pos.resize(n_slots, 0);
         slot_prefix_len.resize(n_slots, 0);
         slot_x_res.resize(n_slots);
+        slot_lora.resize(n_slots);
+        slot_last_top_conf.resize(n_slots, 0.0f);
+        slot_last_prose_score.resize(n_slots, 1.0f);
         for (uint32_t s = 0; s < n_slots; ++s) {
             if (slot_x_res[s].size() != m.hidden_size) {
                 slot_x_res[s].assign(m.hidden_size, 0.0f);
@@ -2973,6 +3052,11 @@ struct CpuEngine {
                     std::fill(st.recurrent_state.begin(), st.recurrent_state.end(), 0.0f);
                 }
             }
+        }
+        if (slot_id < slot_lora.size()) {
+            slot_lora[slot_id] = SlotLoraDescCpu{};
+            slot_last_top_conf[slot_id] = 0.0f;
+            slot_last_prose_score[slot_id] = 1.0f;
         }
         return true;
     }
@@ -4507,9 +4591,100 @@ struct CpuEngine {
     // -----------------------------------------------------------------------
     // Forward de todas las capas (1 token sobre slot_x_res[slot_id])
     // -----------------------------------------------------------------------
+    uint32_t mlp_interleave_block_cpu() const noexcept {
+        const auto& m = file.manifest();
+        if (is_rotated && had_down_block > 0 && (m.intermediate_size % had_down_block) == 0) {
+            return had_down_block;
+        }
+        return m.intermediate_size;
+    }
+
+    // Aplica suma de LoRAs activos para un slot en (layer_idx, target_id). Retorno inmediato si n_packs == 0 (0 ns en Prosa!).
+    void apply_slot_lora(uint32_t slot_id,
+                         uint32_t layer_idx,
+                         codi::tp::LoraTargetId tid,
+                         const float* x_in,
+                         float* y_out,
+                         uint32_t out_f,
+                         uint32_t in_f,
+                         uint32_t dst_off,
+                         uint32_t mlp_blk) {
+        if (slot_id >= slot_lora.size()) return;
+        const auto& desc = slot_lora[slot_id];
+        if (desc.n_packs == 0) return;
+
+        const size_t site_idx = static_cast<size_t>(layer_idx) * static_cast<size_t>(codi::tp::LoraTargetId::COUNT) +
+                                static_cast<size_t>(tid);
+        const uint16_t tid_u16 = static_cast<uint16_t>(tid);
+
+        float mid[codi::tp::MAX_ACTIVE_PACKS_PER_SLOT][codi::tp::MAX_LORA_RANK];
+        const LoraSiteCpu* active_sites[codi::tp::MAX_ACTIVE_PACKS_PER_SLOT]{};
+        float active_w[codi::tp::MAX_ACTIVE_PACKS_PER_SLOT]{};
+        uint32_t n_hit = 0;
+
+        for (uint32_t p = 0; p < desc.n_packs; ++p) {
+            const uint32_t pslot = desc.pack_slot[p];
+            const auto& tp = toolpacks[pslot];
+            if (!tp.active || site_idx >= tp.sites.size()) continue;
+            const auto& s = tp.sites[site_idx];
+            if (s.rank == 0 || !s.A || !s.B) continue;
+            const uint32_t rmax = std::min<uint32_t>(s.rank, codi::tp::MAX_LORA_RANK);
+            for (uint32_t r = 0; r < rmax; ++r) {
+                mid[n_hit][r] = dot_fp16_f32(s.A + static_cast<size_t>(r) * in_f, x_in, in_f);
+            }
+            active_sites[n_hit] = &s;
+            active_w[n_hit] = desc.weight[p];
+            ++n_hit;
+        }
+        if (n_hit == 0) return;
+
+        auto run_rows = [&](uint32_t r0, uint32_t r1) {
+            for (uint32_t row = r0; row < r1; ++row) {
+                float acc = 0.0f;
+                for (uint32_t h = 0; h < n_hit; ++h) {
+                    const auto* s = active_sites[h];
+                    const uint16_t* b_row = s->B + static_cast<size_t>(row) * s->rank;
+                    float sub = 0.0f;
+                    for (uint32_t r = 0; r < s->rank; ++r) {
+                        sub += fp16_to_f32(b_row[r]) * mid[h][r];
+                    }
+                    acc += active_w[h] * sub;
+                }
+                uint32_t dst_row = dst_off + row;
+                if (tid_u16 == 7 && mlp_blk > 0) {
+                    dst_row = (row / mlp_blk) * (2 * mlp_blk) + (row % mlp_blk);
+                } else if (tid_u16 == 8 && mlp_blk > 0) {
+                    dst_row = (row / mlp_blk) * (2 * mlp_blk) + mlp_blk + (row % mlp_blk);
+                }
+                y_out[dst_row] += acc;
+            }
+        };
+
+        if (out_f >= 2048 && pool.num_threads() > 1) {
+            pool.dispatch(out_f, [&](uint32_t tid_w, uint32_t nt) {
+                const uint32_t chunk = (out_f + nt - 1) / nt;
+                const uint32_t r0 = tid_w * chunk;
+                const uint32_t r1 = std::min(r0 + chunk, out_f);
+                if (r0 < r1) run_rows(r0, r1);
+            });
+        } else {
+            run_rows(0, out_f);
+        }
+    }
+
     void run_all_layers(uint32_t slot_id = 0) {
         const auto& m = file.manifest();
         const uint32_t D = m.hidden_size;
+        const uint32_t conv_dim = 2 * m.linear_num_key_heads * m.linear_key_head_dim +
+                                  m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t val_dim = m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t hv = m.linear_num_value_heads;
+        const uint32_t q_dim = m.num_attention_heads * m.head_dim;
+        const uint32_t q_proj_out = (m.attn_output_gate ? 2u : 1u) * q_dim;
+        const uint32_t kv_dim = m.num_key_value_heads * m.head_dim;
+        const uint32_t inter = m.intermediate_size;
+        const uint32_t mlp_blk = mlp_interleave_block_cpu();
+        const bool has_lora = (slot_id < slot_lora.size() && slot_lora[slot_id].n_packs > 0);
         float* xr = slot_x_res[slot_id].data();
 
         for (uint32_t l = 0; l < m.num_layers; ++l) {
@@ -4520,21 +4695,51 @@ struct CpuEngine {
                 if (lg.gdn.split_qkvz_ab) {
                     dispatch_gemv(pool, x_norm.data(), lg.gdn.w_qkvz, proj_buf.data(), false);
                     dispatch_gemv(pool, x_norm.data(), lg.gdn.w_ab,   ab_buf.data(),   false);
+                    if (has_lora) {
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_QKV, x_norm.data(), proj_buf.data(), conv_dim, D, 0, 0);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_Z,   x_norm.data(), proj_buf.data(), val_dim,  D, conv_dim, 0);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_B,   x_norm.data(), ab_buf.data(),   hv,       D, 0, 0);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_A,   x_norm.data(), ab_buf.data(),   hv,       D, hv, 0);
+                    }
                 } else {
                     dispatch_gemv(pool, x_norm.data(), lg.gdn.w_qkvzba, proj_buf.data(), false);
+                    if (has_lora) {
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_QKV, x_norm.data(), proj_buf.data(), conv_dim, D, 0, 0);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_Z,   x_norm.data(), proj_buf.data(), val_dim,  D, conv_dim, 0);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_B,   x_norm.data(), proj_buf.data(), hv,       D, conv_dim + val_dim, 0);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_A,   x_norm.data(), proj_buf.data(), hv,       D, conv_dim + val_dim + hv, 0);
+                    }
                 }
                 run_gdn_core(lg.gdn, slot_id);
                 dispatch_gemv(pool, gdn_out.data(), lg.gdn.w_out, xr, true);
+                if (has_lora) {
+                    apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_OUT_PROJ, gdn_out.data(), xr, D, lg.gdn.w_out.in_f, 0, 0);
+                }
             } else {
                 dispatch_gemv(pool, x_norm.data(), lg.attn.w_qkvg, proj_buf.data(), false);
+                if (has_lora) {
+                    apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_Q_PROJ, x_norm.data(), proj_buf.data(), q_proj_out, D, 0, 0);
+                    apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_K_PROJ, x_norm.data(), proj_buf.data(), kv_dim,     D, q_proj_out, 0);
+                    apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_V_PROJ, x_norm.data(), proj_buf.data(), kv_dim,     D, q_proj_out + kv_dim, 0);
+                }
                 run_qsa_core(lg.attn, slot_id);
                 dispatch_gemv(pool, attn_out.data(), lg.attn.w_o, xr, true);
+                if (has_lora) {
+                    apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_O_PROJ, attn_out.data(), xr, D, lg.attn.w_o.in_f, 0, 0);
+                }
             }
 
             rmsnorm_f32(xr, lg.post_norm_w, x_norm.data(), D, m.rms_norm_eps);
             dispatch_gemv(pool, x_norm.data(), lg.mlp.w_gate_up, proj_buf.data(), false);
+            if (has_lora) {
+                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::MLP_GATE, x_norm.data(), proj_buf.data(), inter, D, 0, mlp_blk);
+                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::MLP_UP,   x_norm.data(), proj_buf.data(), inter, D, 0, mlp_blk);
+            }
             run_mlp_act();
             dispatch_gemv(pool, mlp_act.data(), lg.mlp.w_down, xr, true);
+            if (has_lora) {
+                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::MLP_DOWN, mlp_act.data(), xr, D, lg.mlp.w_down.in_f, 0, 0);
+            }
         }
         slot_cur_pos[slot_id] += 1;
     }
@@ -4566,7 +4771,24 @@ struct CpuEngine {
     void run_all_layers_multislot(const uint32_t* slot_ids, uint32_t B) {
         const auto& m = file.manifest();
         const uint32_t D      = m.hidden_size;
-        const uint32_t ab_dim = 2 * m.linear_num_value_heads;
+        const uint32_t conv_dim = 2 * m.linear_num_key_heads * m.linear_key_head_dim +
+                                  m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t val_dim = m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t hv      = m.linear_num_value_heads;
+        const uint32_t ab_dim  = 2 * hv;
+        const uint32_t q_dim   = m.num_attention_heads * m.head_dim;
+        const uint32_t q_proj_out = (m.attn_output_gate ? 2u : 1u) * q_dim;
+        const uint32_t kv_dim  = m.num_key_value_heads * m.head_dim;
+        const uint32_t inter   = m.intermediate_size;
+        const uint32_t mlp_blk = mlp_interleave_block_cpu();
+
+        bool any_lora = false;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (slot_ids[b] < slot_lora.size() && slot_lora[slot_ids[b]].n_packs > 0) {
+                any_lora = true;
+                break;
+            }
+        }
 
         for (uint32_t l = 0; l < m.num_layers; ++l) {
             auto& lg = layers[l];
@@ -4583,17 +4805,63 @@ struct CpuEngine {
                     qkvz_out = lg.gdn.w_qkvz.out_f;
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvz, proj_buf_b.data(), B, false);
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_ab,   ab_buf_b.data(),   B, false);
+                    if (any_lora) {
+                        for (uint32_t b = 0; b < B; ++b) {
+                            const float* xb = x_norm_b.data() + static_cast<size_t>(b) * D;
+                            float* pb = proj_buf_b.data() + static_cast<size_t>(b) * qkvz_out;
+                            float* ab = ab_buf_b.data() + static_cast<size_t>(b) * ab_dim;
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_QKV, xb, pb, conv_dim, D, 0, 0);
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_Z,   xb, pb, val_dim,  D, conv_dim, 0);
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_B,   xb, ab, hv,       D, 0, 0);
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_A,   xb, ab, hv,       D, hv, 0);
+                        }
+                    }
                 } else {
                     qkvz_out = lg.gdn.w_qkvzba.out_f;
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvzba, proj_buf_b.data(), B, false);
+                    if (any_lora) {
+                        for (uint32_t b = 0; b < B; ++b) {
+                            const float* xb = x_norm_b.data() + static_cast<size_t>(b) * D;
+                            float* pb = proj_buf_b.data() + static_cast<size_t>(b) * qkvz_out;
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_QKV, xb, pb, conv_dim, D, 0, 0);
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_Z,   xb, pb, val_dim,  D, conv_dim, 0);
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_B,   xb, pb, hv,       D, conv_dim + val_dim, 0);
+                            apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_IN_A,   xb, pb, hv,       D, conv_dim + val_dim + hv, 0);
+                        }
+                    }
                 }
                 run_gdn_core_multislot(lg.gdn, proj_buf_b.data(), qkvz_out, ab_buf_b.data(), ab_dim, gdn_out_b.data(), slot_ids, B);
                 dispatch_gemm_batch(pool, gdn_out_b.data(), x_pack_b.data(), lg.gdn.w_out, x_res_b.data(), B, true);
+                if (any_lora) {
+                    for (uint32_t b = 0; b < B; ++b) {
+                        apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::GDN_OUT_PROJ,
+                                        gdn_out_b.data() + static_cast<size_t>(b) * lg.gdn.w_out.in_f,
+                                        x_res_b.data() + static_cast<size_t>(b) * D,
+                                        D, lg.gdn.w_out.in_f, 0, 0);
+                    }
+                }
             } else {
                 const uint32_t qkvg_out = lg.attn.w_qkvg.out_f;
                 dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.attn.w_qkvg, proj_buf_b.data(), B, false);
+                if (any_lora) {
+                    for (uint32_t b = 0; b < B; ++b) {
+                        const float* xb = x_norm_b.data() + static_cast<size_t>(b) * D;
+                        float* pb = proj_buf_b.data() + static_cast<size_t>(b) * qkvg_out;
+                        apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::ATTN_Q_PROJ, xb, pb, q_proj_out, D, 0, 0);
+                        apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::ATTN_K_PROJ, xb, pb, kv_dim,     D, q_proj_out, 0);
+                        apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::ATTN_V_PROJ, xb, pb, kv_dim,     D, q_proj_out + kv_dim, 0);
+                    }
+                }
                 run_qsa_core_multislot(lg.attn, proj_buf_b.data(), qkvg_out, attn_out_b.data(), slot_ids, B);
                 dispatch_gemm_batch(pool, attn_out_b.data(), x_pack_b.data(), lg.attn.w_o, x_res_b.data(), B, true);
+                if (any_lora) {
+                    for (uint32_t b = 0; b < B; ++b) {
+                        apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::ATTN_O_PROJ,
+                                        attn_out_b.data() + static_cast<size_t>(b) * lg.attn.w_o.in_f,
+                                        x_res_b.data() + static_cast<size_t>(b) * D,
+                                        D, lg.attn.w_o.in_f, 0, 0);
+                    }
+                }
             }
 
             for (uint32_t b = 0; b < B; ++b) {
@@ -4603,8 +4871,24 @@ struct CpuEngine {
                             D, m.rms_norm_eps);
             }
             dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.mlp.w_gate_up, proj_buf_b.data(), B, false);
+            if (any_lora) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    const float* xb = x_norm_b.data() + static_cast<size_t>(b) * D;
+                    float* pb = proj_buf_b.data() + static_cast<size_t>(b) * (2 * inter);
+                    apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::MLP_GATE, xb, pb, inter, D, 0, mlp_blk);
+                    apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::MLP_UP,   xb, pb, inter, D, 0, mlp_blk);
+                }
+            }
             run_mlp_act_batch(proj_buf_b.data(), mlp_act_b.data(), B);
             dispatch_gemm_batch(pool, mlp_act_b.data(), x_pack_b.data(), lg.mlp.w_down, x_res_b.data(), B, true);
+            if (any_lora) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    apply_slot_lora(slot_ids[b], l, codi::tp::LoraTargetId::MLP_DOWN,
+                                    mlp_act_b.data() + static_cast<size_t>(b) * lg.mlp.w_down.in_f,
+                                    x_res_b.data() + static_cast<size_t>(b) * D,
+                                    D, lg.mlp.w_down.in_f, 0, 0);
+                }
+            }
         }
 
         for (uint32_t b = 0; b < B; ++b) {
@@ -4618,8 +4902,18 @@ struct CpuEngine {
         if (n == 0) return true;
         if (static_cast<uint32_t>(slot_cur_pos[slot_id]) + n > static_cast<uint32_t>(slot_prefix_len[slot_id]) + slot_kv_cap) return false;
         const auto& m = file.manifest();
-        const uint32_t D       = m.hidden_size;
-        const uint32_t ab_dim  = 2 * m.linear_num_value_heads;
+        const uint32_t D        = m.hidden_size;
+        const uint32_t conv_dim = 2 * m.linear_num_key_heads * m.linear_key_head_dim +
+                                  m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t val_dim  = m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t hv       = m.linear_num_value_heads;
+        const uint32_t ab_dim   = 2 * hv;
+        const uint32_t q_dim    = m.num_attention_heads * m.head_dim;
+        const uint32_t q_proj_out = (m.attn_output_gate ? 2u : 1u) * q_dim;
+        const uint32_t kv_dim   = m.num_key_value_heads * m.head_dim;
+        const uint32_t inter    = m.intermediate_size;
+        const uint32_t mlp_blk  = mlp_interleave_block_cpu();
+        const bool has_lora = (slot_id < slot_lora.size() && slot_lora[slot_id].n_packs > 0);
 
         size_t offset = 0;
         while (offset < n) {
@@ -4650,17 +4944,63 @@ struct CpuEngine {
                         qkvz_out = lg.gdn.w_qkvz.out_f;
                         dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvz, proj_buf_b.data(), M, false);
                         dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_ab,   ab_buf_b.data(),   M, false);
+                        if (has_lora) {
+                            for (uint32_t t = 0; t < M; ++t) {
+                                const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                                float* pt = proj_buf_b.data() + static_cast<size_t>(t) * qkvz_out;
+                                float* at = ab_buf_b.data() + static_cast<size_t>(t) * ab_dim;
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_QKV, xt, pt, conv_dim, D, 0, 0);
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_Z,   xt, pt, val_dim,  D, conv_dim, 0);
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_B,   xt, at, hv,       D, 0, 0);
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_A,   xt, at, hv,       D, hv, 0);
+                            }
+                        }
                     } else {
                         qkvz_out = lg.gdn.w_qkvzba.out_f;
                         dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvzba, proj_buf_b.data(), M, false);
+                        if (has_lora) {
+                            for (uint32_t t = 0; t < M; ++t) {
+                                const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                                float* pt = proj_buf_b.data() + static_cast<size_t>(t) * qkvz_out;
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_QKV, xt, pt, conv_dim, D, 0, 0);
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_Z,   xt, pt, val_dim,  D, conv_dim, 0);
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_B,   xt, pt, hv,       D, conv_dim + val_dim, 0);
+                                apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_IN_A,   xt, pt, hv,       D, conv_dim + val_dim + hv, 0);
+                            }
+                        }
                     }
                     run_gdn_core_batch(lg.gdn, proj_buf_b.data(), qkvz_out, ab_buf_b.data(), ab_dim, gdn_out_b.data(), M, slot_id);
                     dispatch_gemm_batch(pool, gdn_out_b.data(), x_pack_b.data(), lg.gdn.w_out, x_res_b.data(), M, true);
+                    if (has_lora) {
+                        for (uint32_t t = 0; t < M; ++t) {
+                            apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::GDN_OUT_PROJ,
+                                            gdn_out_b.data() + static_cast<size_t>(t) * lg.gdn.w_out.in_f,
+                                            x_res_b.data() + static_cast<size_t>(t) * D,
+                                            D, lg.gdn.w_out.in_f, 0, 0);
+                        }
+                    }
                 } else {
                     const uint32_t qkvg_out = lg.attn.w_qkvg.out_f;
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.attn.w_qkvg, proj_buf_b.data(), M, false);
+                    if (has_lora) {
+                        for (uint32_t t = 0; t < M; ++t) {
+                            const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                            float* pt = proj_buf_b.data() + static_cast<size_t>(t) * qkvg_out;
+                            apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_Q_PROJ, xt, pt, q_proj_out, D, 0, 0);
+                            apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_K_PROJ, xt, pt, kv_dim,     D, q_proj_out, 0);
+                            apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_V_PROJ, xt, pt, kv_dim,     D, q_proj_out + kv_dim, 0);
+                        }
+                    }
                     run_qsa_core_batch(lg.attn, proj_buf_b.data(), qkvg_out, attn_out_b.data(), M, slot_cur_pos[slot_id], slot_id);
                     dispatch_gemm_batch(pool, attn_out_b.data(), x_pack_b.data(), lg.attn.w_o, x_res_b.data(), M, true);
+                    if (has_lora) {
+                        for (uint32_t t = 0; t < M; ++t) {
+                            apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::ATTN_O_PROJ,
+                                            attn_out_b.data() + static_cast<size_t>(t) * lg.attn.w_o.in_f,
+                                            x_res_b.data() + static_cast<size_t>(t) * D,
+                                            D, lg.attn.w_o.in_f, 0, 0);
+                        }
+                    }
                 }
 
                 for (uint32_t t = 0; t < M; ++t) {
@@ -4670,8 +5010,24 @@ struct CpuEngine {
                                 D, m.rms_norm_eps);
                 }
                 dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.mlp.w_gate_up, proj_buf_b.data(), M, false);
+                if (has_lora) {
+                    for (uint32_t t = 0; t < M; ++t) {
+                        const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                        float* pt = proj_buf_b.data() + static_cast<size_t>(t) * (2 * inter);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::MLP_GATE, xt, pt, inter, D, 0, mlp_blk);
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::MLP_UP,   xt, pt, inter, D, 0, mlp_blk);
+                    }
+                }
                 run_mlp_act_batch(proj_buf_b.data(), mlp_act_b.data(), M);
                 dispatch_gemm_batch(pool, mlp_act_b.data(), x_pack_b.data(), lg.mlp.w_down, x_res_b.data(), M, true);
+                if (has_lora) {
+                    for (uint32_t t = 0; t < M; ++t) {
+                        apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::MLP_DOWN,
+                                        mlp_act_b.data() + static_cast<size_t>(t) * lg.mlp.w_down.in_f,
+                                        x_res_b.data() + static_cast<size_t>(t) * D,
+                                        D, lg.mlp.w_down.in_f, 0, 0);
+                    }
+                }
             }
 
             std::memcpy(slot_x_res[slot_id].data(),
@@ -4685,6 +5041,272 @@ struct CpuEngine {
 
     bool prefill(const uint32_t* ids, size_t n) {
         return prefill_slot(0, ids, n);
+    }
+
+    bool step_codi_batch(const uint32_t* slot_ids, size_t batch_size, uint32_t num_steps) {
+        if (hibernated || !slot_ids || batch_size == 0) return false;
+        for (size_t i = 0; i < batch_size; ++i) {
+            if (slot_ids[i] >= max_slots) return false;
+            if (static_cast<uint32_t>(slot_cur_pos[slot_ids[i]]) + num_steps > static_cast<uint32_t>(slot_prefix_len[slot_ids[i]]) + slot_kv_cap) return false;
+        }
+        if (num_steps == 0) return true;
+        const auto& m = file.manifest();
+        const uint32_t D = m.hidden_size;
+
+        size_t off = 0;
+        while (off < batch_size) {
+            const uint32_t B = static_cast<uint32_t>(std::min<size_t>(kCpuPrefillTile, batch_size - off));
+            const uint32_t* sids = slot_ids + off;
+            if (B == 1) {
+                uint32_t sid = sids[0];
+                for (uint32_t s = 0; s < num_steps; ++s) {
+                    run_codi_bridge(sid);
+                    run_all_layers(sid);
+                }
+                off += 1;
+                continue;
+            }
+            for (uint32_t b = 0; b < B; ++b) {
+                std::memcpy(x_res_b.data() + static_cast<size_t>(b) * D, slot_x_res[sids[b]].data(), D * sizeof(float));
+            }
+            for (uint32_t step = 0; step < num_steps; ++step) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    run_codi_bridge_vec(x_res_b.data() + static_cast<size_t>(b) * D, codi_a.data(), codi_b.data());
+                }
+                run_all_layers_multislot(sids, B);
+            }
+            for (uint32_t b = 0; b < B; ++b) {
+                std::memcpy(slot_x_res[sids[b]].data(), x_res_b.data() + static_cast<size_t>(b) * D, D * sizeof(float));
+            }
+            off += B;
+        }
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool Tree Jerárquico — Hot-Plug .toolpack (CODITP01, zero-copy mmap)
+    // -------------------------------------------------------------------------
+    bool load_toolpack(const char* path, uint32_t* out_pack_id, std::string* err_out) {
+        if (hibernated || !path) {
+            if (err_out) *err_out = "Engine hibernated or null toolpack path";
+            return false;
+        }
+        codi::tp::ToolpackFile tf;
+        if (!tf.open(path, true, err_out)) return false;
+
+        const auto& m = file.manifest();
+        const uint32_t sign_seed = file.has_hadamard() ? file.hadamard().meta.sign_seed : 0u;
+        if (!tf.validate_against_model(m.hidden_size, m.intermediate_size, m.num_layers,
+                                       is_rotated, sign_seed, had_down_block, had_o_block, had_out_block,
+                                       nullptr, err_out)) {
+            return false;
+        }
+
+        int free_slot = -1;
+        for (uint32_t i = 0; i < codi::tp::MAX_LOADED_TOOLPACKS; ++i) {
+            if (toolpacks[i].active) {
+                if (toolpacks[i].file.branch_name() == tf.branch_name()) {
+                    if (err_out) *err_out = "Toolpack branch already loaded: " + tf.branch_name();
+                    return false;
+                }
+            } else if (free_slot < 0) {
+                free_slot = static_cast<int>(i);
+            }
+        }
+        if (free_slot < 0) {
+            if (err_out) *err_out = "Maximum number of loaded toolpacks (64) reached";
+            return false;
+        }
+
+        const uint32_t pslot = static_cast<uint32_t>(free_slot);
+        const size_t n_sites = static_cast<size_t>(m.num_layers) * static_cast<size_t>(codi::tp::LoraTargetId::COUNT);
+
+        auto& tp = toolpacks[pslot];
+        tp.active = true;
+        tp.pack_id = next_pack_id++;
+        tp.file = std::move(tf);
+        tp.sites.assign(n_sites, LoraSiteCpu{});
+        for (const auto& e : tp.file.entries()) {
+            const size_t site = static_cast<size_t>(e.layer_idx) * static_cast<size_t>(codi::tp::LoraTargetId::COUNT) +
+                                static_cast<size_t>(e.target_id);
+            tp.sites[site].A = tp.file.a_ptr(e);
+            tp.sites[site].B = tp.file.b_ptr(e);
+            tp.sites[site].rank = e.rank;
+            tp.sites[site].in_f = e.in_features;
+            tp.sites[site].out_f = e.out_features;
+        }
+
+        if (out_pack_id) *out_pack_id = tp.pack_id;
+        return true;
+    }
+
+    bool unload_toolpack(uint32_t pack_id) {
+        if (hibernated || pack_id == 0) return false;
+        int found = -1;
+        for (uint32_t i = 0; i < codi::tp::MAX_LOADED_TOOLPACKS; ++i) {
+            if (toolpacks[i].active && toolpacks[i].pack_id == pack_id) {
+                found = static_cast<int>(i);
+                break;
+            }
+        }
+        if (found < 0) return false;
+        const uint32_t pslot = static_cast<uint32_t>(found);
+
+        for (uint32_t s = 0; s < slot_lora.size(); ++s) {
+            auto& desc = slot_lora[s];
+            uint32_t dst = 0;
+            for (uint32_t p = 0; p < desc.n_packs; ++p) {
+                if (desc.pack_slot[p] != pslot) {
+                    desc.pack_slot[dst] = desc.pack_slot[p];
+                    desc.weight[dst] = desc.weight[p];
+                    ++dst;
+                }
+            }
+            desc.n_packs = dst;
+            for (uint32_t p = dst; p < codi::tp::MAX_ACTIVE_PACKS_PER_SLOT; ++p) {
+                desc.pack_slot[p] = 0;
+                desc.weight[p] = 0.0f;
+            }
+        }
+
+        auto& tp = toolpacks[pslot];
+        tp.sites.clear();
+        tp.file.close();
+        tp.active = false;
+        tp.pack_id = 0;
+        return true;
+    }
+
+    bool list_toolpacks(codi_toolpack_info_t* out_infos, size_t max_infos, size_t* out_count) const {
+        if (!out_count) return false;
+        size_t count = 0;
+        for (const auto& tp : toolpacks) {
+            if (!tp.active) continue;
+            if (out_infos && count < max_infos) {
+                codi_toolpack_info_t info{};
+                const auto& h = tp.file.header();
+                const auto& rm = tp.file.router_meta();
+                info.pack_id = tp.pack_id;
+                info.flags = h.flags;
+                info.lora_rank_max = h.lora_rank_max;
+                info.num_lora_entries = h.num_lora_entries;
+                info.router_mode = rm.router_mode;
+                info.tree_depth = rm.tree_depth;
+                info.threshold_tau = rm.threshold_tau;
+                info.file_bytes = tp.file.file_size();
+                info.vram_bytes = tp.file.file_size();
+                std::strncpy(info.branch_name, tp.file.branch_name().c_str(), sizeof(info.branch_name) - 1);
+                std::strncpy(info.parent_branch, tp.file.parent_branch().c_str(), sizeof(info.parent_branch) - 1);
+                std::strncpy(info.path, tp.file.path().c_str(), sizeof(info.path) - 1);
+                out_infos[count] = info;
+            }
+            ++count;
+        }
+        *out_count = count;
+        return true;
+    }
+
+    bool route_slot(uint32_t slot_id, uint32_t* out_pack_ids, float* out_weights,
+                    size_t max_k, size_t* out_n_selected) {
+        if (hibernated || slot_id >= max_slots || !out_n_selected) return false;
+        const uint32_t D = file.manifest().hidden_size;
+
+        std::vector<codi::tp::RouterCandidate> cands;
+        for (const auto& tp : toolpacks) {
+            if (!tp.active) continue;
+            codi::tp::RouterCandidate c{};
+            const auto& h = tp.file.header();
+            const auto& rm = tp.file.router_meta();
+            c.pack_id = tp.pack_id;
+            c.flags = h.flags;
+            c.router_mode = rm.router_mode;
+            c.priority = rm.priority;
+            c.num_lora_entries = h.num_lora_entries;
+            c.threshold_tau = rm.threshold_tau;
+            c.router_bias = rm.router_bias;
+            c.router_temperature = rm.router_temperature;
+            c.neg_weight = rm.neg_weight;
+            c.branch_name = tp.file.branch_name();
+            c.parent_branch = tp.file.parent_branch();
+            c.prototype = tp.file.prototype().empty() ? nullptr : tp.file.prototype().data();
+            c.router_w = tp.file.router_w().empty() ? nullptr : tp.file.router_w().data();
+            c.neg_prototype = tp.file.neg_prototype().empty() ? nullptr : tp.file.neg_prototype().data();
+            cands.push_back(std::move(c));
+        }
+
+        auto res = codi::tp::evaluate_tool_tree_router(slot_x_res[slot_id].data(), D, cands, router_cfg, max_k);
+        slot_last_top_conf[slot_id] = res.top_confidence;
+        slot_last_prose_score[slot_id] = res.prose_score;
+        *out_n_selected = res.n_selected;
+        for (uint32_t i = 0; i < res.n_selected && i < max_k; ++i) {
+            out_pack_ids[i] = res.pack_ids[i];
+            out_weights[i] = res.weights[i];
+        }
+        return true;
+    }
+
+    bool get_slot_route_confidence(uint32_t slot_id, float* out_top_conf, float* out_prose_score) const {
+        if (slot_id >= max_slots || slot_id >= slot_last_top_conf.size()) return false;
+        if (out_top_conf) *out_top_conf = slot_last_top_conf[slot_id];
+        if (out_prose_score) *out_prose_score = slot_last_prose_score[slot_id];
+        return true;
+    }
+
+    bool set_slot_toolpacks(uint32_t slot_id, const uint32_t* pack_ids, const float* weights, size_t n_packs) {
+        if (hibernated || slot_id >= max_slots || n_packs > codi::tp::MAX_ACTIVE_PACKS_PER_SLOT) return false;
+        SlotLoraDescCpu desc{};
+        desc.n_packs = static_cast<uint32_t>(n_packs);
+        for (size_t i = 0; i < n_packs; ++i) {
+            int found = -1;
+            for (uint32_t s = 0; s < codi::tp::MAX_LOADED_TOOLPACKS; ++s) {
+                if (toolpacks[s].active && toolpacks[s].pack_id == pack_ids[i]) {
+                    found = static_cast<int>(s);
+                    break;
+                }
+            }
+            if (found < 0) return false;
+            desc.pack_slot[i] = static_cast<uint32_t>(found);
+            desc.weight[i] = weights[i];
+        }
+        slot_lora[slot_id] = desc;
+        return true;
+    }
+
+    bool set_router_config(const codi_router_config_t* cfg_in) {
+        if (!cfg_in) return false;
+        router_cfg.prose_threshold = cfg_in->prose_threshold;
+        router_cfg.multi_branch_tau = cfg_in->multi_branch_tau;
+        router_cfg.multi_branch_ratio = cfg_in->multi_branch_ratio;
+        router_cfg.merge_gain = cfg_in->merge_gain;
+        router_cfg.max_active_packs = std::min<uint32_t>(cfg_in->max_active_packs, codi::tp::MAX_ACTIVE_PACKS_PER_SLOT);
+        router_cfg.commit_steps = cfg_in->commit_steps;
+        return true;
+    }
+
+    bool get_router_config(codi_router_config_t* out_cfg) const {
+        if (!out_cfg) return false;
+        std::memset(out_cfg, 0, sizeof(*out_cfg));
+        out_cfg->prose_threshold = router_cfg.prose_threshold;
+        out_cfg->multi_branch_tau = router_cfg.multi_branch_tau;
+        out_cfg->multi_branch_ratio = router_cfg.multi_branch_ratio;
+        out_cfg->merge_gain = router_cfg.merge_gain;
+        out_cfg->max_active_packs = router_cfg.max_active_packs;
+        out_cfg->commit_steps = router_cfg.commit_steps;
+        return true;
+    }
+
+    size_t get_toolpack_trie_json(uint32_t pack_id, char* out_buf, size_t buf_cap) const {
+        for (const auto& tp : toolpacks) {
+            if (tp.active && tp.pack_id == pack_id) {
+                const auto& j = tp.file.trie_json();
+                if (!out_buf || buf_cap == 0) return j.size();
+                size_t n = std::min(j.size(), buf_cap - 1);
+                if (n > 0) std::memcpy(out_buf, j.data(), n);
+                out_buf[n] = '\0';
+                return j.size();
+            }
+        }
+        return 0;
     }
 
     bool run_codi_batch(const uint32_t* slot_ids, size_t batch_size, uint32_t num_steps, uint32_t* out_first_tokens) {
@@ -5023,9 +5645,19 @@ struct CpuEngine {
 
         const uint32_t M = static_cast<uint32_t>(std::min<size_t>(n_draft, kMaxVerifyTokens));
         const auto& m = file.manifest();
-        const uint32_t D      = m.hidden_size;
-        const uint32_t V      = m.active_vocab_size;
-        const uint32_t ab_dim = 2 * m.linear_num_value_heads;
+        const uint32_t D        = m.hidden_size;
+        const uint32_t V        = m.active_vocab_size;
+        const uint32_t conv_dim = 2 * m.linear_num_key_heads * m.linear_key_head_dim +
+                                  m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t val_dim  = m.linear_num_value_heads * m.linear_value_head_dim;
+        const uint32_t hv       = m.linear_num_value_heads;
+        const uint32_t ab_dim   = 2 * hv;
+        const uint32_t q_dim    = m.num_attention_heads * m.head_dim;
+        const uint32_t q_proj_out = (m.attn_output_gate ? 2u : 1u) * q_dim;
+        const uint32_t kv_dim   = m.num_key_value_heads * m.head_dim;
+        const uint32_t inter    = m.intermediate_size;
+        const uint32_t mlp_blk  = mlp_interleave_block_cpu();
+        const bool has_lora = (!slot_lora.empty() && slot_lora[0].n_packs > 0);
         const int32_t start_pos = slot_cur_pos[0];
 
         // 1. Backup paralelo de estados GDN (conv_state + S) en buffers pre-alocados
@@ -5060,18 +5692,64 @@ struct CpuEngine {
                     qkvz_out = lg.gdn.w_qkvz.out_f;
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvz, lg.gdn.verify_qkvz_b.data(), M, false);
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_ab,   lg.gdn.verify_ab_b.data(),   M, false);
+                    if (has_lora) {
+                        for (uint32_t t = 0; t < M; ++t) {
+                            const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                            float* pt = lg.gdn.verify_qkvz_b.data() + static_cast<size_t>(t) * qkvz_out;
+                            float* at = lg.gdn.verify_ab_b.data() + static_cast<size_t>(t) * ab_dim;
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_QKV, xt, pt, conv_dim, D, 0, 0);
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_Z,   xt, pt, val_dim,  D, conv_dim, 0);
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_B,   xt, at, hv,       D, 0, 0);
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_A,   xt, at, hv,       D, hv, 0);
+                        }
+                    }
                 } else {
                     qkvz_out = lg.gdn.w_qkvzba.out_f;
                     dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.gdn.w_qkvzba, lg.gdn.verify_qkvz_b.data(), M, false);
+                    if (has_lora) {
+                        for (uint32_t t = 0; t < M; ++t) {
+                            const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                            float* pt = lg.gdn.verify_qkvz_b.data() + static_cast<size_t>(t) * qkvz_out;
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_QKV, xt, pt, conv_dim, D, 0, 0);
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_Z,   xt, pt, val_dim,  D, conv_dim, 0);
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_B,   xt, pt, hv,       D, conv_dim + val_dim, 0);
+                            apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_IN_A,   xt, pt, hv,       D, conv_dim + val_dim + hv, 0);
+                        }
+                    }
                 }
                 run_gdn_core_batch(lg.gdn, lg.gdn.verify_qkvz_b.data(), qkvz_out,
                                    lg.gdn.verify_ab_b.data(), ab_dim, gdn_out_b.data(), M);
                 dispatch_gemm_batch(pool, gdn_out_b.data(), x_pack_b.data(), lg.gdn.w_out, x_res_b.data(), M, true);
+                if (has_lora) {
+                    for (uint32_t t = 0; t < M; ++t) {
+                        apply_slot_lora(0, l, codi::tp::LoraTargetId::GDN_OUT_PROJ,
+                                        gdn_out_b.data() + static_cast<size_t>(t) * lg.gdn.w_out.in_f,
+                                        x_res_b.data() + static_cast<size_t>(t) * D,
+                                        D, lg.gdn.w_out.in_f, 0, 0);
+                    }
+                }
             } else {
                 const uint32_t qkvg_out = lg.attn.w_qkvg.out_f;
                 dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.attn.w_qkvg, proj_buf_b.data(), M, false);
+                if (has_lora) {
+                    for (uint32_t t = 0; t < M; ++t) {
+                        const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                        float* pt = proj_buf_b.data() + static_cast<size_t>(t) * qkvg_out;
+                        apply_slot_lora(0, l, codi::tp::LoraTargetId::ATTN_Q_PROJ, xt, pt, q_proj_out, D, 0, 0);
+                        apply_slot_lora(0, l, codi::tp::LoraTargetId::ATTN_K_PROJ, xt, pt, kv_dim,     D, q_proj_out, 0);
+                        apply_slot_lora(0, l, codi::tp::LoraTargetId::ATTN_V_PROJ, xt, pt, kv_dim,     D, q_proj_out + kv_dim, 0);
+                    }
+                }
                 run_qsa_core_batch(lg.attn, proj_buf_b.data(), qkvg_out, attn_out_b.data(), M, start_pos);
                 dispatch_gemm_batch(pool, attn_out_b.data(), x_pack_b.data(), lg.attn.w_o, x_res_b.data(), M, true);
+                if (has_lora) {
+                    for (uint32_t t = 0; t < M; ++t) {
+                        apply_slot_lora(0, l, codi::tp::LoraTargetId::ATTN_O_PROJ,
+                                        attn_out_b.data() + static_cast<size_t>(t) * lg.attn.w_o.in_f,
+                                        x_res_b.data() + static_cast<size_t>(t) * D,
+                                        D, lg.attn.w_o.in_f, 0, 0);
+                    }
+                }
             }
 
             for (uint32_t t = 0; t < M; ++t) {
@@ -5081,8 +5759,24 @@ struct CpuEngine {
                             D, m.rms_norm_eps);
             }
             dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lg.mlp.w_gate_up, proj_buf_b.data(), M, false);
+            if (has_lora) {
+                for (uint32_t t = 0; t < M; ++t) {
+                    const float* xt = x_norm_b.data() + static_cast<size_t>(t) * D;
+                    float* pt = proj_buf_b.data() + static_cast<size_t>(t) * (2 * inter);
+                    apply_slot_lora(0, l, codi::tp::LoraTargetId::MLP_GATE, xt, pt, inter, D, 0, mlp_blk);
+                    apply_slot_lora(0, l, codi::tp::LoraTargetId::MLP_UP,   xt, pt, inter, D, 0, mlp_blk);
+                }
+            }
             run_mlp_act_batch(proj_buf_b.data(), mlp_act_b.data(), M);
             dispatch_gemm_batch(pool, mlp_act_b.data(), x_pack_b.data(), lg.mlp.w_down, x_res_b.data(), M, true);
+            if (has_lora) {
+                for (uint32_t t = 0; t < M; ++t) {
+                    apply_slot_lora(0, l, codi::tp::LoraTargetId::MLP_DOWN,
+                                    mlp_act_b.data() + static_cast<size_t>(t) * lg.mlp.w_down.in_f,
+                                    x_res_b.data() + static_cast<size_t>(t) * D,
+                                    D, lg.mlp.w_down.in_f, 0, 0);
+                }
+            }
         }
 
         // 3. lm_head batcheado sobre los M tokens (lee lm_head 1 SOLA VEZ!) + argmax determinista
@@ -5427,6 +6121,91 @@ int codi_engine_mtp_draft(codi_engine_t* eng,
                           uint32_t* out_draft_tokens) {
     if (!eng || !out_draft_tokens || n_draft == 0 || n_draft > 8) return -1;
     return eng->eng->mtp_draft(cur_token_id, n_draft, out_draft_tokens) ? 0 : -1;
+}
+
+int codi_engine_load_toolpack(codi_engine_t* eng,
+                              const char* path,
+                              uint32_t* out_pack_id,
+                              char* err_buf,
+                              size_t err_cap) {
+    if (!eng || !path) {
+        codi::cpu::copy_err("eng or path is null", err_buf, err_cap);
+        return -1;
+    }
+    std::string err;
+    if (!eng->eng->load_toolpack(path, out_pack_id, &err)) {
+        codi::cpu::copy_err(err, err_buf, err_cap);
+        return -1;
+    }
+    return 0;
+}
+
+int codi_engine_unload_toolpack(codi_engine_t* eng, uint32_t pack_id) {
+    if (!eng || pack_id == 0) return -1;
+    return eng->eng->unload_toolpack(pack_id) ? 0 : -1;
+}
+
+int codi_engine_list_toolpacks(codi_engine_t* eng,
+                               codi_toolpack_info_t* out_infos,
+                               size_t max_infos,
+                               size_t* out_count) {
+    if (!eng || !out_count) return -1;
+    return eng->eng->list_toolpacks(out_infos, max_infos, out_count) ? 0 : -1;
+}
+
+int codi_engine_step_codi_batch(codi_engine_t* eng,
+                                const uint32_t* slot_ids,
+                                size_t batch_size,
+                                uint32_t num_steps) {
+    if (!eng || !slot_ids || batch_size == 0) return -1;
+    return eng->eng->step_codi_batch(slot_ids, batch_size, num_steps) ? 0 : -1;
+}
+
+int codi_engine_route_slot(codi_engine_t* eng,
+                           uint32_t slot_id,
+                           uint32_t* out_pack_ids,
+                           float* out_weights,
+                           size_t max_k,
+                           size_t* out_n_selected) {
+    if (!eng || !out_n_selected) return -1;
+    if (max_k > 0 && (!out_pack_ids || !out_weights)) return -1;
+    return eng->eng->route_slot(slot_id, out_pack_ids, out_weights, max_k, out_n_selected) ? 0 : -1;
+}
+
+int codi_engine_get_slot_route_confidence(codi_engine_t* eng,
+                                          uint32_t slot_id,
+                                          float* out_top_confidence,
+                                          float* out_prose_score) {
+    if (!eng) return -1;
+    return eng->eng->get_slot_route_confidence(slot_id, out_top_confidence, out_prose_score) ? 0 : -1;
+}
+
+int codi_engine_set_slot_toolpacks(codi_engine_t* eng,
+                                   uint32_t slot_id,
+                                   const uint32_t* pack_ids,
+                                   const float* weights,
+                                   size_t n_packs) {
+    if (!eng || n_packs > CODI_MAX_ACTIVE_PACKS_PER_SLOT) return -1;
+    if (n_packs > 0 && (!pack_ids || !weights)) return -1;
+    return eng->eng->set_slot_toolpacks(slot_id, pack_ids, weights, n_packs) ? 0 : -1;
+}
+
+int codi_engine_set_router_config(codi_engine_t* eng, const codi_router_config_t* cfg) {
+    if (!eng || !cfg) return -1;
+    return eng->eng->set_router_config(cfg) ? 0 : -1;
+}
+
+int codi_engine_get_router_config(codi_engine_t* eng, codi_router_config_t* out_cfg) {
+    if (!eng || !out_cfg) return -1;
+    return eng->eng->get_router_config(out_cfg) ? 0 : -1;
+}
+
+size_t codi_engine_get_toolpack_trie_json(codi_engine_t* eng,
+                                          uint32_t pack_id,
+                                          char* out_buf,
+                                          size_t buf_cap) {
+    if (!eng || pack_id == 0) return 0;
+    return eng->eng->get_toolpack_trie_json(pack_id, out_buf, buf_cap);
 }
 
 int codi_cpu_set_threads(codi_engine_t* eng, int32_t num_threads) {

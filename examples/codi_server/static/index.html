@@ -565,6 +565,91 @@
     margin-bottom: 4px;
   }
 
+  /* Tool Tree Hot-Plug panel */
+  .tt-block {
+    border-top: 1px solid var(--border);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tt-form {
+    display: flex;
+    gap: 6px;
+  }
+
+  .tt-form input {
+    flex: 1;
+    min-width: 0;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
+    padding: 5px 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    outline: none;
+  }
+
+  .tt-form input:focus { border-color: var(--amber); }
+
+  .tt-status {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    min-height: 14px;
+  }
+
+  .tt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .tt-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 5px 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+
+  .tt-item-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .tt-branch {
+    color: var(--amber);
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tt-meta {
+    color: var(--muted);
+    font-size: 10px;
+  }
+
+  .tt-del-btn {
+    padding: 2px 7px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--red);
+    border-color: rgba(239, 68, 68, 0.35);
+    background: var(--red-dim);
+  }
+
   details.raw-prom {
     border-top: 1px solid var(--border);
     padding: 10px 12px;
@@ -735,6 +820,21 @@
       </div>
     </div>
 
+    <div class="tt-block" id="toolTreePanel">
+      <div class="hs-head">
+        <span>Tool Tree (Hot-Plug)</span>
+        <span style="color:var(--muted)">Packs: <strong id="ttPacksCount" style="color:var(--green)">0</strong> · Multi: <strong id="ttMultiCount" style="color:var(--amber)">0</strong></span>
+      </div>
+      <div class="tt-form">
+        <input id="toolpackPathInput" type="text" placeholder="/ruta/rama.toolpack" autocomplete="off" />
+        <button id="loadToolpackBtn" type="button" class="burst-btn">+ Cargar</button>
+      </div>
+      <div id="ttStatusMsg" class="tt-status"></div>
+      <div id="toolpackList" class="tt-list">
+        <div class="tt-meta">Sin .toolpack cargados (modo base / prosa)</div>
+      </div>
+    </div>
+
     <details id="rawPromDetails" class="raw-prom">
       <summary>Ver texto crudo /metrics (Prometheus 0.0.4)</summary>
       <pre id="rawPromPre">Cargando...</pre>
@@ -808,6 +908,33 @@
     return html;
   }
 
+  function renderRouteBadge(metrics) {
+    const packs = Array.isArray(metrics?.routed_packs) ? metrics.routed_packs : [];
+    if (packs.length === 0) {
+      return '<span class="badge">ROUTE <strong>PROSA</strong></span>';
+    }
+    if (packs.length === 1) {
+      const p = packs[0];
+      const w = Number(p.weight ?? 1.0).toFixed(2);
+      return `<span class="badge amber">ROUTE <strong>${escapeHtml(p.name)} (${w})</strong></span>`;
+    }
+    const p0 = packs[0];
+    const p1 = packs[1];
+    const w0 = Number(p0.weight ?? 0.5).toFixed(2);
+    const w1 = Number(p1.weight ?? 0.5).toFixed(2);
+    return `<span class="badge amber">MULTI <strong>${escapeHtml(p0.name)} (${w0}) + ${escapeHtml(p1.name)} (${w1})</strong></span>`;
+  }
+
+  function renderMetricsBadges(metrics) {
+    return (
+      renderRouteBadge(metrics) +
+      `<span class="badge">TTFT <strong>${metrics.ttft_ms}ms</strong></span>` +
+      `<span class="badge">Total <strong>${metrics.total_ms}ms</strong></span>` +
+      `<span class="badge"><strong>${metrics.decode_tps}</strong> tok/s</span>` +
+      `<span class="badge amber"><strong>${escapeHtml(metrics.batch_mode || 'single')}</strong></span>`
+    );
+  }
+
   function appendMessage(role, content, metrics) {
     const wrap = document.createElement('div');
     wrap.className = 'msg ' + role;
@@ -817,11 +944,7 @@
     if (metrics) {
       const b = document.createElement('div');
       b.className = 'msg-badges';
-      b.innerHTML =
-        `<span class="badge">TTFT <strong>${metrics.ttft_ms}ms</strong></span>` +
-        `<span class="badge">Total <strong>${metrics.total_ms}ms</strong></span>` +
-        `<span class="badge"><strong>${metrics.decode_tps}</strong> tok/s</span>` +
-        `<span class="badge amber"><strong>${escapeHtml(metrics.batch_mode || 'single')}</strong></span>`;
+      b.innerHTML = renderMetricsBadges(metrics);
       wrap.appendChild(b);
     }
     chatLog.appendChild(wrap);
@@ -923,12 +1046,7 @@
         if (data.codi_metrics) {
           const b = document.createElement('div');
           b.className = 'msg-badges';
-          const cm = data.codi_metrics;
-          b.innerHTML =
-            `<span class="badge">TTFT <strong>${cm.ttft_ms}ms</strong></span>` +
-            `<span class="badge">Total <strong>${cm.total_ms}ms</strong></span>` +
-            `<span class="badge"><strong>${cm.decode_tps}</strong> tok/s</span>` +
-            `<span class="badge amber"><strong>${escapeHtml(cm.batch_mode)}</strong></span>`;
+          b.innerHTML = renderMetricsBadges(data.codi_metrics);
           assistantNode.appendChild(b);
         }
         return;
@@ -973,11 +1091,7 @@
       if (finalMetrics) {
         const b = document.createElement('div');
         b.className = 'msg-badges';
-        b.innerHTML =
-          `<span class="badge">TTFT <strong>${finalMetrics.ttft_ms}ms</strong></span>` +
-          `<span class="badge">Total <strong>${finalMetrics.total_ms}ms</strong></span>` +
-          `<span class="badge"><strong>${finalMetrics.decode_tps}</strong> tok/s</span>` +
-          `<span class="badge amber"><strong>${escapeHtml(finalMetrics.batch_mode)}</strong></span>`;
+        b.innerHTML = renderMetricsBadges(finalMetrics);
         assistantNode.appendChild(b);
       }
     } catch (e) {
@@ -1113,7 +1227,14 @@
             document.getElementById('cosVal' + k).textContent = v.toFixed(2);
           }
         }
+
+        if (m.tooltree) {
+          document.getElementById('ttPacksCount').textContent = String(m.tooltree.loaded_packs || 0);
+          document.getElementById('ttMultiCount').textContent = String(m.tooltree.multi_branch_total || 0);
+        }
       }
+
+      await refreshToolpacks();
 
       const tResp = await fetch('/api/telemetry?limit=40', { headers: authHeaders() });
       if (tResp.ok) {
@@ -1147,7 +1268,95 @@
     }
   }
 
+  async function refreshToolpacks() {
+    const listEl = document.getElementById('toolpackList');
+    try {
+      const resp = await fetch('/v1/toolpacks', { headers: authHeaders() });
+      if (!resp.ok) return;
+      const payload = await resp.json();
+      const packs = payload.data || [];
+      document.getElementById('ttPacksCount').textContent = String(packs.length);
+      if (packs.length === 0) {
+        listEl.innerHTML = '<div class="tt-meta">Sin .toolpack cargados (modo base / prosa)</div>';
+        return;
+      }
+      listEl.innerHTML = packs.map(p => {
+        const indent = p.parent_branch ? 'padding-left:14px;' : '';
+        const sizeMb = ((p.file_bytes || 0) / (1024 * 1024)).toFixed(1);
+        return `<div class="tt-item" style="${indent}">
+          <div class="tt-item-info">
+            <span class="tt-branch">${escapeHtml(p.branch_name)}</span>
+            <span class="tt-meta">id=${p.pack_id} · r=${p.lora_rank_max} · ${sizeMb} MiB · ${escapeHtml(p.status || 'loaded')}</span>
+          </div>
+          <button type="button" class="tt-del-btn" data-pack-id="${p.pack_id}" title="Descargar pack">×</button>
+        </div>`;
+      }).join('');
+      listEl.querySelectorAll('.tt-del-btn').forEach(btn => {
+        btn.addEventListener('click', () => unloadToolpack(Number(btn.dataset.packId)));
+      });
+    } catch (_) {}
+  }
+
+  async function loadToolpackFromInput() {
+    const inp = document.getElementById('toolpackPathInput');
+    const stEl = document.getElementById('ttStatusMsg');
+    const path = (inp.value || '').trim();
+    if (!path) {
+      stEl.style.color = 'var(--red)';
+      stEl.textContent = 'Ingresá la ruta del .toolpack';
+      return;
+    }
+    stEl.style.color = 'var(--muted)';
+    stEl.textContent = 'Cargando...';
+    try {
+      const resp = await fetch('/v1/toolpacks/load', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ path })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        stEl.style.color = 'var(--red)';
+        stEl.textContent = `HTTP ${resp.status}: ${data.error?.message || resp.statusText}`;
+        return;
+      }
+      inp.value = '';
+      stEl.style.color = 'var(--green)';
+      stEl.textContent = `Cargado: ${data.toolpack?.branch_name || path}`;
+      await refreshToolpacks();
+    } catch (e) {
+      stEl.style.color = 'var(--red)';
+      stEl.textContent = `Error: ${e.message}`;
+    }
+  }
+
+  async function unloadToolpack(packId) {
+    const stEl = document.getElementById('ttStatusMsg');
+    try {
+      const resp = await fetch(`/v1/toolpacks/${packId}`, {
+        method: 'DELETE',
+        headers: authHeaders()
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        stEl.style.color = 'var(--red)';
+        stEl.textContent = `HTTP ${resp.status}: ${data.error?.message || resp.statusText}`;
+        return;
+      }
+      stEl.style.color = 'var(--amber)';
+      stEl.textContent = `Descargado pack_id=${packId}`;
+      await refreshToolpacks();
+    } catch (e) {
+      stEl.style.color = 'var(--red)';
+      stEl.textContent = `Error: ${e.message}`;
+    }
+  }
+
   sendBtn.addEventListener('click', () => sendChat());
+  document.getElementById('loadToolpackBtn').addEventListener('click', () => loadToolpackFromInput());
+  document.getElementById('toolpackPathInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); loadToolpackFromInput(); }
+  });
   clearBtn.addEventListener('click', () => { chatHistory = []; chatLog.innerHTML = ''; burstBox.classList.remove('visible'); });
   document.getElementById('useSysPromptCheck').addEventListener('change', e => {
     document.getElementById('sysPromptWrap').style.display = e.target.checked ? 'block' : 'none';

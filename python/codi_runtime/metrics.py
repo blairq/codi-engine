@@ -12,6 +12,7 @@ TTFT_BUCKETS = (0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0)
 ITL_BUCKETS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0)
 E2E_BUCKETS = (0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0)
 LOGIT_MARGIN_BUCKETS = (0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+ROUTER_CONFIDENCE_BUCKETS = (0.1, 0.25, 0.4, 0.5, 0.65, 0.8, 0.9, 0.95, 0.99)
 
 
 @dataclass
@@ -121,6 +122,13 @@ class PrometheusMetrics:
         self._logit_entropy_last = 0.0
         self._numerical_anomalies = {"nan": 0, "inf": 0, "overflow": 0}
 
+        # Tool Tree routing & hot-plug metrics
+        self._tooltree_loaded_packs = 0
+        self._tooltree_routes_total: dict[str, int] = {"prose": 0}
+        self._tooltree_multi_branch_total = 0
+        self._tooltree_router_confidence = _Histogram(ROUTER_CONFIDENCE_BUCKETS)
+        self._tooltree_router_confidence_last = 0.0
+
     def set_model_memory(self, weights_bytes: int, state_bytes: int, slots_max: int) -> None:
         with self._lock:
             self._model_weights_bytes = max(0, int(weights_bytes))
@@ -181,6 +189,30 @@ class PrometheusMetrics:
     def observe_e2e(self, seconds: float) -> None:
         with self._lock:
             self._e2e.observe(seconds)
+
+    def set_tooltree_loaded_packs(self, count: int) -> None:
+        with self._lock:
+            self._tooltree_loaded_packs = max(0, int(count))
+
+    def observe_tooltree_route(self, decision: Any) -> None:
+        packs = getattr(decision, "packs", None)
+        if packs is None and isinstance(decision, dict):
+            packs = decision.get("packs") or []
+        packs = list(packs or [])
+        conf = float(
+            getattr(decision, "confidence", decision.get("confidence", 0.0) if isinstance(decision, dict) else 0.0)
+        )
+        with self._lock:
+            self._tooltree_router_confidence.observe(conf)
+            self._tooltree_router_confidence_last = conf
+            if not packs:
+                self._tooltree_routes_total["prose"] = self._tooltree_routes_total.get("prose", 0) + 1
+            else:
+                for p in packs:
+                    branch = str(getattr(p, "name", p["name"] if isinstance(p, dict) else str(p)))
+                    self._tooltree_routes_total[branch] = self._tooltree_routes_total.get(branch, 0) + 1
+                if len(packs) >= 2:
+                    self._tooltree_multi_branch_total += 1
 
     def observe_telemetry(self, event: StepTelemetryEvent, *, anomaly_kind: str | None = None) -> None:
         with self._lock:
@@ -311,6 +343,30 @@ class PrometheusMetrics:
                 f'codi_numerical_anomalies_total{{kind="nan"}} {self._numerical_anomalies["nan"]}',
                 f'codi_numerical_anomalies_total{{kind="inf"}} {self._numerical_anomalies["inf"]}',
                 f'codi_numerical_anomalies_total{{kind="overflow"}} {self._numerical_anomalies["overflow"]}',
+                "# HELP codi_tooltree_loaded_packs Current number of loaded Tool Tree .toolpack adapters.",
+                "# TYPE codi_tooltree_loaded_packs gauge",
+                f"codi_tooltree_loaded_packs {self._tooltree_loaded_packs}",
+                "# HELP codi_tooltree_routes_total Total Tool Tree routing decisions by branch name or prose.",
+                "# TYPE codi_tooltree_routes_total counter",
+            ])
+            for branch in sorted(self._tooltree_routes_total.keys()):
+                safe_branch = branch.replace("\\", "\\\\").replace('"', '\\"')
+                lines.append(
+                    f'codi_tooltree_routes_total{{branch="{safe_branch}"}} {self._tooltree_routes_total[branch]}'
+                )
+            lines.extend([
+                "# HELP codi_tooltree_multi_branch_total Total Tool Tree top-2 multi-branch compositions.",
+                "# TYPE codi_tooltree_multi_branch_total counter",
+                f"codi_tooltree_multi_branch_total {self._tooltree_multi_branch_total}",
+            ])
+            lines.extend(self._tooltree_router_confidence.render(
+                "codi_tooltree_router_confidence",
+                "Histogram of Tool Tree router confidence scores.",
+            ))
+            lines.extend([
+                "# HELP codi_tooltree_router_confidence_last Latest Tool Tree router confidence score.",
+                "# TYPE codi_tooltree_router_confidence_last gauge",
+                f"codi_tooltree_router_confidence_last {self._tooltree_router_confidence_last:.6f}",
             ])
 
         return "\n".join(lines) + "\n"
@@ -347,5 +403,12 @@ class PrometheusMetrics:
                     "logit_margin_last": round(self._logit_margin_last, 3),
                     "logit_entropy": round(self._logit_entropy_last, 3),
                     "numerical_anomalies_total": dict(self._numerical_anomalies),
+                },
+                "tooltree": {
+                    "loaded_packs": self._tooltree_loaded_packs,
+                    "routes_total": dict(self._tooltree_routes_total),
+                    "multi_branch_total": self._tooltree_multi_branch_total,
+                    "router_confidence_p50": round(self._tooltree_router_confidence.percentile(0.50), 4),
+                    "router_confidence_last": round(self._tooltree_router_confidence_last, 4),
                 },
             }

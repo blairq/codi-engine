@@ -1,4 +1,4 @@
-"""Generic, domain-agnostic training and .bacodi export suite for codi-engine."""
+"""Generic, domain-agnostic training, .bacodi export, and Tool Tree (.toolpack) suite for codi-engine."""
 from __future__ import annotations
 
 from .dataset import (
@@ -11,14 +11,67 @@ from .dataset import (
     load_splits,
     normalize_kind,
 )
+from .prepare_base import PrepareBaseConfig, prepare_base_model
+from .toolpack_io import (
+    CodiToolpackHeader,
+    CodiToolpackLoraEntry,
+    CodiToolpackRouterMeta,
+    CodiToolpackTrieHeader,
+    LoraTargetId,
+    RouterMode,
+    ToolpackFile,
+    ToolpackFlags,
+    ToolpackWriter,
+    compute_base_fingerprint,
+    rotate_lora_pair_fp64,
+    rotate_vector_q_res_fp64,
+    update_toolpack_router,
+)
+from .train_toolpack import (
+    TOOLPACK_PROFILES,
+    RouterTrainConfig,
+    ToolpackTrainConfig,
+    build_branch_trie_json,
+    evaluate_router_decision,
+    fit_binary_branch_router,
+    fit_joint_multibranch_router,
+    train_router,
+    train_toolpack,
+    verify_lora_rotation_parity,
+)
 
 __all__ = [
+    "CodiToolpackHeader",
+    "CodiToolpackLoraEntry",
+    "CodiToolpackRouterMeta",
+    "CodiToolpackTrieHeader",
     "CorpusExample",
     "CorpusStats",
+    "LoraTargetId",
+    "PrepareBaseConfig",
+    "RouterMode",
+    "RouterTrainConfig",
+    "TOOLPACK_PROFILES",
+    "ToolpackFile",
+    "ToolpackFlags",
+    "ToolpackTrainConfig",
+    "ToolpackWriter",
+    "build_branch_trie_json",
+    "compute_base_fingerprint",
     "detect_common_prefix",
+    "evaluate_router_decision",
+    "fit_binary_branch_router",
+    "fit_joint_multibranch_router",
     "format_messages_chatml",
     "inspect_corpus",
     "load_corpus_file",
     "load_splits",
     "normalize_kind",
+    "prepare_base_model",
+    "rotate_lora_pair_fp64",
+    "rotate_vector_q_res_fp64",
+    "train_router",
+    "train_toolpack",
+    "update_toolpack_router",
+    "verify_lora_rotation_parity",
 ]

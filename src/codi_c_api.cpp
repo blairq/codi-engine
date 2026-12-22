@@ -28,6 +28,19 @@ struct CapiBridge {
     static bool load_mtp(Engine& e, const char* mtp_path, std::string* err_out);
     static bool has_mtp(Engine& e);
     static bool mtp_draft(Engine& e, uint32_t cur_token_id, uint32_t n_draft, uint32_t* out_draft_tokens);
+    static bool load_toolpack(Engine& e, const char* path, uint32_t* out_pack_id, std::string* err_out);
+    static bool unload_toolpack(Engine& e, uint32_t pack_id);
+    static bool list_toolpacks(Engine& e, codi_toolpack_info_t* out_infos, size_t max_infos, size_t* out_count);
+    static bool step_codi_batch(Engine& e, const uint32_t* slot_ids, size_t batch_size, uint32_t num_steps);
+    static bool route_slot(Engine& e, uint32_t slot_id, uint32_t* out_pack_ids, float* out_weights,
+                           size_t max_k, size_t* out_n_selected);
+    static bool get_slot_route_confidence(Engine& e, uint32_t slot_id, float* out_top_confidence,
+                                          float* out_prose_score);
+    static bool set_slot_toolpacks(Engine& e, uint32_t slot_id, const uint32_t* pack_ids,
+                                   const float* weights, size_t n_packs);
+    static bool set_router_config(Engine& e, const codi_router_config_t* cfg);
+    static bool get_router_config(Engine& e, codi_router_config_t* out_cfg);
+    static size_t get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out_buf, size_t buf_cap);
 };
 } // namespace codi
 
@@ -217,6 +230,91 @@ int codi_engine_mtp_draft(codi_engine_t* eng,
                           uint32_t* out_draft_tokens) {
     if (!eng || !out_draft_tokens || n_draft == 0 || n_draft > 8) return -1;
     return codi::CapiBridge::mtp_draft(*eng->engine, cur_token_id, n_draft, out_draft_tokens) ? 0 : -1;
+}
+
+int codi_engine_load_toolpack(codi_engine_t* eng,
+                              const char* path,
+                              uint32_t* out_pack_id,
+                              char* err_buf,
+                              size_t err_cap) {
+    if (!eng || !path) {
+        copy_err("eng or path is null", err_buf, err_cap);
+        return -1;
+    }
+    std::string err;
+    if (!codi::CapiBridge::load_toolpack(*eng->engine, path, out_pack_id, &err)) {
+        copy_err(err, err_buf, err_cap);
+        return -1;
+    }
+    return 0;
+}
+
+int codi_engine_unload_toolpack(codi_engine_t* eng, uint32_t pack_id) {
+    if (!eng || pack_id == 0) return -1;
+    return codi::CapiBridge::unload_toolpack(*eng->engine, pack_id) ? 0 : -1;
+}
+
+int codi_engine_list_toolpacks(codi_engine_t* eng,
+                               codi_toolpack_info_t* out_infos,
+                               size_t max_infos,
+                               size_t* out_count) {
+    if (!eng || !out_count) return -1;
+    return codi::CapiBridge::list_toolpacks(*eng->engine, out_infos, max_infos, out_count) ? 0 : -1;
+}
+
+int codi_engine_step_codi_batch(codi_engine_t* eng,
+                                const uint32_t* slot_ids,
+                                size_t batch_size,
+                                uint32_t num_steps) {
+    if (!eng || !slot_ids || batch_size == 0) return -1;
+    return codi::CapiBridge::step_codi_batch(*eng->engine, slot_ids, batch_size, num_steps) ? 0 : -1;
+}
+
+int codi_engine_route_slot(codi_engine_t* eng,
+                           uint32_t slot_id,
+                           uint32_t* out_pack_ids,
+                           float* out_weights,
+                           size_t max_k,
+                           size_t* out_n_selected) {
+    if (!eng || !out_n_selected) return -1;
+    if (max_k > 0 && (!out_pack_ids || !out_weights)) return -1;
+    return codi::CapiBridge::route_slot(*eng->engine, slot_id, out_pack_ids, out_weights, max_k, out_n_selected) ? 0 : -1;
+}
+
+int codi_engine_get_slot_route_confidence(codi_engine_t* eng,
+                                          uint32_t slot_id,
+                                          float* out_top_confidence,
+                                          float* out_prose_score) {
+    if (!eng) return -1;
+    return codi::CapiBridge::get_slot_route_confidence(*eng->engine, slot_id, out_top_confidence, out_prose_score) ? 0 : -1;
+}
+
+int codi_engine_set_slot_toolpacks(codi_engine_t* eng,
+                                   uint32_t slot_id,
+                                   const uint32_t* pack_ids,
+                                   const float* weights,
+                                   size_t n_packs) {
+    if (!eng || n_packs > CODI_MAX_ACTIVE_PACKS_PER_SLOT) return -1;
+    if (n_packs > 0 && (!pack_ids || !weights)) return -1;
+    return codi::CapiBridge::set_slot_toolpacks(*eng->engine, slot_id, pack_ids, weights, n_packs) ? 0 : -1;
+}
+
+int codi_engine_set_router_config(codi_engine_t* eng, const codi_router_config_t* cfg) {
+    if (!eng || !cfg) return -1;
+    return codi::CapiBridge::set_router_config(*eng->engine, cfg) ? 0 : -1;
+}
+
+int codi_engine_get_router_config(codi_engine_t* eng, codi_router_config_t* out_cfg) {
+    if (!eng || !out_cfg) return -1;
+    return codi::CapiBridge::get_router_config(*eng->engine, out_cfg) ? 0 : -1;
+}
+
+size_t codi_engine_get_toolpack_trie_json(codi_engine_t* eng,
+                                          uint32_t pack_id,
+                                          char* out_buf,
+                                          size_t buf_cap) {
+    if (!eng || pack_id == 0) return 0;
+    return codi::CapiBridge::get_toolpack_trie_json(*eng->engine, pack_id, out_buf, buf_cap);
 }
 
 } // extern "C"

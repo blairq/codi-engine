@@ -426,4 +426,49 @@ void launch_argmax_deterministic_batch(
     int batch_b,
     cudaStream_t stream);
 
+// 7) Super-Kernel LoRA ToolPack (CODITP01) — 0 spills, multi-slot heterogéneo, 100% capturable en CUDA Graph
+struct LoraMatrixPairGpu {
+    const __half* A;       // [rank, in_f] FP16 row-major (256B aligned; nullptr si ausente)
+    const __half* B_T;     // [rank, out_f] FP16 row-major transpuesto (100% coalesced en Stage B)
+    uint16_t      rank;    // 0 si no existe para esta (pack, layer, target)
+    uint16_t      pad;
+    uint32_t      in_f;
+    uint32_t      out_f;
+    uint32_t      dst_off; // Offset base en proj_buf/ab_buf (0 para salidas a x_res)
+};
+
+struct SlotLoraDescGpu {
+    uint32_t n_packs;       // 0..4
+    uint32_t pack_slot[4];  // Índice interno 0..63 en d_pack_table
+    float    weight[4];     // g_p
+};
+
+void launch_transpose_fp16(
+    const __half* d_src,
+    __half* d_dst,
+    int rows,
+    int cols,
+    cudaStream_t stream);
+
+void launch_lora_apply_batch(
+    const float* d_x,
+    int x_stride,
+    float* d_y,
+    int y_stride,
+    const LoraMatrixPairGpu* d_pack_table,
+    const SlotLoraDescGpu* d_slot_lora,
+    const uint32_t* d_slot_ids_or_null,
+    uint32_t fixed_slot_id,
+    float* d_lora_mid_b,
+    int num_layers,
+    int layer_idx,
+    int target_id,
+    int out_f,
+    int in_f,
+    int dst_off,
+    int mlp_interleave_blk,
+    int max_rank,
+    int batch_m,
+    cudaStream_t stream);
+
 } // namespace codi::cuda_kernels

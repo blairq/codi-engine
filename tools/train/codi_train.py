@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Unified CLI orchestrator for codi-engine training & .bacodi export.
+"""Unified CLI orchestrator for codi-engine training, .bacodi export & Tool Tree packs.
 
 Subcommands:
-  inspect  Analyze a JSONL corpus file or directory (counts, kinds, common prefix).
-  train    Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).
-  export   Export one or more .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).
-  mtp      Train an experimental recursive MTP prose head (opt-in).
-  all      Run inspect -> train -> export (and -> mtp only with --with-mtp).
+  inspect       Analyze a JSONL corpus file or directory (counts, kinds, common prefix).
+  train         Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).
+  export        Export one or more .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).
+  mtp           Train an experimental recursive MTP prose head (opt-in).
+  prepare-base  Prepare & export a clean frozen base .bacodi ready for hot-plug .toolpacks.
+  toolpack      Train & export a modular .toolpack (CODITP01) LoRA branch + Trie + router.
+  router        Calibrate the joint Tool Tree router across installed .toolpacks (~10s).
+  all           Run inspect -> train -> export (and -> mtp only with --with-mtp).
 
 All subcommands accept `--config path/to/config.json`; explicit CLI flags always
 override values from the JSON config file.
@@ -25,6 +28,14 @@ if str(ROOT) not in sys.path:
 
 from tools.train.dataset import inspect_corpus
 from tools.train.exporter_bacodi import ExportConfig, export_bacodi_profiles
+from tools.train.prepare_base import PrepareBaseConfig, prepare_base_model
+from tools.train.train_toolpack import (
+    TOOLPACK_PROFILES,
+    RouterTrainConfig,
+    ToolpackTrainConfig,
+    train_router,
+    train_toolpack,
+)
 from tools.train.trainer_codi import TrainConfig, train_lora
 from tools.train.trainer_mtp import MtpConfig, train_mtp_head
 
@@ -180,6 +191,79 @@ def build_parser() -> argparse.ArgumentParser:
     p_mtp.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
     _add_mtp_args(p_mtp)
 
+    # prepare-base
+    p_pb = sub.add_parser(
+        "prepare-base",
+        help="Prepare & export a clean frozen base .bacodi (0 <tools>, 0 default system prompt) for .toolpack branches.",
+    )
+    p_pb.add_argument("--config", default=None, help="Path to JSON config file.")
+    p_pb.add_argument("--base", dest="base_model", default=None, help="Base HF model ID or local path.")
+    p_pb.add_argument("--output", dest="output_dir", default=None, help="Output directory for base .bacodi and base_meta.json.")
+    p_pb.add_argument("--model-prefix", default=None, help="Filename prefix for base .bacodi files (default: base).")
+    p_pb.add_argument("--profiles", default=None, help="Comma-separated .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).")
+    p_pb.add_argument("--vocab-max", type=int, default=None, help="Broad active vocabulary size (default: 49152).")
+    p_pb.add_argument("--codi-steps", type=int, default=None, help="CODI latent steps K (default: 4).")
+    p_pb.add_argument("--data", dest="data_path", default=None, help="Optional neutral CODI pre-tuning corpus.")
+    p_pb.add_argument("--vocab-corpus", dest="vocab_corpus", default=None, help="Optional corpus JSONL/dir used only to protect active vocabulary tokens (no pre-tuning).")
+    p_pb.add_argument(
+        "--no-prefix-snapshot",
+        dest="no_prefix_snapshot",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Export without system prefix snapshot (default: True).",
+    )
+    p_pb.add_argument("--rotate-hadamard", action=argparse.BooleanOptionalAction, default=None, help="Apply FP64 Hadamard rotation (default: True).")
+    p_pb.add_argument("--n-calib", type=int, default=None, help="Number of calibration texts for rotated Hessians.")
+    p_pb.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
+
+    # toolpack
+    p_tp = sub.add_parser(
+        "toolpack",
+        help="Train & export a single modular .toolpack (CODITP01) LoRA branch + Trie + router.",
+    )
+    p_tp.add_argument("--config", default=None, help="Path to JSON config file.")
+    p_tp.add_argument("--base", dest="base_model", default=None, help="Frozen base HF model ID or base_merged/ path.")
+    p_tp.add_argument("--bacodi", dest="bacodi_path", default=None, help="Path to frozen base .bacodi file.")
+    p_tp.add_argument("--branch", dest="branch_name", default=None, help="Unique branch name (e.g. calendar, devops/git).")
+    p_tp.add_argument("--parent", dest="parent_branch", default=None, help="Optional parent branch name for hierarchical levels 2..4.")
+    p_tp.add_argument("--description", default=None, help="Short branch description stored in metadata JSON.")
+    p_tp.add_argument("--data", dest="data_path", default=None, help="Branch JSONL corpus file or directory.")
+    p_tp.add_argument("--negatives", dest="negatives_path", default=None, help="Optional prose/negative JSONL corpus.")
+    p_tp.add_argument("--output", dest="output_path", default=None, help="Output .toolpack file path.")
+    p_tp.add_argument("--profile", choices=sorted(TOOLPACK_PROFILES), default=None, help="Layer/projection profile (default: toolpack_std).")
+    p_tp.add_argument("--lora-r", type=int, default=None, help="LoRA rank r (default: 8).")
+    p_tp.add_argument("--lora-alpha", type=float, default=None, help="LoRA alpha (default: 8.0).")
+    p_tp.add_argument("--lora-dropout", type=float, default=None, help="LoRA dropout (default: 0.05).")
+    p_tp.add_argument("--epochs", type=float, default=None, help="Training epochs (default: 3.0).")
+    p_tp.add_argument("--lr", type=float, default=None, help="Peak learning rate (default: 3e-4).")
+    p_tp.add_argument("--batch-size", type=int, default=None, help="Effective batch size (default: 8).")
+    p_tp.add_argument("--micro-batch", type=int, default=None, help="Micro-batch size (default: 2).")
+    p_tp.add_argument("--commit-steps", type=int, default=None, help="Post-routing CODI commit steps with LoRA (default: 1).")
+    p_tp.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
+    p_tp.add_argument("--function-weight", type=float, default=None, help="Loss multiplier for tool examples (default: 4.0).")
+    p_tp.add_argument("--max-steps", type=int, default=None, help="Stop after N steps (0 = full epochs).")
+    p_tp.add_argument("--tree-depth", type=int, default=None, help="Tree depth 1..4 (default: 1).")
+    p_tp.add_argument("--priority", type=int, default=None, help="Deterministic tie-break priority (default: 0).")
+    p_tp.add_argument("--seed", type=int, default=None, help="Random seed.")
+    p_tp.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
+
+    # router
+    p_rt = sub.add_parser(
+        "router",
+        help="Calibrate the joint Tool Tree router across installed .toolpacks (~10s, no LoRA retraining).",
+    )
+    p_rt.add_argument("--config", default=None, help="Path to JSON config file.")
+    p_rt.add_argument("--base", dest="base_model", default=None, help="Frozen base HF model ID or base_merged/ path.")
+    p_rt.add_argument("--bacodi", dest="bacodi_path", default=None, help="Path to frozen base .bacodi file.")
+    p_rt.add_argument("--toolpacks", default=None, help="Directory or comma-separated list of .toolpack files.")
+    p_rt.add_argument("--data", dest="data_path", default=None, help="Multi-branch labeled JSONL file (`branch`: prose | <name> | <a+b>).")
+    p_rt.add_argument("--l2-reg", type=float, default=None, help="L2 regularization strength (default: 0.01).")
+    p_rt.add_argument("--prose-threshold", type=float, default=None, help="Prose cutoff threshold (default: 0.50).")
+    p_rt.add_argument("--multi-branch-tau", type=float, default=None, help="Minimum score for 2nd branch in top-2 (default: 0.45).")
+    p_rt.add_argument("--multi-branch-ratio", type=float, default=None, help="Minimum q2/q1 ratio for top-2 (default: 0.65).")
+    p_rt.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
+    p_rt.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
+
     # all
     p_all = sub.add_parser("all", help="Run full pipeline: inspect -> train -> export (and -> mtp with --with-mtp).")
     _add_common_args(p_all)
@@ -289,6 +373,46 @@ def _build_mtp_config(
     )
 
 
+def _build_prepare_base_config(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> PrepareBaseConfig:
+    defaults = {f.name: getattr(PrepareBaseConfig(), f.name) for f in PrepareBaseConfig.__dataclass_fields__.values()}
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    merged = merge_config_and_cli(cfg_dict, "prepare_base", cli_overrides, defaults)
+    if not merged["output_dir"]:
+        raise SystemExit("prepare-base: missing --output (or output_dir in --config)")
+    merged["profiles"] = _parse_profiles(merged["profiles"])
+    return PrepareBaseConfig(**merged)
+
+
+def _build_toolpack_config(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> ToolpackTrainConfig:
+    defaults = {f.name: getattr(ToolpackTrainConfig(), f.name) for f in ToolpackTrainConfig.__dataclass_fields__.values()}
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    merged = merge_config_and_cli(cfg_dict, "toolpack", cli_overrides, defaults)
+    for req_key, flag in (
+        ("bacodi_path", "--bacodi"),
+        ("branch_name", "--branch"),
+        ("data_path", "--data"),
+        ("output_path", "--output"),
+    ):
+        if not merged[req_key]:
+            raise SystemExit(f"toolpack: missing {flag} (or {req_key} in --config)")
+    return ToolpackTrainConfig(**merged)
+
+
+def _build_router_config(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> RouterTrainConfig:
+    defaults = {f.name: getattr(RouterTrainConfig(), f.name) for f in RouterTrainConfig.__dataclass_fields__.values()}
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    merged = merge_config_and_cli(cfg_dict, "router", cli_overrides, defaults)
+    merged["toolpacks"] = _parse_profiles(merged["toolpacks"])
+    for req_key, flag in (
+        ("bacodi_path", "--bacodi"),
+        ("toolpacks", "--toolpacks"),
+        ("data_path", "--data"),
+    ):
+        if not merged[req_key]:
+            raise SystemExit(f"router: missing {flag} (or {req_key} in --config)")
+    return RouterTrainConfig(**merged)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -311,6 +435,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "mtp":
         mcfg = _build_mtp_config(args, cfg_dict)
         train_mtp_head(mcfg)
+        return 0
+
+    if args.command == "prepare-base":
+        pbcfg = _build_prepare_base_config(args, cfg_dict)
+        prepare_base_model(pbcfg)
+        return 0
+
+    if args.command == "toolpack":
+        tpcfg = _build_toolpack_config(args, cfg_dict)
+        train_toolpack(tpcfg)
+        return 0
+
+    if args.command == "router":
+        rcfg = _build_router_config(args, cfg_dict)
+        train_router(rcfg)
         return 0
 
     if args.command == "all":
