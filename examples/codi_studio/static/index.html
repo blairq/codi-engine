@@ -900,7 +900,7 @@
       </svg>
       <span>codi-studio</span>
     </div>
-    <div class="workspace-chip" id="top-workdir" title="Active workspace">—</div>
+    <button type="button" class="workspace-chip" id="top-workdir" onclick="goStep(0)" style="cursor:pointer;" title="Cambiar proyecto / credenciales HF">—</button>
   </div>
   <div class="topbar-right">
     <div class="hw-pill" id="top-hw-badge">Detecting hardware…</div>
@@ -921,8 +921,77 @@
   <main class="stage">
     <div class="stage-inner">
 
+      <!-- ==================== STEP 0: PROJECTS & HUGGING FACE ==================== -->
+      <section class="step-panel active" id="step-0">
+        <div class="step-header">
+          <div>
+            <h1>Proyectos & Credenciales Hugging Face</h1>
+            <p>Organizá múltiples proyectos aislados en tu Drive/disco (compartiendo el mismo <span class="mono">.bacodi</span> base para no recuantizar dos veces), configurá tu token de Hugging Face y el repo destino.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" onclick="openNewProjectModal()">+ Nuevo Proyecto</button>
+          </div>
+        </div>
+
+        <div class="two-col section-block">
+          <div class="panel-box">
+            <h2 class="section-heading">
+              <span>🔑 Credenciales Hugging Face</span>
+              <span class="chip" id="s0-hf-chip">Sin verificar</span>
+            </h2>
+            <div class="field" style="margin-bottom:10px;">
+              <label>HF Token (<span class="mono">hf_...</span> — nunca se escribe en logs)</label>
+              <input type="password" id="s0-hf-token" class="mono" placeholder="hf_..." autocomplete="off" />
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <label class="checkbox-row" style="font-size:12px;">
+                <input type="checkbox" id="s0-hf-save" checked />
+                <span>Guardar token en este workspace (<span class="mono">0600</span>)</span>
+              </label>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-s0-test-hf" onclick="testHfToken()">Probar Token HF</button>
+            </div>
+            <div id="s0-hf-info" style="font-size:12px;color:var(--text-2);">Si cargaste <span class="mono">HF_TOKEN</span> en Colab Secrets, tocá <strong>Probar Token HF</strong> directamente sin pegarlo.</div>
+          </div>
+
+          <div class="panel-box">
+            <h2 class="section-heading">
+              <span>📁 Proyecto Activo</span>
+              <span class="chip ok" id="s0-proj-id-chip">default</span>
+            </h2>
+            <div class="field-grid" style="margin-bottom:10px;">
+              <div class="field">
+                <label>Nombre del proyecto</label>
+                <input type="text" id="s0-proj-name" placeholder="Mi Asistente de Tools" />
+              </div>
+              <div class="field">
+                <label>Repo Hugging Face (<span class="mono">usuario/repo</span>)</label>
+                <input type="text" id="s0-proj-repo" class="mono" placeholder="usuario/mi-codi-model" oninput="updateHfLinkPreview()" />
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label>Descripción corta</label>
+              <input type="text" id="s0-proj-desc" placeholder="Árbol modular de herramientas CODI..." />
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--border);margin-bottom:10px;">
+              <span style="font-size:12px;color:var(--text-2);">Link HF: <a id="s0-hf-link" href="#" target="_blank" rel="noopener" class="mono" style="color:#38bdf8;text-decoration:none;">—</a></span>
+              <button type="button" class="btn btn-success btn-sm" onclick="saveActiveProjectMeta()">Guardar proyecto</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-box section-block">
+          <h2 class="section-heading">
+            <span>📚 Proyectos encontrados en el Workspace</span>
+            <span class="mono" style="font-size:11.5px;color:var(--muted);" id="s0-root-dir">—</span>
+          </h2>
+          <div id="s0-projects-list">
+            <div class="empty-state">Cargando proyectos...</div>
+          </div>
+        </div>
+      </section>
+
       <!-- ==================== STEP 1: BASE MODEL & HARDWARE ==================== -->
-      <section class="step-panel active" id="step-1">
+      <section class="step-panel" id="step-1">
         <div class="step-header">
           <div>
             <h1 data-i18n="s1_title">Modelo Base Congelado & Hardware</h1>
@@ -1596,6 +1665,34 @@
   </div>
 </div>
 
+<div class="codi-modal-backdrop" id="modal-project" onclick="if(event.target===this)closeModal('modal-project')">
+  <div class="codi-modal">
+    <div class="codi-modal-head">
+      <h3>Nuevo Proyecto CODI</h3>
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-project')">✕</button>
+    </div>
+    <div class="field">
+      <label>Nombre del proyecto</label>
+      <input type="text" id="mp-name" placeholder="ej: Domótica Casa, Soporte SaaS..." oninput="syncNewProjRepoPreview()" />
+    </div>
+    <div class="field">
+      <label>Repo Hugging Face (<span class="mono">usuario/nombre-repo</span>)</label>
+      <input type="text" id="mp-repo" class="mono" placeholder="usuario/domotica-codi" oninput="syncNewProjLinkPreview()" />
+    </div>
+    <div class="field">
+      <label>Descripción corta (opcional)</label>
+      <input type="text" id="mp-desc" placeholder="Modular Tool Tree for ..." />
+    </div>
+    <div style="padding:8px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--border);font-size:12px;" class="mono">
+      Link destino: <span id="mp-link-preview" style="color:#38bdf8;">https://huggingface.co/...</span>
+    </div>
+    <div class="codi-modal-foot">
+      <button type="button" class="btn btn-sm" onclick="closeModal('modal-project')">Cancelar</button>
+      <button type="button" class="btn btn-success btn-sm" onclick="submitNewProjectModal()">Crear y Abrir</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -1731,9 +1828,10 @@ const MODELS = [
 
 let state = {
   lang: "es",
-  step: 1,
+  step: 0,
   hw: null,
   ws: null,
+  projects: null,
   selectedModel: "Qwen/Qwen3.5-4B",
   corpusMode: "offline",
   toolsSchema: [],
@@ -1782,8 +1880,8 @@ function setLang(lang) {
 function goStep(n) {
   state.step = n;
   state._warnedSkipStep = null;
-  document.querySelectorAll(".step-panel").forEach((el, i) => {
-    el.classList.toggle("active", i + 1 === n);
+  document.querySelectorAll(".step-panel").forEach((el) => {
+    el.classList.toggle("active", el.id === `step-${n}`);
   });
   renderStepper();
   renderWizardFooter();
@@ -1802,6 +1900,11 @@ function _stepCheck(step) {
   const hasMf = !!(st["7"] || (ws.manifest && ws.manifest.json));
 
   const map = {
+    0: {
+      done: true, req: false,
+      ok: es ? "✓ Proyecto activo configurado — tocá Siguiente para ir al Paso 1 (Modelo Base)." : "✓ Active project ready — click Next for Step 1 (Base Model).",
+      miss: ""
+    },
     1: {
       done: hasBacodi, req: true,
       ok: es ? "✓ Base .bacodi listo — podés avanzar al Paso 2." : "✓ Base .bacodi ready — proceed to Step 2.",
@@ -1860,8 +1963,9 @@ function renderWizardFooter() {
   hint.textContent = info.done ? info.ok : info.miss;
   hint.style.color = info.done ? "#34d399" : (info.req ? "#fbbf24" : "var(--text-2)");
 
-  prevBtn.style.display = state.step > 1 ? "inline-flex" : "none";
+  prevBtn.style.display = state.step > 0 ? "inline-flex" : "none";
   prevBtn.textContent = es ? "← Anterior" : "← Back";
+  prevBtn.setAttribute("onclick", "goStep(Math.max(0, state.step - 1))");
 
   if (state.step < 7) {
     nextBtn.style.display = "inline-flex";
@@ -1908,7 +2012,18 @@ function renderStepper() {
     7: state.ws && state.ws.manifest && state.ws.manifest.json ? "manifest OK" : null
   };
 
-  rail.innerHTML = steps.map((s, idx) => {
+  const activeProj = state.projects && (state.projects.projects || []).find(p => p.active);
+  const step0Html = `
+      <button type="button" class="step-nav ${state.step === 0 ? "active" : ""} ${state.projects && state.projects.hf_token_set ? "done" : ""}" onclick="goStep(0)">
+        <span class="step-icon">0</span>
+        <span class="step-meta">
+          <span class="step-title">${state.lang === "es" ? "Proyectos & HF" : "Projects & HF"}</span>
+          <span class="step-sub">${esc(activeProj ? activeProj.name : "default")}</span>
+        </span>
+      </button>
+    `;
+
+  rail.innerHTML = step0Html + steps.map((s, idx) => {
     const n = idx + 1;
     const isDone = !!st[String(n)];
     const isActive = state.step === n;
@@ -2606,7 +2721,7 @@ function addBranch() { openBranchModal(null, "leaf"); }
 function addTool() { openToolModal(); }
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { closeModal("modal-branch"); closeModal("modal-tool"); }
+  if (e.key === "Escape") { closeModal("modal-branch"); closeModal("modal-tool"); closeModal("modal-project"); }
 });
 
 function deleteSelectedTool() {
@@ -3723,17 +3838,184 @@ async function refreshWorkspace() {
   renderWorkspace();
 }
 
+function renderProjectsPanel() {
+  const pd = state.projects;
+  if (!pd) return;
+  const listEl = document.getElementById("s0-projects-list");
+  const rootEl = document.getElementById("s0-root-dir");
+  const hfChip = document.getElementById("s0-hf-chip");
+  const hfInfo = document.getElementById("s0-hf-info");
+  if (rootEl) rootEl.textContent = pd.root_workdir || "";
+
+  if (pd.hf_user && pd.hf_user.username) {
+    if (hfChip) { hfChip.textContent = `@${pd.hf_user.username}`; hfChip.className = "chip ok"; }
+    if (hfInfo) {
+      const orgs = (pd.hf_user.orgs || []).length ? ` · Orgs: ${pd.hf_user.orgs.join(", ")}` : "";
+      hfInfo.innerHTML = `<span style="color:#34d399;">✓ Token válido</span> · Usuario: <strong class="mono">@${esc(pd.hf_user.username)}</strong>${esc(orgs)}`;
+    }
+  } else if (pd.hf_token_set) {
+    if (hfChip) { hfChip.textContent = "HF_TOKEN detectado"; hfChip.className = "chip warn"; }
+  } else {
+    if (hfChip) { hfChip.textContent = "Sin token"; hfChip.className = "chip"; }
+  }
+
+  const projs = pd.projects || [];
+  const active = projs.find(p => p.active) || projs[0];
+  if (active) {
+    document.getElementById("s0-proj-id-chip").textContent = active.id;
+    document.getElementById("s0-proj-name").value = active.name || "";
+    document.getElementById("s0-proj-repo").value = active.repo_id || "";
+    document.getElementById("s0-proj-desc").value = active.description || "";
+    updateHfLinkPreview();
+    document.getElementById("top-workdir").textContent = `📁 ${active.name}`;
+    document.getElementById("top-workdir").title = `${active.path} (click para cambiar proyecto)`;
+  }
+
+  if (!listEl) return;
+  listEl.innerHTML = projs.length ? `
+    <table class="data-table">
+      <thead><tr><th>Proyecto</th><th>Contenido</th><th>Hugging Face Repo</th><th>Acción</th></tr></thead>
+      <tbody>
+        ${projs.map(p => `<tr>
+          <td><strong>${esc(p.name)}</strong> ${p.active ? `<span class="chip ok" style="font-size:10px;padding:1px 6px;">ACTIVO</span>` : ""}<div class="mono" style="font-size:10.5px;color:var(--muted);">${esc(p.id)} · ${esc(p.version)}</div></td>
+          <td class="mono" style="font-size:11.5px;">${p.branch_count} br · ${p.tool_count} tools · ${p.toolpack_count} packs ${p.has_bacodi ? `<span class="chip ok" style="font-size:10px;padding:1px 5px;">.bacodi</span>` : ""}</td>
+          <td class="mono" style="font-size:11.5px;">${p.hf_url ? `<a href="${esc(p.hf_url)}" target="_blank" rel="noopener" style="color:#38bdf8;text-decoration:none;">${esc(p.repo_id)} ↗</a>` : `<span style="color:var(--muted);">sin repo</span>`}</td>
+          <td>${p.active ? `<button type="button" class="btn btn-sm" onclick="goStep(1)">Ir a Paso 1 →</button>` : `<button type="button" class="btn btn-primary btn-sm" onclick="selectProject('${esc(p.id)}')">Abrir</button>`}</td>
+        </tr>`).join("")}
+      </tbody>
+    </table>` : `<div class="empty-state">No hay proyectos aún.</div>`;
+}
+
+function updateHfLinkPreview() {
+  const repo = (document.getElementById("s0-proj-repo").value || "").trim();
+  const a = document.getElementById("s0-hf-link");
+  if (!a) return;
+  if (repo && repo.includes("/")) {
+    a.href = `https://huggingface.co/${repo}`;
+    a.textContent = `https://huggingface.co/${repo} ↗`;
+  } else {
+    a.href = "#";
+    a.textContent = "Ingresá usuario/nombre-repo";
+  }
+}
+
+async function testHfToken() {
+  const btn = document.getElementById("btn-s0-test-hf");
+  const tok = document.getElementById("s0-hf-token").value.trim();
+  const save = document.getElementById("s0-hf-save").checked;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/hf/test-token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: tok, save })
+    });
+    showToast(`HF Token OK: @${res.username}`, "ok");
+    state.projects = await api("/api/projects");
+    renderProjectsPanel();
+    // Auto-replace placeholder org/ with verified username
+    const repoInp = document.getElementById("s0-proj-repo");
+    if (repoInp && repoInp.value.startsWith("org/")) {
+      repoInp.value = `${res.username}/${repoInp.value.slice(4)}`;
+      updateHfLinkPreview();
+    }
+  } catch (e) {
+    showToast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveActiveProjectMeta() {
+  try {
+    state.projects = await api("/api/projects/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: document.getElementById("s0-proj-name").value.trim(),
+        repo_id: document.getElementById("s0-proj-repo").value.trim(),
+        description: document.getElementById("s0-proj-desc").value.trim()
+      })
+    });
+    renderProjectsPanel();
+    await refreshWorkspace();
+    showToast("Proyecto guardado", "ok");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+async function selectProject(id) {
+  try {
+    state.projects = await api("/api/projects/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    });
+    state._samplePrompts = {};
+    renderProjectsPanel();
+    await refreshWorkspace();
+    showToast(`Proyecto activo: ${id}`, "ok");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+function openNewProjectModal() {
+  const user = (state.projects && state.projects.hf_user && state.projects.hf_user.username) || "usuario";
+  document.getElementById("mp-name").value = "";
+  document.getElementById("mp-repo").value = `${user}/`;
+  document.getElementById("mp-desc").value = "";
+  syncNewProjLinkPreview();
+  document.getElementById("modal-project").classList.add("open");
+  setTimeout(() => document.getElementById("mp-name").focus(), 50);
+}
+
+function syncNewProjRepoPreview() {
+  const name = (document.getElementById("mp-name").value || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  const user = (state.projects && state.projects.hf_user && state.projects.hf_user.username) || "usuario";
+  const repoInp = document.getElementById("mp-repo");
+  if (repoInp && (!repoInp.dataset.touched || repoInp.value.endsWith("/"))) {
+    repoInp.value = `${user}/${name || "mi-codi-model"}`;
+  }
+  syncNewProjLinkPreview();
+}
+
+function syncNewProjLinkPreview() {
+  const repo = (document.getElementById("mp-repo").value || "").trim();
+  const el = document.getElementById("mp-link-preview");
+  if (el) el.textContent = `https://huggingface.co/${repo || "usuario/mi-codi-model"}`;
+}
+
+async function submitNewProjectModal() {
+  const name = document.getElementById("mp-name").value.trim();
+  const repo_id = document.getElementById("mp-repo").value.trim();
+  const description = document.getElementById("mp-desc").value.trim();
+  if (!name) { showToast("Ingresá un nombre de proyecto.", "err"); return; }
+  try {
+    state.projects = await api("/api/projects/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, repo_id, description })
+    });
+    state._samplePrompts = {};
+    closeModal("modal-project");
+    renderProjectsPanel();
+    await refreshWorkspace();
+    showToast(`Proyecto '${name}' creado y abierto`, "ok");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
 async function refreshAll() {
   try {
-    const [hw, ws, jobsPayload] = await Promise.all([
+    const [hw, ws, jobsPayload, projs] = await Promise.all([
       api("/api/hardware"),
       api("/api/workspace"),
-      api("/api/jobs").catch(() => ({ jobs: [] }))
+      api("/api/jobs").catch(() => ({ jobs: [] })),
+      api("/api/projects").catch(() => null)
     ]);
     state.hw = hw;
     state.ws = ws;
+    state.projects = projs;
     renderHardware();
     renderWorkspace();
+    renderProjectsPanel();
     // Auto-reattach console to any running job (or replay the latest finished job) after page refresh
     const jobs = (jobsPayload && jobsPayload.jobs) || [];
     const target = jobs.find(j => j.status === "running") || jobs[0];

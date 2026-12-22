@@ -855,17 +855,159 @@ class ManagedTestServer:
 
 class StudioApp:
     def __init__(self, workdir: Path, python_exe: str) -> None:
-        self.workdir = workdir.resolve()
-        self.python_exe = python_exe
-        self._ensure_dirs()
+        self.root_workdir = workdir.resolve()
+        self.root_workdir.mkdir(parents=True, exist_ok=True)
+        self.projects_root = self.root_workdir / "projects"
+        self.projects_root.mkdir(parents=True, exist_ok=True)
         self._state_lock = threading.Lock()
+        self.python_exe = python_exe
+        self.hf_user: dict[str, Any] | None = None
+        self._load_saved_hf_token()
+        cfg = self._read_json(self.root_workdir / "studio_projects.json") or {}
+        self.active_project = str(cfg.get("active_project") or "default").strip() or "default"
+        self.workdir = self._project_dir(self.active_project)
+        self._ensure_dirs()
         self.jobs: dict[str, Job] = {}
         self.test_server = ManagedTestServer(python_exe)
         atexit.register(self.test_server.stop)
 
+    def _project_dir(self, slug: str) -> Path:
+        if not slug or slug == "default":
+            return self.root_workdir
+        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", slug).strip("_") or "default"
+        if safe == "default":
+            return self.root_workdir
+        return self.projects_root / safe
+
+    def _load_saved_hf_token(self) -> None:
+        if os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+            return
+        tok_file = self.root_workdir / ".hf_token"
+        if tok_file.is_file():
+            try:
+                tok = tok_file.read_text(encoding="utf-8").strip()
+                if tok:
+                    os.environ["HF_TOKEN"] = tok
+                    os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+            except Exception:
+                pass
+
     def _ensure_dirs(self) -> None:
         for sub in ("specs", "raw", "split", "base", "toolpacks", "routers", "release"):
             (self.workdir / sub).mkdir(parents=True, exist_ok=True)
+
+    def _inspect_project(self, slug: str, pdir: Path) -> dict[str, Any]:
+        st = self._read_json(pdir / "studio_state.json") or {}
+        ts = self._read_json(pdir / "specs" / "tree_spec.json") or {}
+        sc = self._read_json(pdir / "specs" / "tools_schema.json") or []
+        mf = self._read_json(pdir / "release" / "codi-manifest.json") or {}
+        tp_cnt = len(list((pdir / "toolpacks").glob("*.toolpack"))) if (pdir / "toolpacks").is_dir() else 0
+        has_bacodi = bool(
+            (st.get("bacodi_path") and Path(str(st.get("bacodi_path"))).is_file())
+            or ((pdir / "base").is_dir() and any((pdir / "base").glob("*.bacodi")))
+            or ((self.root_workdir / "base").is_dir() and any((self.root_workdir / "base").glob("*.bacodi")))
+        )
+        repo_id = str(st.get("repo_id") or mf.get("repo_id") or "").strip()
+        name = str(st.get("project_name") or ("Default Workspace" if slug == "default" else slug)).strip()
+        version = str(mf.get("latest_release") or st.get("version") or "v1.0.0").strip()
+        return {
+            "id": slug,
+            "name": name,
+            "description": str(st.get("description") or "").strip(),
+            "path": str(pdir),
+            "repo_id": repo_id,
+            "hf_url": f"https://huggingface.co/{repo_id}" if (repo_id and "/" in repo_id) else "",
+            "version": version,
+            "branch_count": len((ts.get("branches") or {}).keys()) if isinstance(ts, dict) else 0,
+            "tool_count": len(sc) if isinstance(sc, list) else 0,
+            "toolpack_count": tp_cnt,
+            "has_bacodi": has_bacodi,
+            "active": slug == self.active_project,
+        }
+
+    def list_projects(self) -> dict[str, Any]:
+        items: list[dict[str, Any]] = [self._inspect_project("default", self.root_workdir)]
+        if self.projects_root.is_dir():
+            for child in sorted(self.projects_root.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    items.append(self._inspect_project(child.name, child))
+        tok_set = bool((os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip())
+        return {
+            "active_project": self.active_project,
+            "root_workdir": str(self.root_workdir),
+            "hf_token_set": tok_set,
+            "hf_user": self.hf_user,
+            "projects": items,
+        }
+
+    def select_project(self, slug: str) -> dict[str, Any]:
+        target = self._project_dir(slug)
+        if slug != "default" and not target.is_dir():
+            raise ValueError(f"Proyecto '{slug}' no encontrado.")
+        self.active_project = slug if slug == "default" else target.name
+        self.workdir = target
+        self._ensure_dirs()
+        (self.root_workdir / "studio_projects.json").write_text(
+            json.dumps({"active_project": self.active_project}, indent=2) + "\n", encoding="utf-8"
+        )
+        return self.list_projects()
+
+    def create_project(self, name: str, repo_id: str = "", description: str = "") -> dict[str, Any]:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Ingresá un nombre de proyecto.")
+        slug = re.sub(r"[^a-z0-9_-]+", "-", clean_name.lower()).strip("-_")[:40]
+        if not slug or slug == "default":
+            slug = f"proj-{uuid.uuid4().hex[:6]}"
+        pdir = self.projects_root / slug
+        if pdir.exists():
+            slug = f"{slug}-{uuid.uuid4().hex[:4]}"
+            pdir = self.projects_root / slug
+        pdir.mkdir(parents=True, exist_ok=True)
+        self.active_project = slug
+        self.workdir = pdir
+        self._ensure_dirs()
+        default_user = (self.hf_user or {}).get("username") or "org"
+        final_repo = repo_id.strip() or f"{default_user}/{slug}"
+        self.save_state({
+            "project_name": clean_name,
+            "repo_id": final_repo,
+            "description": description.strip(),
+            "version": "v1.0.0",
+        })
+        (self.root_workdir / "studio_projects.json").write_text(
+            json.dumps({"active_project": self.active_project}, indent=2) + "\n", encoding="utf-8"
+        )
+        return self.list_projects()
+
+    def test_hf_token(self, token: str = "", save: bool = True) -> dict[str, Any]:
+        tok = (token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+        if not tok:
+            return {"ok": False, "error": "No hay HF_TOKEN configurado. Pegá tu token (hf_...) arriba."}
+        try:
+            req = urllib.request.Request(
+                "https://huggingface.co/api/whoami-v2",
+                headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as r:
+                info = json.loads(r.read().decode("utf-8", errors="replace"))
+            username = str(info.get("name") or "")
+            fullname = str(info.get("fullname") or "")
+            orgs = [str(o.get("name") or "") for o in (info.get("orgs") or []) if o.get("name")]
+            auth_role = str(((info.get("auth") or {}).get("accessToken") or {}).get("role") or info.get("type") or "user")
+            self.hf_user = {"username": username, "fullname": fullname, "orgs": orgs, "role": auth_role}
+            os.environ["HF_TOKEN"] = tok
+            os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+            if save:
+                tf = self.root_workdir / ".hf_token"
+                tf.write_text(tok + "\n", encoding="utf-8")
+                try:
+                    os.chmod(tf, 0o600)
+                except OSError:
+                    pass
+            return {"ok": True, "username": username, "fullname": fullname, "orgs": orgs, "role": auth_role, "saved": save}
+        except Exception as exc:
+            return {"ok": False, "error": f"Token inválido o sin conexión a Hugging Face: {exc}"}
 
     @property
     def state_path(self) -> Path:
@@ -915,7 +1057,10 @@ class StudioApp:
         if p and Path(p).is_file():
             return p
         candidates = sorted((self.workdir / "base").glob("*.bacodi"))
-        return str(candidates[0]) if candidates else ""
+        if candidates:
+            return str(candidates[0])
+        shared = sorted((self.root_workdir / "base").glob("*.bacodi"))
+        return str(shared[0]) if shared else ""
 
     def _branch_fingerprint(
         self,
@@ -980,6 +1125,12 @@ class StudioApp:
             if rp not in seen_paths:
                 bacodi_files.append(safe_inspect_bacodi(bp, verify_sha256=False))
                 seen_paths.add(rp)
+        if self.workdir != self.root_workdir and (self.root_workdir / "base").is_dir():
+            for bp in sorted((self.root_workdir / "base").glob("*.bacodi")):
+                rp = str(bp.resolve())
+                if rp not in seen_paths:
+                    bacodi_files.append(safe_inspect_bacodi(bp, verify_sha256=False))
+                    seen_paths.add(rp)
 
         active_bacodi = bacodi_files[0] if bacodi_files else None
 
@@ -1050,6 +1201,7 @@ class StudioApp:
 
         return {
             "workdir": str(self.workdir),
+            "active_project": self.active_project,
             "repo_root": str(REPO_ROOT),
             "state": st,
             "specs": {
@@ -1956,6 +2108,10 @@ def make_handler(app: StudioApp, api_token: str = ""):
                     self._send_json({"id": job.id, "status": job.status, "rc": job.rc, "progress": job.progress, "logs": logs[-tail:]})
                     return
 
+            if path == "/api/projects":
+                self._send_json(app.list_projects())
+                return
+
             if path == "/api/test-server/status":
                 self._send_json(app.test_server.status())
                 return
@@ -2009,6 +2165,44 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 return
 
             try:
+                if path == "/api/projects/create":
+                    body = self._read_json_body()
+                    res = app.create_project(
+                        name=str(body.get("name") or ""),
+                        repo_id=str(body.get("repo_id") or ""),
+                        description=str(body.get("description") or ""),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/projects/select":
+                    body = self._read_json_body()
+                    res = app.select_project(str(body.get("id") or "default"))
+                    self._send_json(res)
+                    return
+
+                if path == "/api/projects/update":
+                    body = self._read_json_body()
+                    patch: dict[str, Any] = {}
+                    if "name" in body and str(body["name"]).strip():
+                        patch["project_name"] = str(body["name"]).strip()
+                    if "repo_id" in body:
+                        patch["repo_id"] = str(body["repo_id"]).strip()
+                    if "description" in body:
+                        patch["description"] = str(body["description"]).strip()
+                    app.save_state(patch)
+                    self._send_json(app.list_projects())
+                    return
+
+                if path == "/api/hf/test-token":
+                    body = self._read_json_body()
+                    res = app.test_hf_token(
+                        token=str(body.get("token") or ""),
+                        save=bool(body.get("save", True)),
+                    )
+                    self._send_json(res, 200 if res.get("ok") else 400)
+                    return
+
                 if path == "/api/tools/assist-tree":
                     body = self._read_json_body()
                     user_prompt = str(body.get("prompt") or "").strip()
