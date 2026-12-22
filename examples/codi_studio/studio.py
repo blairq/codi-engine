@@ -732,7 +732,7 @@ class ManagedTestServer:
 
     def start(self, cfg: dict[str, Any]) -> dict[str, Any]:
         self.stop()
-        port = int(cfg.get("port") or 8080)
+        port = int(cfg.get("port") or 8091)
         host = str(cfg.get("host") or "0.0.0.0")
         api_key = str(cfg.get("api_key") or "codi-dev-key")
         toolpacks_dir = str(cfg.get("toolpacks_dir") or "")
@@ -1743,7 +1743,7 @@ def make_handler(app: StudioApp, api_token: str = ""):
             if not st.get("running"):
                 self._send_json({"error": "codi-server is not running"}, 503)
                 return
-            port = int(st.get("port") or 8080)
+            port = int(st.get("port") or 8091)
             parsed = urlparse(self.path)
             if parsed.path == "/test-server":
                 self.send_response(302)
