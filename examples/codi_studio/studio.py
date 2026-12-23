@@ -61,6 +61,7 @@ from tools.train.assist_tools import (
     apply_cdnv_fix,
     design_tree_from_prompt,
     diagnose_eval_report,
+    resplit_project_if_raw_exists,
     suggest_cdnv_fix,
 )
 from tools.train.spec_tools import (
@@ -2032,11 +2033,13 @@ def make_handler(app: StudioApp, api_token: str = ""):
                     (app.workdir / "specs" / "tree_spec.json").write_text(
                         json.dumps(tree_spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
                     )
+                    resplit_ok = resplit_project_if_raw_exists(app.workdir) is not None
                     self._send_json(
                         {
                             "ok": True,
                             "tool_count": len(tools_schema),
                             "branch_count": len((tree_spec.get("branches") or {})),
+                            "resplit": resplit_ok,
                         }
                     )
                     return

@@ -362,6 +362,40 @@ def suggest_cdnv_fix(
     return heur
 
 
+def resplit_project_if_raw_exists(project_dir: Path) -> dict[str, Any] | None:
+    """Re-run zero-leakage split-tree (< 1s) when raw/train.jsonl already exists."""
+    pdir = Path(project_dir)
+    raw_train = pdir / "raw" / "train.jsonl"
+    tree_spec_path = pdir / "specs" / "tree_spec.json"
+    split_dir = pdir / "split"
+    if not raw_train.is_file() or not tree_spec_path.is_file():
+        return None
+    raw_eval = pdir / "raw" / "eval.jsonl"
+    try:
+        from tools.train.corpus_tools import split_corpus_for_tree
+
+        # Remove stale per-branch split files that are no longer in tree_spec
+        ts = json.loads(tree_spec_path.read_text(encoding="utf-8"))
+        valid_names = set((ts.get("branches") or {}).keys()) | {"prosa_neg", "router_cal", "eval_holdout"}
+        if split_dir.is_dir():
+            for old_f in split_dir.glob("*.jsonl"):
+                if old_f.stem not in valid_names:
+                    try:
+                        old_f.unlink()
+                    except OSError:
+                        pass
+
+        summary = split_corpus_for_tree(
+            train_jsonl=raw_train,
+            eval_jsonl=raw_eval if raw_eval.is_file() else None,
+            tree_spec_json=tree_spec_path,
+            output_dir=split_dir,
+        )
+        return summary
+    except Exception:
+        return None
+
+
 def apply_cdnv_fix(
     action: str,
     branch_a: str,
@@ -415,7 +449,14 @@ def apply_cdnv_fix(
     ts_path.parent.mkdir(parents=True, exist_ok=True)
     ts_path.write_text(json.dumps(ts, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     sc_path.write_text(json.dumps(tools_schema, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return {"ok": True, "message": msg}
+
+    resplit_ok = False
+    if action in ("merge", "group_parent"):
+        project_dir = ts_path.parent.parent if ts_path.parent.name == "specs" else ts_path.parent
+        if resplit_project_if_raw_exists(project_dir) is not None:
+            resplit_ok = True
+            msg += " Corpus re-particionado automáticamente (split-tree)."
+    return {"ok": True, "message": msg, "resplit": resplit_ok}
 
 
 def diagnose_eval_report(
