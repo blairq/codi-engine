@@ -178,7 +178,8 @@ def audit_group_capacity(
     soft_max_params = max(1, int(round(42 * scale)))
     hard_max_params = max(soft_max_params + 1, int(round(64 * scale)))
 
-    norm_tools = [_normalize_tool_entry(t) for t in tools if isinstance(t, dict)]
+    raw_tools: Sequence[Any] = tools.get("tools", []) if isinstance(tools, dict) else tools
+    norm_tools = [_normalize_tool_entry(t) for t in raw_tools if isinstance(t, dict)]
     grouped: dict[str, list[dict[str, Any]]] = {}
 
     if tree_spec_path:
