@@ -196,8 +196,10 @@ class ToolpackTrainConfig:
     asvd_dual_output: str = ""
     value_focus_loss: bool = False
     soft_value_focus: bool = False
+    slot_balanced_loss: bool = False
     param_loss_cap: float = 0.0
     codi_distill_weight: float = 0.0
+    codi_distill_min_weight: float = -1.0
     simpo_steps: int = 0
     simpo_beta: float = 2.0
     simpo_gamma: float = 0.5
@@ -1397,6 +1399,154 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             return loss_tok.mean()
         return total
 
+    def _classify_slot_balanced_tokens(
+        c_ids_list: list[int], is_tool: bool
+    ) -> tuple[list[float], list[bool], list[int], list[float]]:
+        """100% domain-agnostic Slot-Conserved Energy Weighting:
+        Each semantic XML slot receives a length-invariant weight budget distributed across its
+        BPE tokens so long free-text parameters NEVER dilute <function=...> via per_example_norm:
+          - function slot: W_fn = 12.0 -> per-token clip(12.0 / L_fn, 2.0, 4.5)
+          - param key slot: W_pkey = 2.0 -> per-token clip(2.0 / L_k, 0.5, 2.0)
+          - param val slot: W_pval = 6.0 -> per-token clip(6.0 / L_v, 0.25, 4.0)
+          - XML syntax & EOS: fixed 1.0 (max token ratio <= 4.5:1, zero 40:1 overfit).
+        Returns (weights, is_val_mask, decision_indices, decision_weights)."""
+        n_tok = len(c_ids_list)
+        if not is_tool or n_tok == 0:
+            d_idx = list(range(min(8, n_tok)))
+            return [1.0] * n_tok, [False] * n_tok, d_idx, [1.0] * len(d_idx)
+
+        fn_slots: list[list[int]] = []
+        pkey_slots: list[list[int]] = []
+        pval_slots: list[list[int]] = []
+        cur_fn: list[int] = []
+        cur_pkey: list[int] = []
+        cur_pval: list[int] = []
+
+        state = "syntax"
+        buf = ""
+        for ti, tid in enumerate(c_ids_list):
+            piece = tokenizer.decode([tid], skip_special_tokens=False)
+            buf += piece
+            if state == "syntax":
+                if "<function=" in buf:
+                    rem = buf.split("<function=", 1)[-1]
+                    cur_fn = []
+                    if ">" in rem:
+                        pre_gt = rem.split(">", 1)[0]
+                        if pre_gt.strip():
+                            cur_fn.append(ti)
+                        if cur_fn:
+                            fn_slots.append(cur_fn)
+                        cur_fn = []
+                        state = "syntax"
+                        buf = ""
+                    else:
+                        if rem.strip():
+                            cur_fn.append(ti)
+                        state = "fn"
+                        buf = rem
+                elif "<parameter=" in buf:
+                    rem = buf.split("<parameter=", 1)[-1]
+                    cur_pkey = []
+                    if ">" in rem:
+                        pre_gt = rem.split(">", 1)[0]
+                        if pre_gt.strip():
+                            cur_pkey.append(ti)
+                        if cur_pkey:
+                            pkey_slots.append(cur_pkey)
+                        cur_pkey = []
+                        cur_pval = []
+                        state = "pval"
+                        buf = ""
+                    else:
+                        if rem.strip():
+                            cur_pkey.append(ti)
+                        state = "pname"
+                        buf = rem
+            elif state == "fn":
+                if ">" in piece:
+                    if piece.split(">", 1)[0].strip():
+                        cur_fn.append(ti)
+                    if cur_fn:
+                        fn_slots.append(cur_fn)
+                    cur_fn = []
+                    state = "syntax"
+                    buf = ""
+                else:
+                    if piece.strip():
+                        cur_fn.append(ti)
+            elif state == "pname":
+                if ">" in piece:
+                    if piece.split(">", 1)[0].strip():
+                        cur_pkey.append(ti)
+                    if cur_pkey:
+                        pkey_slots.append(cur_pkey)
+                    cur_pkey = []
+                    cur_pval = []
+                    state = "pval"
+                    buf = ""
+                else:
+                    if piece.strip():
+                        cur_pkey.append(ti)
+            elif state == "pval":
+                if "</parameter>" in buf or "</" in piece:
+                    if "</" in piece and piece.split("</", 1)[0].strip():
+                        cur_pval.append(ti)
+                    if cur_pval:
+                        pval_slots.append(cur_pval)
+                    cur_pval = []
+                    state = "syntax"
+                    buf = ""
+                elif piece.strip() != "":
+                    cur_pval.append(ti)
+
+        if cur_fn:
+            fn_slots.append(cur_fn)
+        if cur_pkey:
+            pkey_slots.append(cur_pkey)
+        if cur_pval:
+            pval_slots.append(cur_pval)
+
+        weights = [1.0] * n_tok
+        is_val = [False] * n_tok
+        dec_idx: list[int] = []
+        dec_w: list[float] = []
+
+        for slot in fn_slots:
+            w_slot = min(4.5, max(2.0, 12.0 / float(max(1, len(slot)))))
+            for ti in slot:
+                weights[ti] = w_slot
+                dec_idx.append(ti)
+                dec_w.append(w_slot)
+        for slot in pkey_slots:
+            w_slot = min(2.0, max(0.5, 2.0 / float(max(1, len(slot)))))
+            for ti in slot:
+                weights[ti] = w_slot
+        for slot in pval_slots:
+            w_slot = min(4.0, max(0.25, 6.0 / float(max(1, len(slot)))))
+            for ti in slot:
+                weights[ti] = w_slot
+                is_val[ti] = True
+                dec_idx.append(ti)
+                dec_w.append(w_slot)
+
+        return weights, is_val, dec_idx, dec_w
+
+    def _compute_slot_balanced_loss(
+        loss_tok: torch.Tensor, c_ids_list: list[int], is_tool: bool
+    ) -> tuple[torch.Tensor, list[int], list[float]]:
+        """Slot-Conserved Value Focus + C^1 Huber-log cap on parameter value tokens."""
+        w_list, is_val, dec_idx, dec_w = _classify_slot_balanced_tokens(c_ids_list, is_tool)
+        tok_w = torch.tensor(w_list, dtype=loss_tok.dtype, device=loss_tok.device)
+        cap_c = float(getattr(cfg, "param_loss_cap", 0.0) or 0.0)
+        if cap_c > 0.0 and any(is_val):
+            val_m = torch.tensor(is_val, dtype=torch.bool, device=loss_tok.device)
+            capped = torch.where(loss_tok <= cap_c, loss_tok, cap_c + torch.log1p((loss_tok - cap_c).clamp_min(0.0)))
+            loss_eff = torch.where(val_m, capped, loss_tok)
+        else:
+            loss_eff = loss_tok
+        return (loss_eff * tok_w).sum() / tok_w.sum().clamp_min(1e-6), dec_idx, dec_w
+
     def _classify_soft_value_tokens(c_ids_list: list[int], is_tool: bool) -> tuple[list[float], list[bool], list[int]]:
         """100% domain-agnostic safe 4:1 token weighting:
           syntax = 1.0 (preserves autoregressive manifold), fn = 4.0, param_key = 2.0, param_val = 4.0.
@@ -1817,7 +1967,10 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 label_smoothing=ls_val,
             )
             dec_idx_kl: list[int] = []
-            if bool(getattr(cfg, "soft_value_focus", False)):
+            dec_w_kl: list[float] = []
+            if bool(getattr(cfg, "slot_balanced_loss", False)):
+                loss_ex, dec_idx_kl, dec_w_kl = _compute_slot_balanced_loss(loss_tok, c_ids, ex.kind != "prose")
+            elif bool(getattr(cfg, "soft_value_focus", False)):
                 loss_ex, dec_idx_kl = _compute_soft_value_loss(loss_tok, c_ids, ex.kind != "prose")
             elif bool(getattr(cfg, "value_focus_loss", False)):
                 loss_ex = _compute_decomposed_loss(loss_tok, c_ids, ex.kind != "prose")
@@ -1833,13 +1986,19 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                     loss_ex = (loss_tok * tok_w).sum() / float(max(1, len(c_ids)))
 
             # Optional intra-branch Logit-KL CODI self-distillation (subspace-invariant on lm_head simplex!)
-            codi_w = float(getattr(cfg, "codi_distill_weight", 0.0) or 0.0)
+            codi_w_max = float(getattr(cfg, "codi_distill_weight", 0.0) or 0.0)
+            codi_w_min = float(getattr(cfg, "codi_distill_min_weight", -1.0))
+            if codi_w_max > 0.0 and codi_w_min >= 0.0 and total_steps > 1:
+                prog_kl = min(1.0, max(0.0, float(step) / float(total_steps - 1)))
+                codi_w = codi_w_min + 0.5 * (codi_w_max - codi_w_min) * (1.0 + math.cos(math.pi * prog_kl))
+            else:
+                codi_w = codi_w_max
             if codi_w > 0.0 and not bool(getattr(cfg, "lora_prefill", False)):
                 cot_str = _build_generic_symbolic_cot(ex.completion, ex.kind != "prose")
                 cot_ids = _encode_active_vocab(cot_str)
                 if cot_ids:
                     if not dec_idx_kl:
-                        _, _, dec_idx_kl = _classify_soft_value_tokens(c_ids, ex.kind != "prose")
+                        _, _, dec_idx_kl, dec_w_kl = _classify_slot_balanced_tokens(c_ids, ex.kind != "prose")
                     if dec_idx_kl:
                         with torch.no_grad():
                             tea_seq = p_ids + cot_ids + c_ids[:-1]
@@ -1855,7 +2014,12 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                         temp_kl = 2.0
                         p_tea = F.softmax(lg_tea / temp_kl, dim=-1)
                         log_p_stu = F.log_softmax(lg_stu / temp_kl, dim=-1)
-                        loss_kl = F.kl_div(log_p_stu, p_tea, reduction="none").sum(dim=-1).mean() * (temp_kl * temp_kl)
+                        kl_per_tok = F.kl_div(log_p_stu, p_tea, reduction="none").sum(dim=-1).squeeze(0)
+                        if dec_w_kl and len(dec_w_kl) == len(dec_idx_kl):
+                            w_kl_t = torch.tensor(dec_w_kl, dtype=kl_per_tok.dtype, device=kl_per_tok.device)
+                            loss_kl = ((kl_per_tok * w_kl_t).sum() / w_kl_t.sum().clamp_min(1e-6)) * (temp_kl * temp_kl)
+                        else:
+                            loss_kl = kl_per_tok.mean() * (temp_kl * temp_kl)
                         loss_ex = loss_ex + codi_w * loss_kl
             raw_val = float(loss_ex.detach().item())
             ex_last_loss[ex_idx] = raw_val
@@ -1988,7 +2152,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         )
 
         peft_model.train()
-        sp_lr = cfg.lr * 0.15
+        sp_lr = cfg.lr * 0.10
         sp_opt = torch.optim.AdamW(
             [
                 {"params": lora_a_params + other_params, "lr": sp_lr},
@@ -2067,17 +2231,33 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 l_start = min(pref_len, len(rl_ids) - 1)
                 w_end = max(w_start + 1, len(cw_ids) - suff_len)
                 l_end = max(l_start + 1, len(rl_ids) - suff_len)
+                # Surgical function-boundary cap for cross-tool pairs: if divergence begins inside
+                # `<function=...>`, cap the span at the closing `>` so shared parameters are NEVER penalized!
+                pref_txt = tokenizer.decode(cw_ids[:pref_len], skip_special_tokens=False)
+                if "<function=" in pref_txt and ">" not in pref_txt.split("<function=", 1)[-1]:
+                    for j in range(w_start, w_end):
+                        pj = tokenizer.decode([cw_ids[j]], skip_special_tokens=False)
+                        if ">" in pj:
+                            w_end = max(w_start + 1, j if pj.strip() == ">" else j + 1)
+                            break
+                    for j in range(l_start, l_end):
+                        pj = tokenizer.decode([rl_ids[j]], skip_special_tokens=False)
+                        if ">" in pj:
+                            l_end = max(l_start + 1, j if pj.strip() == ">" else j + 1)
+                            break
                 lp_w_div = -nll_w[w_start:w_end].mean()
                 lp_l_div = -nll_l[l_start:l_end].mean()
 
                 margin_sp = beta_sp * (lp_w_div - lp_l_div) - gamma_sp
-                if bool(getattr(cfg, "soft_value_focus", False)):
+                if bool(getattr(cfg, "slot_balanced_loss", False)):
+                    sft_anchor, _, _ = _compute_slot_balanced_loss(nll_w, cw_ids, ex_p.kind != "prose")
+                elif bool(getattr(cfg, "soft_value_focus", False)):
                     sft_anchor, _ = _compute_soft_value_loss(nll_w, cw_ids, ex_p.kind != "prose")
                 elif bool(getattr(cfg, "value_focus_loss", False)):
                     sft_anchor = _compute_decomposed_loss(nll_w, cw_ids, ex_p.kind != "prose")
                 else:
                     sft_anchor = nll_w.mean()
-                loss_pair = -F.logsigmoid(margin_sp) + 0.50 * sft_anchor
+                loss_pair = -F.logsigmoid(margin_sp) + 1.0 * sft_anchor
                 if not torch.isfinite(loss_pair):
                     continue
                 (loss_pair / float(sp_accum)).backward()
