@@ -172,6 +172,7 @@ class ToolpackTrainConfig:
     hard_boost_weight: float = 3.0
     hard_boost_fraction: float = 0.30
     cdnv_loss_weight: float = 0.0
+    lora_plus_ratio: float = 4.0
     commit_steps: int = 1
     codi_k_override: Optional[int] = None
     tree_depth: int = 1
@@ -1187,8 +1188,26 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 weights[ti] = 1.5
         return weights
 
-    trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=cfg.lr, weight_decay=0.01)
+    # LoRA+ differential LR (Hayou et al., 2024): lr(lora_B) = lora_plus_ratio * lr(lora_A)
+    lora_a_params, lora_b_params, other_params = [], [], []
+    for n_p, p in peft_model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if "lora_B" in n_p:
+            lora_b_params.append(p)
+        elif "lora_A" in n_p:
+            lora_a_params.append(p)
+        else:
+            other_params.append(p)
+    trainable_params = lora_a_params + lora_b_params + other_params
+    lp_ratio = max(1.0, float(getattr(cfg, "lora_plus_ratio", 4.0) or 1.0))
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": lora_a_params + other_params, "lr": cfg.lr, "lr_mult": 1.0},
+            {"params": lora_b_params, "lr": cfg.lr * lp_ratio, "lr_mult": lp_ratio},
+        ],
+        weight_decay=0.01,
+    )
     backbone = _get_backbone(peft_model)
     lm_head = peft_model.get_base_model().lm_head
 
@@ -1273,7 +1292,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             prog = float(step - warmup) / float(max(1, total_steps - warmup))
             lr_cur = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in optimizer.param_groups:
-            pg["lr"] = lr_cur
+            pg["lr"] = lr_cur * float(pg.get("lr_mult", 1.0))
 
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
