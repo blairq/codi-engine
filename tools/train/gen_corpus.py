@@ -930,6 +930,29 @@ def _call_openai_chat(
                 detail = exc.read().decode("utf-8", errors="replace").strip()[:400]
             except Exception:
                 pass
+            if exc.code == 400 and any(k in detail.lower() for k in ("tokenizer_mode", "chat_template", "native chat encoding")):
+                # Automatic fallback to /v1/completions with ChatML for checkpoints without chat_template / trust_remote_code
+                cmpl_url = api_base.rstrip("/") + "/completions"
+                cmpl_prompt = (
+                    f"{CHATML_IM_START}system\n{system_prompt}{CHATML_IM_END}\n"
+                    f"{CHATML_IM_START}user\n{user_prompt}{CHATML_IM_END}\n"
+                    f"{CHATML_IM_START}assistant\n"
+                )
+                cmpl_data = json.dumps({
+                    "model": model,
+                    "prompt": cmpl_prompt,
+                    "temperature": float(temperature),
+                    "max_tokens": int(max_tokens),
+                    "stop": [CHATML_IM_END],
+                }).encode("utf-8")
+                try:
+                    creq = urllib.request.Request(cmpl_url, data=cmpl_data, headers=headers, method="POST")
+                    with urllib.request.urlopen(creq, timeout=timeout) as cresp:
+                        cbody = json.loads(cresp.read().decode("utf-8"))
+                        return str(cbody["choices"][0]["text"] or "")
+                except Exception as cexc:
+                    last_err = f"HTTP 400 chat ({detail}); /completions fallback also failed: {cexc}"
+                    continue
             last_err = f"HTTP {exc.code} {exc.reason}" + (f" — {detail}" if detail else "")
         except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
             last_err = str(exc)
@@ -937,7 +960,7 @@ def _call_openai_chat(
 
 
 def _extract_json_array(text: str) -> list[dict[str, Any]]:
-    text = text.strip()
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text or "").strip()
     m = re.search(r"\[.*\]", text, re.DOTALL)
     if not m:
         raise ValueError("Teacher response did not contain a JSON array")

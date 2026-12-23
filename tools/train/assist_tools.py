@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -53,9 +54,31 @@ def _call_teacher_json(
     if api_key:
         hdrs["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(f"{api_base.rstrip('/')}/chat/completions", data=payload, headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = json.loads(r.read().decode("utf-8", errors="replace"))
-    txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = json.loads(r.read().decode("utf-8", errors="replace"))
+        txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()[:400]
+        except Exception:
+            pass
+        if exc.code == 400 and any(k in detail.lower() for k in ("tokenizer_mode", "chat_template", "native chat encoding")):
+            cmpl_prompt = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages) + "<|im_start|>assistant\n"
+            cmpl_payload = json.dumps({
+                "model": effective_model,
+                "prompt": cmpl_prompt,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stop": ["<|im_end|>"],
+            }).encode("utf-8")
+            creq = urllib.request.Request(f"{api_base.rstrip('/')}/completions", data=cmpl_payload, headers=hdrs, method="POST")
+            with urllib.request.urlopen(creq, timeout=timeout) as cr:
+                craw = json.loads(cr.read().decode("utf-8", errors="replace"))
+            txt = (((craw.get("choices") or [{}])[0]).get("text") or "").strip()
+        else:
+            raise
     txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
     m = re.search(r"\{[\s\S]*\}", txt)
     if not m:
