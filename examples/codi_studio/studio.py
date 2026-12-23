@@ -591,8 +591,10 @@ def _drive_info_for_path(path: Path) -> dict[str, Any]:
             if not rel_tail:
                 drive_url = "https://drive.google.com/drive/my-drive"
             else:
-                q = quote(f'type:folder "{path.name}"')
-                drive_url = f"https://drive.google.com/drive/search?q={q}"
+                parts = [p for p in rel_tail.split("/") if p]
+                # If pointing to generic 'projects' folder, search the parent workspace name (e.g. 'codi-studio')
+                search_name = parts[-2] if (len(parts) >= 2 and parts[-1] == "projects") else parts[-1]
+                drive_url = f"https://drive.google.com/drive/search?q={quote(search_name)}"
             return {"is_drive": True, "drive_rel": drive_rel, "drive_url": drive_url}
     return {"is_drive": False, "drive_rel": "", "drive_url": ""}
 
