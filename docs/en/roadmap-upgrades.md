@@ -124,6 +124,8 @@ Concrete engineering opportunities surfaced while scaling to **100+ tools (10 br
 | **12** | **Regime-aware Fisher-LDA auto-gating ($N$ vs $D$ & `--clean-intent`)** | `train_mlp_router_tree.py` | Automatically disables or shrinks Fisher-LDA when `--clean-intent` already removed state noise or when $N < D$ | **P1** |
 | **13** | **Joint backward without `retain_graph=True` for `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Accumulates latent representations per micro-batch for a single joint backward pass, saving ~20% VRAM and training time | **P1** |
 | **14** | **Automatic minority/clarification tool weighting + multi-turn state slicing** | `train_toolpack.py`, `state_filter.py` | Balances rare clarification/fallback tools from round 1 and handles multi-turn conversation histories carrying state blocks | **P2** |
+| **15** | **Margin-adaptive `max_k=2` routing (`p1 - p2 < 0.25`)** | `toolpack.hpp`, `scheduler.py` | When the router is uncertain between two sibling branches, activates both `.toolpack`s with their merged Trie to recover borderline routing misses | **P0** |
+| **16** | **LoRA `alpha = 2 × r` ratio + parameter-value entropy check under Trie** | `train_toolpack.py`, `codi_runtime` | Boosts `FnExact` on 4B models (`arXiv:2606.08051`, 91.67% Exact Match on Qwen 3.5 4B) and prevents Trie-forced hallucination on missing parameters | **P1** |
 
 ### Applicable Literature Notes (arXiv)
 - **#9 Structure-Preserving Context Pruning (TSCG, DTOC, SWE-Pruner / LaMR):** token-dropping compressors break JSON and parameter fidelity in 4B models; use **deterministic schema-preserving slicing** (declarative per-branch `state_keys`) plus entity-aware filtering of long JSON arrays.
