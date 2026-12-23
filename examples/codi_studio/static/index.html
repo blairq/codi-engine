@@ -440,6 +440,63 @@
   }
   .working-pill.active { display: inline-flex; }
   .working-pill:hover { background: rgba(245, 158, 11, 0.24); }
+  .help-q {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    margin-left: 5px;
+    border-radius: 50%;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    color: var(--text-2);
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    cursor: help;
+    vertical-align: middle;
+    flex-shrink: 0;
+    transition: background 120ms, color 120ms, border-color 120ms;
+  }
+  .help-q:hover, .help-q:focus {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.65);
+    color: #38bdf8;
+    outline: none;
+  }
+  #codi-tooltip {
+    position: fixed;
+    z-index: 99999;
+    pointer-events: none;
+    max-width: 320px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: #0d1520;
+    border: 1px solid #334863;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.45;
+    opacity: 0;
+    transform: translateY(3px);
+    transition: opacity 110ms ease, transform 110ms ease;
+    display: none;
+  }
+  #codi-tooltip.open {
+    display: block;
+    opacity: 1;
+    transform: translateY(0);
+  }
+  #codi-tooltip .ct-def {
+    margin-top: 6px;
+    padding-top: 5px;
+    border-top: 1px solid rgba(148, 163, 184, 0.2);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #fbbf24;
+  }
 
   .toolbar {
     display: flex;
@@ -1760,6 +1817,7 @@
   </div>
 </div>
 
+<div id="codi-tooltip" role="tooltip"></div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -1985,7 +2043,147 @@ function setLang(lang) {
   });
   renderStepper();
   renderModelGrid();
+  applyFieldTooltips();
   if (state.ws) renderWorkspace();
+}
+
+const FIELD_HELP = {
+  // Step 0: Projects & HF
+  "s0-hf-token": { es: "Token personal de Hugging Face (Read/Write) para descargar modelos privados/gated y publicar tus releases.", en: "Hugging Face personal token (Read/Write) for gated downloads and Hub publishing.", def: "hf_... (o HF_TOKEN en Colab Secrets)" },
+  "s0-hf-save": { es: "Guarda el token en el archivo oculto .hf_token del workspace con permisos 0600 para no pegarlo cada vez.", en: "Saves the token in .hf_token (0600) in the workspace so you don't re-enter it.", def: "Activado (checked)" },
+  "s0-proj-name": { es: "Nombre legible del proyecto activo (solo visual; la carpeta en disco usa su slug).", en: "Human-readable name for the active project.", def: "ej. Mi Asistente CODI" },
+  "s0-proj-repo": { es: "Repositorio destino en Hugging Face Hub con formato usuario/nombre-repo donde se publicará este proyecto.", en: "Target Hugging Face Hub repo (user/repo-name) for publishing.", def: "tu-usuario/<slug-proyecto>" },
+  "s0-proj-desc": { es: "Descripción breve incluida en la ficha del proyecto y en la Model Card (README.md).", en: "Short description used in project metadata and HF Model Card.", def: "Árbol modular de herramientas CODI" },
+  // Step 1: Base Model
+  "s1-profile": { es: "Perfil de cuantización del modelo base .bacodi. w4_lm8_g32 prioriza máxima precisión (recomendado); e8_mlp_w3_gdn ocupa menos VRAM/disco.", en: "Quantization profile for the frozen .bacodi base model.", def: "w4_lm8_g32 (~2.16 GiB en 4B)" },
+  "s1-device": { es: "Dispositivo de cómputo para cuantizar el .bacodi. Usá cuda:0 si tenés GPU NVIDIA.", en: "Compute device for base quantization.", def: "cuda:0 (auto según hardware)" },
+  "s1-vocab": { es: "Tamaño del vocabulario activo podado (0-OOV). 49152 cubre cómodamente ES/EN/PT con alta velocidad en lm_head.", en: "Pruned active vocabulary size (0-OOV). 49152 covers ES/EN/PT cleanly.", def: "49152" },
+  "s1-codi-k": { es: "Cantidad de pasos latentes continuos CODI (K) antes de rutear la rama. Más pasos dan más contexto latente a bajo costo.", en: "Number of continuous CODI latent steps (K) before routing.", def: "4" },
+  "s1-local-path": { es: "Ruta absoluta en disco a un archivo .bacodi ya compilado para reutilizarlo sin volver a cuantizar.", en: "Absolute path to an existing compiled .bacodi base file.", def: "<workspace>/base/base-w4_lm8_g32.bacodi" },
+  // Step 2: Tools & Tree
+  "csv-file-input": { es: "Subí un archivo .csv con columnas [parent_branch,]branch,tool_name,tool_description,param_name,param_type,required,param_description.", en: "Upload a CSV defining branches, tools, and parameters.", def: "Archivo .csv UTF-8" },
+  "csv-paste": { es: "Pegá directamente filas CSV con tu catálogo de herramientas para importar el árbol entero.", en: "Paste raw CSV rows to import your tool catalog.", def: "Con encabezado branch,tool_name,..." },
+  "s2-assist-prompt": { es: "Describí en lenguaje natural qué áreas y acciones necesita tu asistente para que la IA arme el árbol de ramas y tools.", en: "Describe your domain in natural language so the AI builds the Tool Tree.", def: "2-5 dominios claros separados por coma" },
+  // Step 3: Corpus
+  "c-teacher-preset": { es: "Plantilla rápida de servidor Teacher LLM (local vLLM en :8000 o API externa) para generar corpus natural.", en: "Quick preset for local vLLM or external OpenAI-compatible Teacher LLM.", def: "Auto-detectado desde :8000/v1" },
+  "c-api-base": { es: "URL base OpenAI-compatible (/v1) del modelo Teacher usado para generar ejemplos sintéticos y asistir en CDNV/Eval.", en: "OpenAI-compatible API base URL (/v1) for the Teacher LLM.", def: "http://127.0.0.1:8000/v1" },
+  "c-model": { es: "ID exacto del modelo servido por el Teacher (se auto-detecta desde /v1/models al conectar).", en: "Served Teacher model ID (auto-detected from /v1/models).", def: "Auto-detectado (ej. Qwen4 / Gemma 3 27B)" },
+  "c-api-key": { es: "Clave API del Teacher. Para vLLM local en 127.0.0.1 puede quedar vacía; nunca se escribe en logs.", en: "Teacher API key. Leave blank for local vLLM; never written to logs.", def: "Vacío para local / sk-... para API" },
+  "c-lang-es_ar": { es: "Incluye ejemplos en español argentino con voseo técnico natural ('subime', 'fijate', 'silenciá').", en: "Include Argentine Spanish (Rioplatense voseo) examples.", def: "Activado (es_ar)" },
+  "c-lang-es": { es: "Incluye ejemplos en español neutro/estándar sin regionalismos marcados.", en: "Include neutral standard Spanish examples.", def: "Opcional (según audiencia)" },
+  "c-lang-en_us": { es: "Incluye ejemplos en inglés estadounidense (ortografía y modismos US).", en: "Include American English (US) examples.", def: "Opcional (activar si es bilingüe)" },
+  "c-lang-en_gb": { es: "Incluye ejemplos en inglés británico (ortografía y modismos UK).", en: "Include British English (UK) examples.", def: "Opcional" },
+  "c-lang-pt_br": { es: "Incluye ejemplos en portugués de Brasil natural ('você', estilo técnico brasileño).", en: "Include Brazilian Portuguese examples.", def: "Opcional" },
+  "c-per-tool": { es: "Cantidad de ejemplos de llamada exacta por herramienta (se reparte equitativamente entre los idiomas tildados).", en: "Exact tool-call examples per tool (split evenly across selected languages).", def: "30 (15-20 para pruebas rápidas, 40-60 prod)" },
+  "c-missing": { es: "Ejemplos por herramienta donde falta un parámetro obligatorio para entrenar la repregunta de aclaración.", en: "Missing-required-parameter examples per tool for clarification training.", def: "5" },
+  "c-escalate": { es: "Ejemplos complejos o fuera de alcance que deben derivarse a un humano o modelo mayor (escalate).", en: "Complex/out-of-scope examples routed to escalation.", def: "40" },
+  "c-prose": { es: "Ejemplos de conversación general (clase 0 sin LoRA) para evitar falsos disparos de herramientas.", en: "General prose negative examples (class 0, no LoRA) to prevent false tool triggers.", def: "120 (subir a 180-250 si hay falsos disparos)" },
+  "c-eval-ratio": { es: "Fracción del corpus reservada estrictamente para evaluación hold-out (0 fuga hacia train).", en: "Fraction of corpus reserved for zero-leakage hold-out evaluation.", def: "0.20 (20%)" },
+  "c-dedup": { es: "Umbral de similitud Jaccard de n-gramas para eliminar prompts casi duplicados (0 desactiva dedup).", en: "N-gram Jaccard similarity cutoff to remove near-duplicate prompts.", def: "0.85" },
+  "c-missing-fn": { es: "Nombre de la función auxiliar emitida cuando falta un parámetro requerido.", en: "Helper function name emitted when a required parameter is missing.", def: "ask_clarification" },
+  // Step 4: CDNV
+  "cdnv-label-field": { es: "Nivel de granularidad de la auditoría: 'branch' audita colisiones entre ramas del router; 'tool' audita tools individuales.", en: "Audit granularity: 'branch' checks router collisions; 'tool' checks individual tools.", def: "branch" },
+  "cdnv-backend": { es: "Backend nativo de codi-engine para extraer latentes z_{K-1} directo del .bacodi cuantizado sin cargar PyTorch.", en: "Native codi-engine backend to extract z_{K-1} latents directly from .bacodi.", def: "auto (usa CUDA si está compilado)" },
+  "cdnv-warn": { es: "Umbral de advertencia (ámbar) de CDNV direccional. Pares debajo de este valor son fácilmente separables.", en: "Warning (amber) directional CDNV threshold.", def: "0.08" },
+  "cdnv-high": { es: "Umbral de colisión alta (rojo). Pares arriba de este valor conviene reescribir descripciones, agrupar o fusionar.", en: "High-collision (red) CDNV threshold suggesting rewrite, grouping, or merge.", def: "0.15" },
+  // Step 5: Train
+  "t-profile": { es: "Qué capas/proyecciones entrena cada LoRA .toolpack. toolpack_std es el balance ideal; toolpack_lite ahorra VRAM; toolpack_rich da máxima capacidad.", en: "LoRA target projection profile for each .toolpack.", def: "toolpack_std" },
+  "t-rank": { es: "Rango (r) de las matrices LoRA. Mayor rango da más capacidad para ramas complejas a costa de archivos algo más grandes.", en: "LoRA rank r. Higher rank gives more capacity for complex branches.", def: "16 (32 si FnName queda bajo)" },
+  "t-epochs": { es: "Épocas de entrenamiento por cada rama .toolpack. Subir a 5-6 si una rama rutea bien pero confunde funciones.", en: "Training epochs per .toolpack branch.", def: "4" },
+  "t-lr": { es: "Learning rate pico (con warmup + coseno). Bajar a 2e-4 si los valores de parámetros salen con ruido.", en: "Peak learning rate (warmup + cosine). Lower to 2e-4 for noisy arguments.", def: "3e-4" },
+  "t-device": { es: "GPU o dispositivo usado para entrenar los adaptadores LoRA y calibrar el router.", en: "Device used to train LoRA adapters and calibrate the router.", def: "cuda:0" },
+  "t-router": { es: "Recalibra el router conjunto y el árbol W4 (.codirouter) al finalizar. Necesario siempre que cambie una rama o el árbol.", en: "Recalibrates the joint router and W4 MlpRouterTree (.codirouter) after training.", def: "Activado (checked)" },
+  // Step 6: Eval & Server
+  "e-backend": { es: "Backend de codi-engine usado durante la evaluación hold-out sobre eval_holdout.jsonl.", en: "codi-engine backend used for hold-out evaluation.", def: "auto" },
+  "e-device": { es: "Índice de GPU CUDA para la evaluación (0 = primera GPU).", en: "CUDA GPU device index for evaluation (0 = first GPU).", def: "0" },
+  "srv-port": { es: "Puerto TCP donde escuchará codi-server. En Colab evitá 8080 (reservado por Colab); 8091 es seguro.", en: "TCP port for codi-server (avoid 8080 on Colab; 8091 is safe).", def: "8091" },
+  "srv-key": { es: "Clave Bearer / X-API-Key requerida por los endpoints /v1/* del servidor de prueba.", en: "Bearer / X-API-Key required by codi-server /v1/* endpoints.", def: "codi-dev-key" },
+  "srv-no-prose": { es: "Bloquea la clase 0 (prosa) y fuerza a que todas las consultas se ruteen a alguna rama de herramientas.", en: "Disables class-0 prose and forces routing to a tool branch.", def: "Desactivado (false)" },
+  "srv-mock": { es: "Levanta codi-server en modo simulado sin cargar pesos .bacodi en GPU (útil solo para probar UI/API).", en: "Runs codi-server in mock mode without loading .bacodi weights.", def: "Desactivado (false)" },
+  "s6-test-prompt": { es: "Escribí una consulta de usuario o tocá cualquier chip de tool arriba para probar el routing y parámetros en vivo.", en: "Enter a user prompt or click any tool chip above to test routing live.", def: "Cualquier frase en tus idiomas entrenados" },
+  // Step 7: Publish HF
+  "hf-repo": { es: "Repositorio único en Hugging Face Hub (usuario/repo) que alojará .bacodi, .toolpacks, routers y codi-manifest.json.", en: "Single HF Hub repository (user/repo) hosting the entire CODI bundle.", def: "usuario/<slug-proyecto>" },
+  "hf-version": { es: "Versión semver del release (Git tag). En 'auto' incrementa automáticamente el patch respecto al último manifest publicado.", en: "Semver release tag. 'auto' bumps the patch version from the latest manifest.", def: "auto (o v1.0.0)" },
+  "hf-token": { es: "Token HF con permisos de escritura. Si ya lo validaste en Paso 0 o en Colab Secrets, podés dejarlo vacío.", en: "HF write token. Leave blank if already saved in Step 0 or Colab Secrets.", def: "Vacío (usa token de Paso 0)" },
+  "hf-desc": { es: "Descripción corta que aparece encabezando la Model Card (README.md) en Hugging Face.", en: "Short description shown at the top of the HF Model Card.", def: "Modular codi-engine Tool Tree bundle" },
+  "hf-private": { es: "Crea el repositorio en Hugging Face como privado si todavía no existe.", en: "Creates the HF repository as private if it doesn't exist yet.", def: "Activado (true)" },
+  "hf-tag-tp": { es: "Crea etiquetas Git individuales por cada rama (tp/<rama>-v1) para versionar toolpacks de forma independiente.", en: "Creates per-branch Git tags (tp/<branch>-v1) for independent versioning.", def: "Activado (true)" },
+  "hf-dry-run": { es: "Simula la publicación y muestra qué archivos y tags se subirían, sin tocar Hugging Face Hub.", en: "Previews files and tags to be uploaded without contacting HF Hub.", def: "Activado para revisar primero" },
+  "hf-readme": { es: "Contenido editable de README.md (Model Card) que se sube al repositorio de Hugging Face.", en: "Editable Model Card (README.md) uploaded to Hugging Face.", def: "Generado automáticamente por Manifest" },
+  // Modals (Branch, Tool, New Project)
+  "mb-name": { es: "Identificador único en snake_case de la rama (.toolpack) o del sub-router agrupador.", en: "Unique snake_case identifier for the branch or sub-router.", def: "ej. audio, pagos, workspace" },
+  "mb-parent-sel": { es: "Sub-router padre bajo el cual cuelga esta rama. Dejalo en raíz (vacío) para nivel 1.", en: "Parent sub-router for this branch (leave empty for root level 1).", def: "Raíz (nivel 1)" },
+  "mb-parent-custom": { es: "Escribí un nombre nuevo en snake_case si querés crear un sub-router padre nuevo al vuelo.", en: "Type a new snake_case name to create a new parent sub-router.", def: "Opcional (ej. workspace)" },
+  "mb-desc": { es: "Descripción breve de qué responsabilidad cubre esta rama (ayuda a la documentación y al diseñador IA).", en: "Short description of what this branch handles.", def: "1 frase clara del dominio" },
+  "mt-name": { es: "Nombre exacto de la función en snake_case tal como aparecerá en <function=...>.", en: "Exact snake_case function name emitted in <function=...>.", def: "ej. audio_set_volume" },
+  "mt-branch": { es: "Rama (.toolpack) a la que pertenece esta herramienta (ideal 2 a 6 herramientas por rama).", en: "Leaf branch (.toolpack) owning this tool (2-6 tools ideal).", def: "Rama seleccionada" },
+  "mt-desc": { es: "Descripción precisa de cuándo usar esta herramienta. Cuanto más distinta de otras ramas, menor CDNV.", en: "Clear description of when to use this tool (reduces CDNV overlap).", def: "1 oración precisa" },
+  "mt-param-name": { es: "Nombre del primer parámetro en snake_case (podés agregar más luego en el editor).", en: "First parameter name in snake_case (add more in the editor later).", def: "Opcional (ej. channel)" },
+  "mt-param-type": { es: "Tipo JSON Schema del parámetro (string, integer, number, boolean).", en: "JSON Schema parameter type.", def: "string" },
+  "mt-param-desc": { es: "Explicación del formato o rango esperado para ese parámetro (mejora FnExact).", en: "Expected format/range for this parameter (improves FnExact).", def: "Ej. Nivel de 0 a 100" },
+  "mp-name": { es: "Nombre del nuevo proyecto. Se creará aislado en projects/<slug>/ compartiendo los .bacodi base.", en: "New project name (isolated under projects/<slug>/, sharing base .bacodi).", def: "ej. Soporte SaaS" },
+  "mp-repo": { es: "Repositorio destino sugerido en Hugging Face Hub para este proyecto.", en: "Suggested HF Hub repo for this project.", def: "<tu-usuario>/<slug>" },
+  "mp-desc": { es: "Resumen breve del propósito del proyecto (opcional).", en: "Short summary of the project purpose (optional).", def: "Opcional" }
+};
+
+function _showCodiTip(anchor, id) {
+  const info = FIELD_HELP[id];
+  const tip = document.getElementById("codi-tooltip");
+  if (!info || !tip) return;
+  const es = state.lang === "es";
+  const txt = es ? info.es : info.en;
+  const defLbl = es ? "Valor sugerido" : "Suggested default";
+  tip.innerHTML = `<div>${esc(txt)}</div><div class="ct-def">${defLbl}: ${esc(info.def)}</div>`;
+  tip.classList.add("open");
+  const r = anchor.getBoundingClientRect();
+  const tw = tip.offsetWidth || 280;
+  const th = tip.offsetHeight || 70;
+  let left = r.left + r.width / 2 - tw / 2;
+  left = Math.max(10, Math.min(window.innerWidth - tw - 10, left));
+  let top = r.top - th - 8;
+  if (top < 10) top = r.bottom + 8;
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+function _hideCodiTip() {
+  const tip = document.getElementById("codi-tooltip");
+  if (tip) tip.classList.remove("open");
+}
+
+function applyFieldTooltips() {
+  const es = state.lang === "es";
+  const defLbl = es ? "Sugerido" : "Suggested";
+  Object.entries(FIELD_HELP).forEach(([id, info]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const plain = `${es ? info.es : info.en} (${defLbl}: ${info.def})`;
+    el.title = plain;
+    // Find best label to attach the ? badge
+    let lbl = null;
+    if (el.type === "checkbox") {
+      lbl = el.closest("label");
+    } else {
+      const field = el.closest(".field");
+      if (field) lbl = field.querySelector("label");
+    }
+    if (!lbl) return;
+    let badge = lbl.querySelector(`.help-q[data-help-for="${id}"]`);
+    if (!badge) {
+      badge = document.createElement("span");
+      badge.className = "help-q";
+      badge.dataset.helpFor = id;
+      badge.tabIndex = 0;
+      badge.textContent = "?";
+      badge.addEventListener("mouseenter", () => _showCodiTip(badge, id));
+      badge.addEventListener("mouseleave", _hideCodiTip);
+      badge.addEventListener("focus", () => _showCodiTip(badge, id));
+      badge.addEventListener("blur", _hideCodiTip);
+      badge.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); _showCodiTip(badge, id); });
+      lbl.appendChild(badge);
+    }
+    badge.setAttribute("aria-label", plain);
+  });
 }
 
 function goStep(n) {
