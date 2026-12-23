@@ -1572,9 +1572,9 @@ class CodiRuntime:
         else:
             try:
                 raw_hdr = Path(router_path).read_bytes()[:64]
-                if len(raw_hdr) >= 36:
+                if len(raw_hdr) >= 48:
                     magic = raw_hdr[:8].decode("ascii", errors="ignore")
-                    rl = int.from_bytes(raw_hdr[32:36], "little", signed=False)
+                    rl = int.from_bytes(raw_hdr[44:48], "little", signed=False)
                     if magic in ("CODIRT01", "CODIRT02"):
                         self._router_format = magic
                         if rl > 0:
