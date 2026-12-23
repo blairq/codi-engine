@@ -126,41 +126,74 @@ def _train_mlp(
     Y_va = torch.from_numpy(y[va_idx]).long().to(dev)
 
     counts = np.bincount(y[tr_idx], minlength=len(classes)).astype(np.float64)
-    wts = (counts.sum() / np.maximum(counts, 1.0)) ** 0.5
+    wts = (counts.sum() / np.maximum(counts, 1.0)) ** 0.75
     wts = wts / max(wts.mean(), 1e-8)
-    ce = nn.CrossEntropyLoss(weight=torch.tensor(wts, dtype=torch.float32, device=dev), label_smoothing=0.03)
+    w_t = torch.tensor(wts, dtype=torch.float32, device=dev)
 
     D = X.shape[1]
     C = len(classes)
     model = nn.Sequential(
         nn.Linear(D, hidden_dim),
         nn.SiLU(),
-        nn.Dropout(0.20),
+        nn.Dropout(0.30),
         nn.Linear(hidden_dim, C),
     ).to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-2)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=4e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
     best_acc = -1.0
     best_state = None
+    swa_sd = None
+    swa_n = 0
     bs = min(256, max(16, len(X_tr)))
-    for _ in range(epochs):
+    mixup_cut = int(epochs * 0.85)
+    swa_start = int(epochs * 0.75)
+    for ep in range(epochs):
         model.train()
         perm = torch.randperm(len(X_tr), device=dev)
         for s in range(0, len(X_tr), bs):
             b = perm[s : s + bs]
             xb = X_tr[b] + 0.02 * torch.randn_like(X_tr[b])
+            yb = Y_tr[b]
             opt.zero_grad(set_to_none=True)
-            loss = ce(model(xb), Y_tr[b])
+            if ep < mixup_cut and len(xb) >= 8:
+                lam = float(rng.beta(0.25, 0.25))
+                p2 = torch.randperm(len(xb), device=dev)
+                xb_m = lam * xb + (1.0 - lam) * xb[p2]
+                lg = model(xb_m)
+                loss = (
+                    lam * torch.nn.functional.cross_entropy(lg, yb, weight=w_t, label_smoothing=0.04)
+                    + (1.0 - lam) * torch.nn.functional.cross_entropy(lg, yb[p2], weight=w_t, label_smoothing=0.04)
+                )
+            else:
+                loss = torch.nn.functional.cross_entropy(model(xb), yb, weight=w_t, label_smoothing=0.04)
             loss.backward()
             opt.step()
         sched.step()
+        if ep >= swa_start:
+            if swa_sd is None:
+                swa_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                swa_n = 1
+            else:
+                for k, v in model.state_dict().items():
+                    swa_sd[k] += v.detach().cpu()
+                swa_n += 1
         model.eval()
         with torch.no_grad():
             acc = float((model(X_va).argmax(dim=1) == Y_va).float().mean().item())
             if acc >= best_acc:
                 best_acc = acc
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if swa_sd is not None and swa_n > 0:
+        avg_sd = {k: v / float(swa_n) for k, v in swa_sd.items()}
+        model.load_state_dict({k: v.to(dev) for k, v in avg_sd.items()})
+        model.eval()
+        with torch.no_grad():
+            swa_acc = float((model(X_va).argmax(dim=1) == Y_va).float().mean().item())
+        if swa_acc >= best_acc - 0.005:
+            best_acc = max(best_acc, swa_acc)
+            best_state = avg_sd
 
     assert best_state is not None
     w1 = best_state["0.weight"].numpy().astype(np.float32)
