@@ -197,6 +197,9 @@ class ToolpackTrainConfig:
     value_focus_loss: bool = False
     soft_value_focus: bool = False
     slot_balanced_loss: bool = False
+    entropy_value_focus: bool = False
+    minority_floor: float = 0.75
+    permute_state_lists: bool = False
     param_loss_cap: float = 0.0
     codi_distill_weight: float = 0.0
     codi_distill_min_weight: float = -1.0
@@ -1399,6 +1402,194 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             return loss_tok.mean()
         return total
 
+    # 100% domain-agnostic Empirical Slot Grounding / Entropy classifier from train_pool:
+    # Identifies Open-Ended Prose slots (H(V|X) >> 0: not numeric/bool, rarely copied from prompt,
+    # high cardinality > 8, multi-word >= 2.2 avg words) vs Deterministic/Grounded slots (H(V|X) ~ 0).
+    open_prose_slots: set[tuple[str, str]] = set()
+    if bool(getattr(cfg, "entropy_value_focus", False)):
+        _fn_re_ec = re.compile(r"<function=([^>\s]+)>")
+        _pm_re_ec = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.S)
+        _nb_re_ec = re.compile(r"^(?:-?\d+(?:\.\d+)?|true|false)$", re.I)
+        _slot_stats: dict[tuple[str, str], dict[str, Any]] = {}
+        for ex_ec in train_pool:
+            if ex_ec.kind == "prose":
+                continue
+            comp_ec = ex_ec.completion or ""
+            m_ec = _fn_re_ec.search(comp_ec)
+            if not m_ec:
+                continue
+            fn_ec = m_ec.group(1).strip()
+            pr_lo_ec = (ex_ec.prompt or "").lower()
+            for pk_ec, pv_ec in _pm_re_ec.findall(comp_ec):
+                pk_s, pv_s = pk_ec.strip(), pv_ec.strip()
+                st_ec = _slot_stats.setdefault((fn_ec, pk_s), {"n": 0, "g": 0, "vals": set(), "words": 0})
+                st_ec["n"] += 1
+                st_ec["vals"].add(pv_s)
+                st_ec["words"] += len(pv_s.split())
+                pv_lo = pv_s.lower()
+                if _nb_re_ec.match(pv_s) or (len(pv_lo) >= 2 and pv_lo in pr_lo_ec):
+                    st_ec["g"] += 1
+        for slot_key, st_ec in _slot_stats.items():
+            g_rate = float(st_ec["g"]) / max(1.0, float(st_ec["n"]))
+            avg_w = float(st_ec["words"]) / max(1.0, float(st_ec["n"]))
+            if g_rate < 0.25 and len(st_ec["vals"]) > 8 and avg_w >= 2.2:
+                open_prose_slots.add(slot_key)
+        print(
+            f"[train_toolpack] Entropy-Focus auto-classified {len(_slot_stats)} slots: "
+            f"{len(open_prose_slots)} open-prose (w=0.50), {len(_slot_stats) - len(open_prose_slots)} grounded (w=4.0)",
+            flush=True,
+        )
+
+    def _classify_entropy_value_tokens(
+        c_ids_list: list[int], is_tool: bool
+    ) -> tuple[list[float], list[int], list[float]]:
+        """100% domain-agnostic Goldilocks 10:1 Entropy-Classified Value-Focus (cap=0, no Huber throttle):
+          - XML syntax & EOS: 0.40 (Goldilocks anchor: avoids 51% syntax waste of 4:1 and overfit of 40:1)
+          - function name: 4.0
+          - param key: 2.0
+          - grounded/deterministic param value: 4.0
+          - open-ended ungrounded prose param value (auto-detected from corpus): 0.50.
+        Returns (weights, decision_indices, decision_weights)."""
+        n_tok = len(c_ids_list)
+        if not is_tool or n_tok == 0:
+            d_idx = list(range(min(8, n_tok)))
+            return [1.0] * n_tok, d_idx, [1.0] * len(d_idx)
+
+        weights = [0.40] * n_tok
+        dec_idx: list[int] = []
+        dec_w: list[float] = []
+        state = "syntax"
+        buf = ""
+        cur_fn_str = ""
+        cur_pk_str = ""
+        cur_val_w = 4.0
+        for ti, tid in enumerate(c_ids_list):
+            piece = tokenizer.decode([tid], skip_special_tokens=False)
+            buf += piece
+            if state == "syntax":
+                if "<function=" in buf:
+                    rem = buf.split("<function=", 1)[-1]
+                    if ">" in rem:
+                        cur_fn_str = rem.split(">", 1)[0].strip()
+                        if cur_fn_str:
+                            weights[ti] = 4.0
+                            dec_idx.append(ti)
+                            dec_w.append(4.0)
+                        state = "syntax"
+                        buf = ""
+                    else:
+                        cur_fn_str = rem
+                        if rem.strip():
+                            weights[ti] = 4.0
+                            dec_idx.append(ti)
+                            dec_w.append(4.0)
+                        state = "fn"
+                        buf = rem
+                elif "<parameter=" in buf:
+                    rem = buf.split("<parameter=", 1)[-1]
+                    if ">" in rem:
+                        cur_pk_str = rem.split(">", 1)[0].strip()
+                        if cur_pk_str:
+                            weights[ti] = 2.0
+                        cur_val_w = 0.50 if (cur_fn_str.strip(), cur_pk_str) in open_prose_slots else 4.0
+                        state = "pval"
+                        buf = ""
+                    else:
+                        cur_pk_str = rem
+                        if rem.strip():
+                            weights[ti] = 2.0
+                        state = "pname"
+                        buf = rem
+            elif state == "fn":
+                if ">" in piece:
+                    pre_gt = piece.split(">", 1)[0]
+                    cur_fn_str = (cur_fn_str + pre_gt).strip()
+                    if pre_gt.strip():
+                        weights[ti] = 4.0
+                        dec_idx.append(ti)
+                        dec_w.append(4.0)
+                    state = "syntax"
+                    buf = ""
+                else:
+                    cur_fn_str += piece
+                    if piece.strip():
+                        weights[ti] = 4.0
+                        dec_idx.append(ti)
+                        dec_w.append(4.0)
+            elif state == "pname":
+                if ">" in piece:
+                    pre_gt = piece.split(">", 1)[0]
+                    cur_pk_str = (cur_pk_str + pre_gt).strip()
+                    if pre_gt.strip():
+                        weights[ti] = 2.0
+                    cur_val_w = 0.50 if (cur_fn_str.strip(), cur_pk_str) in open_prose_slots else 4.0
+                    state = "pval"
+                    buf = ""
+                else:
+                    cur_pk_str += piece
+                    if piece.strip():
+                        weights[ti] = 2.0
+            elif state == "pval":
+                if "</parameter>" in buf or "</" in piece:
+                    if "</" in piece and piece.split("</", 1)[0].strip():
+                        weights[ti] = cur_val_w
+                        dec_idx.append(ti)
+                        dec_w.append(cur_val_w)
+                    state = "syntax"
+                    buf = ""
+                elif piece.strip() != "":
+                    weights[ti] = cur_val_w
+                    dec_idx.append(ti)
+                    dec_w.append(cur_val_w)
+        return weights, dec_idx, dec_w
+
+    def _compute_entropy_value_loss(
+        loss_tok: torch.Tensor, c_ids_list: list[int], is_tool: bool
+    ) -> tuple[torch.Tensor, list[int], list[float]]:
+        """Cap-free (no Huber early-gradient throttle) Entropy-Classified Value-Focus loss."""
+        w_list, dec_idx, dec_w = _classify_entropy_value_tokens(c_ids_list, is_tool)
+        tok_w = torch.tensor(w_list, dtype=loss_tok.dtype, device=loss_tok.device)
+        return (loss_tok * tok_w).sum() / tok_w.sum().clamp_min(1e-6), dec_idx, dec_w
+
+    _ORDINAL_RE = re.compile(
+        r"\b(primer[oa]?|segund[oa]?|tercer[oa]?|cuart[oa]?|quint[oa]?|[uú]ltim[oa]?|"
+        r"first|second|third|last|next|prev|siguiente|anterior)\b",
+        re.I,
+    )
+
+    def _permute_state_in_prompt(prompt_str: str, rng_perm: random.Random) -> str:
+        """100% domain-agnostic State-Set Permutation Equivariance:
+        Randomly permutes unordered entity lists (strings/dicts, len>=2) and top-level keys inside
+        JSON state blocks during training to eliminate index-0 positional hallucination shortcuts."""
+        m_u = re.search(r"(<\|im_start\|>user\n)(.*?)(<\|im_end\|>.*)", prompt_str, flags=re.S)
+        if not m_u:
+            return prompt_str
+        pre, ut, suf = m_u.group(1), m_u.group(2), m_u.group(3)
+        from codi_runtime.state_filter import rebuild_user_turn, split_state_and_intent
+
+        st, lbl, intent = split_state_and_intent(ut)
+        if not isinstance(st, dict) or not st:
+            return prompt_str
+        if _ORDINAL_RE.search(intent or ""):
+            return prompt_str
+
+        def _shuf_obj(obj: Any, is_root: bool = False) -> Any:
+            if isinstance(obj, dict):
+                items = [(k, _shuf_obj(v, False)) for k, v in obj.items()]
+                if is_root and len(items) >= 2:
+                    rng_perm.shuffle(items)
+                return dict(items)
+            if isinstance(obj, list):
+                out_l = [_shuf_obj(x, False) for x in obj]
+                # Only permute entity sets (lists of strings or dicts), never numeric coordinate tuples!
+                if len(out_l) >= 2 and all(isinstance(x, (str, dict)) for x in out_l):
+                    rng_perm.shuffle(out_l)
+                return out_l
+            return obj
+
+        st_perm = _shuf_obj(st, is_root=True)
+        return pre + rebuild_user_turn(st_perm, lbl, intent) + suf
+
     def _classify_slot_balanced_tokens(
         c_ids_list: list[int], is_tool: bool
     ) -> tuple[list[float], list[bool], list[int], list[float]]:
@@ -1732,8 +1923,9 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             ex_fn_tags.append(tag)
             fn_counts[tag] = fn_counts.get(tag, 0) + 1
         mean_cnt = float(len(train_pool)) / max(1.0, float(len(fn_counts)))
+        min_fl = max(0.5, min(1.0, float(getattr(cfg, "minority_floor", 0.75) or 0.75)))
         raw_init_w = [
-            min(2.0, max(0.75, (mean_cnt / max(1.0, float(fn_counts[tag]))) ** 0.35))
+            min(2.0, max(min_fl, (mean_cnt / max(1.0, float(fn_counts[tag]))) ** 0.35))
             for tag in ex_fn_tags
         ]
         mean_init_w = sum(raw_init_w) / max(1.0, float(len(raw_init_w)))
@@ -1826,7 +2018,10 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             ex = train_pool[ex_idx]
             pool_idx += 1
 
-            p_ids = _encode_active_vocab(ex.prompt)
+            ex_prompt_eff = ex.prompt
+            if bool(getattr(cfg, "permute_state_lists", False)) and rng_shuf.random() < 0.50:
+                ex_prompt_eff = _permute_state_in_prompt(ex_prompt_eff, rng_shuf)
+            p_ids = _encode_active_vocab(ex_prompt_eff)
             c_ids = _encode_active_vocab(ex.completion)
             if not p_ids or not c_ids:
                 continue
@@ -1968,7 +2163,9 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             )
             dec_idx_kl: list[int] = []
             dec_w_kl: list[float] = []
-            if bool(getattr(cfg, "slot_balanced_loss", False)):
+            if bool(getattr(cfg, "entropy_value_focus", False)):
+                loss_ex, dec_idx_kl, dec_w_kl = _compute_entropy_value_loss(loss_tok, c_ids, ex.kind != "prose")
+            elif bool(getattr(cfg, "slot_balanced_loss", False)):
                 loss_ex, dec_idx_kl, dec_w_kl = _compute_slot_balanced_loss(loss_tok, c_ids, ex.kind != "prose")
             elif bool(getattr(cfg, "soft_value_focus", False)):
                 loss_ex, dec_idx_kl = _compute_soft_value_loss(loss_tok, c_ids, ex.kind != "prose")
