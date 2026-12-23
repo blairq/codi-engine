@@ -1263,12 +1263,14 @@
           </div>
 
           <div class="field-grid">
-            <div class="field">
-              <label data-i18n="language">Idiomas del corpus (multilingüe)</label>
+            <div class="field" style="grid-column:span 2;">
+              <label data-i18n="language">Idiomas / variantes del corpus (multilingüe)</label>
               <div id="c-lang-group" style="display:flex;gap:10px;flex-wrap:wrap;padding:7px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--border);">
-                <label class="checkbox-row" style="font-size:12.5px;margin:0;"><input type="checkbox" id="c-lang-es" value="es" checked onchange="onCorpusLangChange()" /><span>ES (Español)</span></label>
-                <label class="checkbox-row" style="font-size:12.5px;margin:0;"><input type="checkbox" id="c-lang-en" value="en" onchange="onCorpusLangChange()" /><span>EN (English)</span></label>
-                <label class="checkbox-row" style="font-size:12.5px;margin:0;"><input type="checkbox" id="c-lang-pt" value="pt" onchange="onCorpusLangChange()" /><span>PT (Português)</span></label>
+                <label class="checkbox-row" style="font-size:12px;margin:0;"><input type="checkbox" id="c-lang-es_ar" value="es_ar" checked onchange="onCorpusLangChange()" /><span>ES-AR (Argentino)</span></label>
+                <label class="checkbox-row" style="font-size:12px;margin:0;"><input type="checkbox" id="c-lang-es" value="es" onchange="onCorpusLangChange()" /><span>ES (Neutro)</span></label>
+                <label class="checkbox-row" style="font-size:12px;margin:0;"><input type="checkbox" id="c-lang-en_us" value="en_us" onchange="onCorpusLangChange()" /><span>EN-US (EE.UU.)</span></label>
+                <label class="checkbox-row" style="font-size:12px;margin:0;"><input type="checkbox" id="c-lang-en_gb" value="en_gb" onchange="onCorpusLangChange()" /><span>EN-GB (UK)</span></label>
+                <label class="checkbox-row" style="font-size:12px;margin:0;"><input type="checkbox" id="c-lang-pt_br" value="pt_br" onchange="onCorpusLangChange()" /><span>PT-BR (Brasil)</span></label>
               </div>
             </div>
             <div class="field">
@@ -1927,23 +1929,31 @@ async function api(url, opts = {}) {
   return data;
 }
 
+const CORPUS_LANG_CODES = ["es_ar", "es", "en_us", "en_gb", "pt_br"];
+const CORPUS_LANG_ALIAS = { es_arg: "es_ar", en: "en_us", en_uk: "en_gb", pt: "pt_br" };
+
 function getSelectedCorpusLangs() {
-  const codes = ["es", "en", "pt"].filter(c => {
+  const codes = CORPUS_LANG_CODES.filter(c => {
     const el = document.getElementById(`c-lang-${c}`);
     return el && el.checked;
   });
   if (!codes.length) {
-    const esEl = document.getElementById("c-lang-es");
-    if (esEl) esEl.checked = true;
-    return "es";
+    const defEl = document.getElementById("c-lang-es_ar");
+    if (defEl) defEl.checked = true;
+    return "es_ar";
   }
   return codes.join(",");
 }
 
 function setSelectedCorpusLangs(csvStr) {
-  const picked = new Set(String(csvStr || "es").toLowerCase().split(/[,;\s]+/).map(s => s.trim()).filter(Boolean));
-  if (!picked.size) picked.add("es");
-  ["es", "en", "pt"].forEach(c => {
+  const picked = new Set(
+    String(csvStr || "es_ar").toLowerCase().split(/[,;\s]+/)
+      .map(s => s.trim().replace(/-/g, "_"))
+      .filter(Boolean)
+      .map(s => CORPUS_LANG_ALIAS[s] || s)
+  );
+  if (!picked.size) picked.add("es_ar");
+  CORPUS_LANG_CODES.forEach(c => {
     const el = document.getElementById(`c-lang-${c}`);
     if (el) el.checked = picked.has(c);
   });
@@ -1951,13 +1961,13 @@ function setSelectedCorpusLangs(csvStr) {
 
 function onCorpusLangChange() {
   state._cLangTouched = true;
-  const anyChecked = ["es", "en", "pt"].some(c => {
+  const anyChecked = CORPUS_LANG_CODES.some(c => {
     const el = document.getElementById(`c-lang-${c}`);
     return el && el.checked;
   });
   if (!anyChecked) {
-    const esEl = document.getElementById("c-lang-es");
-    if (esEl) esEl.checked = true;
+    const defEl = document.getElementById("c-lang-es_ar");
+    if (defEl) defEl.checked = true;
     showToast(state.lang === "es" ? "Debe quedar al menos 1 idioma seleccionado." : "At least 1 language must stay selected.", "err");
   }
 }
@@ -1967,7 +1977,7 @@ function setLang(lang) {
   document.documentElement.lang = lang;
   document.getElementById("lang-es").classList.toggle("active", lang === "es");
   document.getElementById("lang-en").classList.toggle("active", lang === "en");
-  if (!state._cLangTouched) setSelectedCorpusLangs(lang);
+  if (!state._cLangTouched) setSelectedCorpusLangs(lang === "en" ? "en_us" : "es_ar");
   const dict = I18N[lang];
   document.querySelectorAll("[data-i18n]").forEach(el => {
     const k = el.getAttribute("data-i18n");

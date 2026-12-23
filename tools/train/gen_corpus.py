@@ -115,8 +115,55 @@ def format_tool_call(fn_name: str, params: dict[str, Any]) -> str:
 
 
 def _state_label(language: str) -> str:
-    lang = (language or "en").strip().lower().split("-")[0]
+    lang = (language or "en").strip().lower().replace("-", "_").split("_")[0]
     return "Estado" if lang in ("es", "pt") else "State"
+
+
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "es_arg": "es_ar",
+    "es_ar": "es_ar",
+    "es": "es",
+    "en_us": "en_us",
+    "en": "en_us",
+    "en_gb": "en_gb",
+    "en_uk": "en_gb",
+    "pt_br": "pt_br",
+    "pt": "pt_br",
+}
+
+_LANGUAGE_PROFILES: dict[str, str] = {
+    "es_ar": (
+        "es_ar — Español argentino (rioplatense). Escribí como un operador o usuario técnico argentino "
+        "hablando de forma natural y directa en el día a día: usá voseo auténtico ('fijate', 'subime', "
+        "'bajá', 'silenciá', 'mandá', 'agendame', 'chequeá', 'borrá', 'poné', 'dejá', 'pasá'), "
+        "modismos cotidianos de Argentina sin exagerar ni caricaturizar, y evitá el 'vosotros' o 'tú' peninsular."
+    ),
+    "es": (
+        "es — Español neutro/estándar. Escribí como un operador o usuario técnico hispanohablante "
+        "claro, directo y natural, evitando regionalismos marcados."
+    ),
+    "en_us": (
+        "en_us — American English (United States). Write like a natural US technical user/operator: "
+        "use everyday American phrasing, idioms, and US spelling ('organize', 'canceled', 'color', 'check', 'schedule')."
+    ),
+    "en_gb": (
+        "en_gb — British English (United Kingdom). Write like a natural UK technical user/operator: "
+        "use everyday British phrasing and UK spelling ('organise', 'cancelled', 'colour', 'sort out', 'pop in', 'cheers')."
+    ),
+    "pt_br": (
+        "pt_br — Português do Brasil. Escreva como um usuário ou operador técnico brasileiro falando "
+        "de forma natural no dia a dia: use 'você' e construções brasileiras autênticas ('aumenta', "
+        "'abaixa', 'silencia', 'agenda', 'dá uma olhada', 'confere', 'muda', 'tira'), evitando português europeu."
+    ),
+}
+
+
+def _language_instruction(lang_code: str) -> str:
+    norm = _LANGUAGE_ALIASES.get(lang_code.strip().lower().replace("-", "_"), lang_code.strip().lower())
+    return _LANGUAGE_PROFILES.get(
+        norm,
+        f"{lang_code} — Write like a natural technical user/operator speaking fluently in '{lang_code}'.",
+    )
 
 
 def format_chatml_prompt(user_message: str, state: Optional[dict[str, Any]], language: str) -> str:
@@ -535,7 +582,7 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
 
 
 def _lang_pack(language: str) -> tuple[str, dict[str, Any], dict[str, list[str]]]:
-    code = (language or "en").strip().lower().split("-")[0]
+    code = (language or "en").strip().lower().replace("-", "_").split("_")[0]
     if code not in _LANG_TEMPLATES:
         code = "en"
     return code, _LANG_TEMPLATES[code], _STRING_POOLS.get(code, _STRING_POOLS["en"])
@@ -1023,7 +1070,8 @@ def _generate_with_teacher_api(
         "You generate diverse, realistic, high-quality synthetic training data in strict JSON array format. "
         "Return ONLY a valid JSON array with no markdown commentary."
     )
-    lang = (language or "en").strip()
+    lang = (language or "en_us").strip()
+    lang_guide = _language_instruction(lang)
     state_lbl = _state_label(lang)
 
     # 1. Exact tool calls
@@ -1035,10 +1083,11 @@ def _generate_with_teacher_api(
         t0 = time.time()
         print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) Pidiendo {per_tool} ejemplos para '{tool['name']}'...", flush=True)
         prompt = (
-            f"Language: {lang}.\n"
-            f"Generate {per_tool} diverse user commands for tool `{tool['name']}`.\n"
+            f"Target language & regional persona: {lang_guide}\n"
+            f"Generate {per_tool} diverse, realistic user commands for tool `{tool['name']}` matching that exact regional style.\n"
             f"Description: {tool['description']}\n"
             f"Parameters schema: {json.dumps({'properties': tool['properties'], 'required': tool['required']}, ensure_ascii=False)}\n"
+            f"Keep parameter keys and enum values exact per the schema, while writing user_message naturally in the target regional style.\n"
             f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"parameters\": {{...}}}}."
         )
         raw = _call_openai_chat(
@@ -1089,9 +1138,9 @@ def _generate_with_teacher_api(
         t0 = time.time()
         print(f"[gen_corpus] missing [{idx}/{len(eligible)}] ({lang}) Pidiendo {missing_per_tool} aclaraciones para '{tool['name']}'...", flush=True)
         prompt = (
-            f"Language: {lang}.\n"
+            f"Target language & regional persona: {lang_guide}\n"
             f"Generate {missing_per_tool} incomplete user requests for tool `{tool['name']}` where one required "
-            f"parameter from {tool['required']} is genuinely missing.\n"
+            f"parameter from {tool['required']} is genuinely missing. Both user_message and question must use the target regional style.\n"
             f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", "
             f"\"missing\": \"<param_name>\", \"question\": \"<concise clarification question>\"}}."
         )
@@ -1150,8 +1199,8 @@ def _generate_with_teacher_api(
             t0 = time.time()
             print(f"[gen_corpus] escalate [{ci + 1}/{n_chunks}] ({lang}) Pidiendo {want} ejemplos de escalado...", flush=True)
             prompt = (
-                f"Language: {lang}.\n"
-                f"Generate {want} complex, multi-step, or out-of-scope requests that CANNOT be solved by "
+                f"Target language & regional persona: {lang_guide}\n"
+                f"Generate {want} complex, multi-step, or out-of-scope requests in that exact regional style that CANNOT be solved by "
                 f"any single tool in {tool_names} and should be escalated via `{escalate_fn}`.\n"
                 f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"reason\": \"<short_snake_case_reason>\"}}."
             )
@@ -1201,8 +1250,8 @@ def _generate_with_teacher_api(
             t0 = time.time()
             print(f"[gen_corpus] prose [{ci + 1}/{n_chunks}] ({lang}) Pidiendo {want} pares de prosa (clase 0)...", flush=True)
             prompt = (
-                f"Language: {lang}.\n"
-                f"Generate {want} diverse general-knowledge or conversational Q&A pairs unrelated to tool calling.\n"
+                f"Target language & regional persona: {lang_guide}\n"
+                f"Generate {want} diverse general-knowledge or conversational Q&A pairs in that exact regional style, unrelated to tool calling.\n"
                 f"Return a JSON array of objects: {{\"user_message\": \"...\", \"answer\": \"<concise 1-2 sentence answer>\"}}."
             )
             raw = _call_openai_chat(
@@ -1244,11 +1293,14 @@ def _generate_with_teacher_api(
 
 def _parse_languages(language: str) -> list[str]:
     langs: list[str] = []
-    for part in re.split(r"[,;\s]+", str(language or "en")):
-        code = part.strip().lower().split("-")[0]
-        if code and code not in langs:
+    for part in re.split(r"[,;\s]+", str(language or "en_us")):
+        raw = part.strip().lower().replace("-", "_")
+        if not raw:
+            continue
+        code = _LANGUAGE_ALIASES.get(raw, raw)
+        if code not in langs:
             langs.append(code)
-    return langs or ["en"]
+    return langs or ["en_us"]
 
 
 def _split_count(total: int, n_parts: int) -> list[int]:
