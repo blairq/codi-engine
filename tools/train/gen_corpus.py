@@ -20,10 +20,13 @@ Includes n-gram Jaccard near-duplicate filtering and mandatory linear `@@TP` pro
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import math
 import os
 import random
 import re
+import struct
 import sys
 import time
 import urllib.error
@@ -35,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.train.corpus_tools import deduplicate_by_jaccard
+from tools.train.corpus_tools import deduplicate_by_jaccard, load_tree_spec
 from tools.train.dataset import CHATML_IM_END, CHATML_IM_START
 
 
@@ -78,17 +81,179 @@ def load_tools_schema(path: str | Path) -> list[dict[str, Any]]:
         params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
         props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
         required = [str(r) for r in (params.get("required") or []) if str(r) in props]
-        tools.append(
-            {
-                "name": name,
-                "description": str(fn.get("description") or "").strip(),
-                "properties": props,
-                "required": required,
-            }
-        )
+        tool_entry: dict[str, Any] = {
+            "name": name,
+            "description": str(fn.get("description") or "").strip(),
+            "properties": props,
+            "required": required,
+        }
+        branch = str(fn.get("branch") or entry.get("branch") or "").strip()
+        if branch:
+            tool_entry["branch"] = branch
+        tools.append(tool_entry)
     if not tools:
         raise ValueError("tools_schema.json contains no tool definitions")
     return tools
+
+
+# ---------------------------------------------------------------------------
+# Pre-generation group capacity audit scaled by model hidden_size D (1D)
+# ---------------------------------------------------------------------------
+
+
+def _read_bacodi_hidden_size(bacodi_path: str | Path, fallback: int = 2560) -> int:
+    """Read `hidden_size` cleanly from a `.bacodi` header/manifest with safe fallback."""
+    try:
+        p = Path(bacodi_path).expanduser()
+        if not p.is_file() or p.stat().st_size < 256:
+            return int(fallback)
+        with p.open("rb") as fh:
+            hdr = fh.read(256)
+            if len(hdr) < 256:
+                return int(fallback)
+            vals = struct.unpack("<4sIIIQ14Q32s88s", hdr)
+            if vals[0] != b"CODI":
+                return int(fallback)
+            manifest_off = int(vals[5])
+            manifest_len = int(vals[6])
+            if manifest_off > 0 and manifest_len > 0:
+                fh.seek(manifest_off)
+                manifest = json.loads(fh.read(manifest_len).decode("utf-8"))
+                hs = manifest.get("hidden_size")
+                if isinstance(hs, (int, float)) and int(hs) > 0:
+                    return int(hs)
+            had_off = int(vals[9])
+            had_len = int(vals[10])
+            if had_off > 0 and had_len >= 32:
+                fh.seek(had_off)
+                had_hdr = fh.read(32)
+                if len(had_hdr) == 32:
+                    hvals = struct.unpack("<6IfI", had_hdr)
+                    if int(hvals[0]) > 0:
+                        return int(hvals[0])
+    except Exception:
+        pass
+    return int(fallback)
+
+
+def _normalize_tool_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize either an OpenAI-format tool entry or a pre-normalized tool dict."""
+    if "properties" in entry and "name" in entry:
+        props = entry.get("properties") if isinstance(entry.get("properties"), dict) else {}
+        req = [str(r) for r in (entry.get("required") or []) if str(r) in props]
+        return {
+            "name": str(entry.get("name") or "").strip(),
+            "description": str(entry.get("description") or "").strip(),
+            "properties": props,
+            "required": req,
+            "branch": str(entry.get("branch") or "").strip(),
+        }
+    fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+    params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    req = [str(r) for r in (params.get("required") or []) if str(r) in props]
+    return {
+        "name": str(fn.get("name") or "").strip(),
+        "description": str(fn.get("description") or "").strip(),
+        "properties": props,
+        "required": req,
+        "branch": str(fn.get("branch") or entry.get("branch") or "").strip(),
+    }
+
+
+def audit_group_capacity(
+    tools: Sequence[dict[str, Any]],
+    tree_spec_path: Optional[str | Path] = None,
+    model_hidden_size: int = 2560,
+) -> dict[str, Any]:
+    """Audit tool & parameter counts per group against latent-dim D capacity budgets.
+
+    Calibrated at D=2560 (4B): soft_max_tools=14, hard_max_tools=20,
+    soft_max_params=42, hard_max_params=64; scaled by s = (D / 2560.0) ** 1.15.
+    """
+    d_dim = max(256, int(model_hidden_size or 2560))
+    scale = (d_dim / 2560.0) ** 1.15
+    soft_max_tools = max(1, int(round(14 * scale)))
+    hard_max_tools = max(soft_max_tools + 1, int(round(20 * scale)))
+    soft_max_params = max(1, int(round(42 * scale)))
+    hard_max_params = max(soft_max_params + 1, int(round(64 * scale)))
+
+    norm_tools = [_normalize_tool_entry(t) for t in tools if isinstance(t, dict)]
+    grouped: dict[str, list[dict[str, Any]]] = {}
+
+    if tree_spec_path:
+        branches_meta, tool_to_branch = load_tree_spec(tree_spec_path)
+        for bname in branches_meta:
+            grouped[bname] = []
+        for t in norm_tools:
+            b = tool_to_branch.get(t["name"], "ungrouped")
+            grouped.setdefault(b, []).append(t)
+        if "ungrouped" in grouped and not grouped["ungrouped"]:
+            del grouped["ungrouped"]
+    else:
+        if any(t.get("branch") for t in norm_tools):
+            for t in norm_tools:
+                b = t.get("branch") or "default"
+                grouped.setdefault(b, []).append(t)
+        else:
+            grouped["default"] = list(norm_tools)
+
+    severity_rank = {"ok": 0, "warn": 1, "high": 2}
+    overall_severity = "ok"
+    groups_out: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    for gname, gtools in grouped.items():
+        n_tools = len(gtools)
+        n_params = sum(len(t.get("properties") or {}) for t in gtools)
+        if n_tools > hard_max_tools or n_params > hard_max_params:
+            sev = "high"
+        elif n_tools > soft_max_tools or n_params > soft_max_params:
+            sev = "warn"
+        else:
+            sev = "ok"
+
+        if severity_rank[sev] > severity_rank[overall_severity]:
+            overall_severity = sev
+
+        recommendation = ""
+        if sev != "ok":
+            suggested_splits = max(
+                2,
+                math.ceil(n_tools / float(soft_max_tools)),
+                math.ceil(n_params / float(soft_max_params)),
+            )
+            recommendation = (
+                f"[{sev.upper()}] Group '{gname}' has {n_tools} tools / {n_params} params "
+                f"(budget for D={d_dim}: soft={soft_max_tools} tools / {soft_max_params} params, "
+                f"hard={hard_max_tools} tools / {hard_max_params} params). "
+                f"Recommend splitting '{gname}' into {suggested_splits} smaller branches."
+            )
+            warnings.append(recommendation)
+
+        groups_out.append(
+            {
+                "group": gname,
+                "num_tools": n_tools,
+                "total_params": n_params,
+                "severity": sev,
+                "recommendation": recommendation,
+            }
+        )
+
+    return {
+        "model_hidden_size": d_dim,
+        "scale_factor": round(scale, 4),
+        "budgets": {
+            "soft_max_tools": soft_max_tools,
+            "hard_max_tools": hard_max_tools,
+            "soft_max_params": soft_max_params,
+            "hard_max_params": hard_max_params,
+        },
+        "overall_severity": overall_severity,
+        "groups": groups_out,
+        "warnings": warnings,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +517,7 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             "Help me execute {action}.",
         ],
         "missing_question": "Which value should I use for '{param}' in {tool}?",
+        "missing_state_question": "I could not find '{val}' for '{param}' in the current state. Which available option should I use?",
         "escalate_prompts": [
             ("Compare our last three architecture proposals and draft a risk mitigation plan.", "multi_step_analysis"),
             ("Design a complete disaster-recovery strategy across three cloud regions with cost estimates.", "complex_planning"),
@@ -455,6 +621,7 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             "Ayudame a ejecutar {action}.",
         ],
         "missing_question": "¿Qué valor querés usar para '{param}' en {tool}?",
+        "missing_state_question": "No encontré '{val}' para '{param}' en el estado actual. ¿Cuál opción disponible querés usar?",
         "escalate_prompts": [
             ("Compará nuestras últimas tres propuestas de arquitectura y redactá un plan de mitigación de riesgos.", "analisis_multietapa"),
             ("Diseñá una estrategia completa de recuperación ante desastres en tres regiones con estimación de costos.", "planificacion_compleja"),
@@ -551,6 +718,7 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             "Pode cuidar de {action}?",
         ],
         "missing_question": "Qual valor devo usar para '{param}' em {tool}?",
+        "missing_state_question": "Não encontrei '{val}' para '{param}' no estado atual. Qual opção disponível devo usar?",
         "escalate_prompts": [
             ("Compare nossas três propostas de arquitetura e escreva um plano de mitigação de riscos.", "analise_multietapa"),
             ("Desenhe uma estratégia completa de recuperação de desastres em três regiões com custos.", "planejamento_complexo"),
@@ -588,6 +756,51 @@ def _lang_pack(language: str) -> tuple[str, dict[str, Any], dict[str, list[str]]
     return code, _LANG_TEMPLATES[code], _STRING_POOLS.get(code, _STRING_POOLS["en"])
 
 
+def _numeric_coverage_grid(lo: float, hi: float, is_int: bool) -> list[int | float]:
+    """Build a deterministic boundary + interior coverage grid respecting [lo, hi] and negatives."""
+    if hi < lo:
+        hi = lo + (10 if is_int else 10.0)
+    span = float(hi - lo)
+    candidates = [
+        lo,
+        hi,
+        lo + 0.5 * span,
+        lo + 0.1 * span,
+        lo + 0.8 * span,
+        lo + 0.25 * span,
+        lo + 0.65 * span,
+    ]
+    if lo <= 0.0 <= hi:
+        candidates.append(0.0)
+    if lo < 0.0 < hi:
+        candidates.append(0.5 * lo)
+        candidates.append(0.5 * hi)
+
+    grid: list[int | float] = []
+    seen: set[int | float] = set()
+    if is_int:
+        lo_i = int(math.ceil(lo)) if math.ceil(lo) <= math.floor(hi) else int(round(lo))
+        hi_i = int(math.floor(hi)) if math.ceil(lo) <= math.floor(hi) else int(round(hi))
+        for val in candidates:
+            iv = max(lo_i, min(hi_i, int(round(val))))
+            if iv not in seen:
+                seen.add(iv)
+                grid.append(iv)
+        return grid
+
+    prec = 3 if span <= 0.5 else (2 if span <= 20.0 else 1)
+    for val in candidates:
+        fv = round(max(lo, min(hi, float(val))), prec)
+        if fv < lo:
+            fv = lo
+        elif fv > hi:
+            fv = hi
+        if fv not in seen:
+            seen.add(fv)
+            grid.append(fv)
+    return grid
+
+
 def _synthesize_param_value(
     pname: str,
     pspec: dict[str, Any],
@@ -597,23 +810,31 @@ def _synthesize_param_value(
 ) -> Any:
     if isinstance(pspec.get("enum"), list) and pspec["enum"]:
         choices = pspec["enum"]
-        return choices[(variant_idx + rng.randint(0, len(choices) - 1)) % len(choices)]
+        return choices[variant_idx % len(choices)]
 
     ptype = str(pspec.get("type") or "string").lower()
     if ptype == "boolean":
-        return bool((variant_idx + rng.randint(0, 1)) % 2 == 0)
+        return bool((variant_idx % 2) == 0)
     if ptype == "integer":
-        lo = int(pspec.get("minimum", 1))
-        hi = int(pspec.get("maximum", 100))
-        if hi < lo:
-            hi = lo + 10
-        return rng.randint(lo, hi)
+        lo = float(pspec.get("minimum", 1))
+        hi = float(pspec.get("maximum", 100))
+        grid = _numeric_coverage_grid(lo, hi, is_int=True)
+        if variant_idx < len(grid) or (variant_idx % 3 != 2):
+            return grid[variant_idx % len(grid)]
+        lo_i = int(grid[0])
+        hi_i = int(grid[1]) if len(grid) > 1 else lo_i
+        return rng.randint(min(lo_i, hi_i), max(lo_i, hi_i))
     if ptype == "number":
         lo = float(pspec.get("minimum", 0.0))
         hi = float(pspec.get("maximum", 100.0))
         if hi < lo:
             hi = lo + 10.0
-        return round(rng.uniform(lo, hi), 1)
+        grid = _numeric_coverage_grid(lo, hi, is_int=False)
+        if variant_idx < len(grid) or (variant_idx % 3 != 2):
+            return grid[variant_idx % len(grid)]
+        span = hi - lo
+        prec = 3 if span <= 0.5 else (2 if span <= 20.0 else 1)
+        return max(lo, min(hi, round(rng.uniform(lo, hi), prec)))
     if ptype == "array":
         item_spec = pspec.get("items") if isinstance(pspec.get("items"), dict) else {"type": "string"}
         n_items = rng.randint(1, 2)
@@ -623,7 +844,7 @@ def _synthesize_param_value(
     low = pname.lower()
     for key, pool in pools.items():
         if key in low:
-            return pool[(variant_idx + rng.randint(0, len(pool) - 1)) % len(pool)]
+            return pool[variant_idx % len(pool)]
     if "id" in low:
         return f"{low}-{rng.randint(100, 999)}"
     if "path" in low or "file" in low:
@@ -637,32 +858,109 @@ def _synthesize_dynamic_state(
     rng: random.Random,
     pools: dict[str, list[str]],
     step_idx: int,
+    selected_params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Build a small realistic dynamic `State`/`Estado` JSON object from the schema."""
-    state: dict[str, Any] = {}
+    """Build a realistic dynamic `State`/`Estado` JSON object with randomized list sizes & key order."""
+    items: list[tuple[str, Any]] = []
     candidate_tools = [focus_tool] if focus_tool else list(tools[:2])
+    entity_list_added = False
+
     for t in candidate_tools:
         if not t:
             continue
         props = t["properties"]
-        keys = list(props.keys())[:3]
-        for k in keys:
+        keys = list(props.keys())
+        rng.shuffle(keys)
+        if selected_params:
+            # Prioritize parameters present in selected_params so list grounding matches cleanly
+            keys.sort(key=lambda k: 0 if k in selected_params else 1)
+            # Re-shuffle within the selected_params subset so entity key choice varies
+            sel_count = sum(1 for k in keys if k in selected_params)
+            if sel_count > 1:
+                head = keys[:sel_count]
+                rng.shuffle(head)
+                keys = head + keys[sel_count:]
+
+        for k in keys[:4]:
             ps = props[k]
-            if isinstance(ps.get("enum"), list) and ps["enum"]:
-                state[f"active_{k}"] = rng.choice(ps["enum"])
-            elif str(ps.get("type") or "").lower() == "boolean":
-                state[k] = bool(rng.randint(0, 1))
-            elif str(ps.get("type") or "").lower() in ("integer", "number"):
-                lo = int(ps.get("minimum", 0))
-                hi = int(ps.get("maximum", 100))
-                state[f"current_{k}"] = rng.randint(lo, max(lo, hi))
+            ptype = str(ps.get("type") or "string").lower()
+            has_enum = isinstance(ps.get("enum"), list) and bool(ps["enum"])
+
+            if not entity_list_added and (ptype == "string" or has_enum):
+                target_val: Optional[str] = None
+                if selected_params is not None:
+                    raw_v = selected_params.get(k)
+                    if isinstance(raw_v, str) and raw_v.strip():
+                        target_val = raw_v.strip()
+                else:
+                    synth = _synthesize_param_value(k, ps, rng, pools, step_idx + 3)
+                    if isinstance(synth, str) and synth.strip():
+                        target_val = synth.strip()
+
+                if target_val is not None:
+                    list_size = rng.randint(2, 6)
+                    candidates: list[str] = [target_val]
+                    seen_low = {target_val.lower()}
+                    if has_enum:
+                        for ev in ps["enum"]:
+                            s_ev = str(ev).strip()
+                            if s_ev and s_ev.lower() not in seen_low:
+                                candidates.append(s_ev)
+                                seen_low.add(s_ev.lower())
+                    attempts = 0
+                    while len(candidates) < list_size and attempts < 24:
+                        cand = _synthesize_param_value(k, ps, rng, pools, step_idx + 7 + attempts)
+                        s_cand = str(cand).strip()
+                        if s_cand and s_cand.lower() not in seen_low:
+                            candidates.append(s_cand)
+                            seen_low.add(s_cand.lower())
+                        attempts += 1
+                    while len(candidates) < list_size:
+                        fallback = f"{k}_alt_{len(candidates) + rng.randint(10, 99)}"
+                        if fallback.lower() not in seen_low:
+                            candidates.append(fallback)
+                            seen_low.add(fallback.lower())
+                    rng.shuffle(candidates)
+
+                    if (step_idx + rng.randint(0, 2)) % 4 == 0:
+                        ent_list: Any = [
+                            {"id": f"e{idx + 1}", "name": val}
+                            for idx, val in enumerate(candidates)
+                        ]
+                    else:
+                        ent_list = candidates
+                    items.append((f"available_{k}s", ent_list))
+                    entity_list_added = True
+                    continue
+
+            if has_enum:
+                items.append((f"active_{k}", rng.choice(ps["enum"])))
+            elif ptype == "boolean":
+                items.append((k, bool(rng.randint(0, 1))))
+            elif ptype in ("integer", "number"):
+                lo = float(ps.get("minimum", 0))
+                hi = float(ps.get("maximum", 100))
+                if hi < lo:
+                    hi = lo + 10
+                if ptype == "integer":
+                    lo_i = int(math.ceil(lo)) if math.ceil(lo) <= math.floor(hi) else int(round(lo))
+                    hi_i = int(math.floor(hi)) if math.ceil(lo) <= math.floor(hi) else int(round(hi))
+                    items.append((f"current_{k}", rng.randint(min(lo_i, hi_i), max(lo_i, hi_i))))
+                else:
+                    items.append((f"current_{k}", round(rng.uniform(lo, hi), 2)))
             else:
-                state[f"last_{k}"] = _synthesize_param_value(k, ps, rng, pools, step_idx + 3)
-        if len(state) >= 3:
+                items.append((f"last_{k}", _synthesize_param_value(k, ps, rng, pools, step_idx + 3)))
+        if len(items) >= 3:
             break
-    if not state:
-        state = {"session_id": f"s-{rng.randint(100, 999)}", "mode": rng.choice(["normal", "focus", "quiet"])}
-    return state
+
+    if not items:
+        items = [
+            ("session_id", f"s-{rng.randint(100, 999)}"),
+            ("mode", rng.choice(["normal", "focus", "quiet"])),
+        ]
+
+    rng.shuffle(items)
+    return dict(items)
 
 
 def _humanize_tool_name(name: str) -> str:
@@ -710,16 +1008,27 @@ def _generate_tool_examples_offline(
             if 4 <= len(short_desc) <= 64:
                 action_variants.append(short_desc[0].lower() + short_desc[1:])
 
+        param_use_count: dict[str, int] = {k: 0 for k in props}
+        target_opt = min(per_tool, max(1, math.ceil(0.40 * per_tool))) if per_tool > 0 else 0
+        opt_schedule: dict[str, set[int]] = {}
+        for opt_idx, k in enumerate(opt):
+            opt_schedule[k] = {
+                ((j * per_tool) // target_opt + opt_idx) % per_tool
+                for j in range(target_opt)
+            } if target_opt > 0 else set()
+
         for i in range(per_tool):
             params: dict[str, Any] = {}
             for k in req:
-                params[k] = _synthesize_param_value(k, props[k], rng, pools, i)
-            # Include optional params on ~45% of examples for schema diversity
+                params[k] = _synthesize_param_value(k, props[k], rng, pools, param_use_count[k])
+                param_use_count[k] += 1
+            # Guarantee >= 35% (target ~40%) inclusion for every optional parameter
             for k in opt:
-                if (i + rng.randint(0, 2)) % 3 == 0:
-                    params[k] = _synthesize_param_value(k, props[k], rng, pools, i + 1)
+                if i in opt_schedule[k]:
+                    params[k] = _synthesize_param_value(k, props[k], rng, pools, param_use_count[k])
+                    param_use_count[k] += 1
 
-            state = _synthesize_dynamic_state(tools, tool, rng, pools, i)
+            state = _synthesize_dynamic_state(tools, tool, rng, pools, i, selected_params=params)
             action = action_variants[i % len(action_variants)]
             kv_text = _format_kv_natural(params, lang) if params else action
             tmpl = phrasings[i % len(phrasings)]
@@ -777,7 +1086,7 @@ def _generate_missing_examples_offline(
                 for k in req
                 if k != omitted
             }
-            state = _synthesize_dynamic_state(tools, tool, rng, pools, i + 11)
+            state = _synthesize_dynamic_state(tools, tool, rng, pools, i + 11, selected_params=kept_params)
             if kept_params:
                 kv_text = _format_kv_natural(kept_params, lang)
                 utterance = phrasings[i % len(phrasings)].format(action=action, kv_text=kv_text)
@@ -1048,6 +1357,223 @@ def _extract_json_array(text: str) -> list[dict[str, Any]]:
     raise ValueError("Teacher response did not contain a valid JSON array or objects")
 
 
+def _build_teacher_coverage_hint(tool: dict[str, Any]) -> str:
+    """Build a concise, domain-agnostic schema coverage instruction for teacher LLM prompts (1A)."""
+    props = tool.get("properties") or {}
+    req = set(tool.get("required") or [])
+    opt = [k for k in props if k not in req]
+    hints: list[str] = []
+
+    num_specs: list[str] = []
+    bool_params: list[str] = []
+    enum_params: list[str] = []
+    for k, ps in props.items():
+        if not isinstance(ps, dict):
+            continue
+        if isinstance(ps.get("enum"), list) and ps["enum"]:
+            enum_params.append(f"{k}={ps['enum']}")
+        ptype = str(ps.get("type") or "").lower()
+        if ptype == "boolean":
+            bool_params.append(k)
+        elif ptype in ("integer", "number"):
+            lo = ps.get("minimum")
+            hi = ps.get("maximum")
+            if lo is not None or hi is not None:
+                num_specs.append(f"{k}[{lo}..{hi}]")
+            else:
+                num_specs.append(k)
+
+    if num_specs:
+        hints.append(
+            "Numeric coverage (" + ", ".join(num_specs) + "): cover minimum/maximum extremes, "
+            "negative/zero values when allowed, and intermediate decimal/interior values; "
+            "mix explicit numbers with natural-language intensity or degree expressions in user_message."
+        )
+    if bool_params:
+        hints.append(
+            "Boolean coverage (" + ", ".join(bool_params) + "): include both true and false roughly 50/50 across examples."
+        )
+    if enum_params:
+        hints.append("Enum coverage: cycle evenly across all allowed values (" + "; ".join(enum_params) + ").")
+    if opt:
+        hints.append(
+            f"Optional parameters ({', '.join(opt)}): explicitly include each optional parameter in at least 35% of examples."
+        )
+    return "\n".join(hints)
+
+
+_TOOL_CALL_FN_RE = re.compile(r"<function=([^>\n]+)>")
+_TOOL_CALL_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", re.DOTALL)
+_ENTITY_DICT_KEYS = ("name", "nombre", "title", "titulo", "id")
+
+
+def _parse_tool_call_from_completion(completion: str) -> tuple[str, dict[str, str]]:
+    fn_m = _TOOL_CALL_FN_RE.search(completion or "")
+    fn_name = fn_m.group(1).strip() if fn_m else ""
+    params: dict[str, str] = {}
+    for pm in _TOOL_CALL_PARAM_RE.finditer(completion or ""):
+        params[pm.group(1).strip()] = pm.group(2).strip()
+    return fn_name, params
+
+
+def _extract_utterance_from_row(row: dict[str, Any]) -> str:
+    ut = str(row.get("user_text") or "").strip()
+    if not ut:
+        p = str(row.get("prompt") or "")
+        start_tok = f"{CHATML_IM_START}user\n"
+        end_tok = f"{CHATML_IM_END}"
+        if start_tok in p:
+            p = p.split(start_tok, 1)[1]
+        if end_tok in p:
+            p = p.split(end_tok, 1)[0]
+        ut = p.strip()
+    if "\n" in ut:
+        first_line, rest = ut.split("\n", 1)
+        if re.match(r"^(State|Estado)\s*:\s*\{", first_line.strip()):
+            return rest.strip()
+    return ut
+
+
+def _shuffle_state_dict(state: dict[str, Any], rng: random.Random) -> dict[str, Any]:
+    """Deep-copy a state dict and randomize entity list ordering + top-level key insertion order (1C)."""
+    cloned = copy.deepcopy(state)
+    items = list(cloned.items())
+    for _, val in items:
+        if isinstance(val, list) and len(val) > 1:
+            rng.shuffle(val)
+    rng.shuffle(items)
+    return dict(items)
+
+
+def _match_entity_in_list(val: str, items: Sequence[Any]) -> Optional[int]:
+    """Return index of matching entity item (str or dict with name/nombre/title/titulo/id), or None."""
+    needle = val.strip().lower()
+    if not needle:
+        return None
+    for idx, item in enumerate(items):
+        if isinstance(item, str):
+            if item.strip().lower() == needle:
+                return idx
+        elif isinstance(item, dict):
+            for ek in _ENTITY_DICT_KEYS:
+                ev = item.get(ek)
+                if isinstance(ev, str) and ev.strip().lower() == needle:
+                    return idx
+    return None
+
+
+def _generate_state_grounding_contrastive_pairs(
+    tool_rows: Sequence[dict[str, Any]],
+    missing_param_fn: str,
+    language: str,
+    rng: random.Random,
+    ratio: float,
+) -> list[dict[str, Any]]:
+    """Build entity-missing-from-state contrastive pairs without extra API calls (1B).
+
+    Scans `tool_rows` whose `state` has an entity list (`list[str]` or `list[dict]`) matching
+    a string parameter in the tool call, clones up to `int(len(tool_rows) * ratio)` (stratified
+    across tools), removes the matched entity from the cloned `state` list, and emits a
+    `missing_state_entity` clarification via `missing_param_fn`.
+    """
+    if not tool_rows or not missing_param_fn or float(ratio) <= 0.0:
+        return []
+    target_total = int(len(tool_rows) * float(ratio))
+    if target_total <= 0:
+        return []
+
+    by_tool: dict[str, list[tuple[dict[str, Any], str, str, str]]] = {}
+    for row in tool_rows:
+        state = row.get("state")
+        if not isinstance(state, dict) or not state:
+            continue
+        fn_name, params = _parse_tool_call_from_completion(str(row.get("completion") or ""))
+        if not params:
+            continue
+        tname = str(row.get("tool") or fn_name or "").strip()
+        if not tname:
+            continue
+
+        best_match: Optional[tuple[str, str, str, int]] = None
+        for skey, sval in state.items():
+            if not isinstance(sval, list) or not sval:
+                continue
+            for pk, pv in params.items():
+                if not isinstance(pv, str) or not pv.strip():
+                    continue
+                if pv.strip().lower() in ("true", "false"):
+                    continue
+                if _match_entity_in_list(pv, sval) is not None:
+                    score = 1 if len(sval) >= 2 else 0
+                    if best_match is None or score > best_match[3]:
+                        best_match = (skey, pk, pv, score)
+        if best_match is not None:
+            skey, pk, pv, _ = best_match
+            by_tool.setdefault(tname, []).append((row, skey, pk, pv))
+
+    if not by_tool:
+        return []
+
+    tool_keys = sorted(by_tool.keys())
+    rng.shuffle(tool_keys)
+    for tk in tool_keys:
+        rng.shuffle(by_tool[tk])
+
+    selected: list[tuple[dict[str, Any], str, str, str]] = []
+    cursors = {tk: 0 for tk in tool_keys}
+    while len(selected) < target_total:
+        progressed = False
+        for tk in tool_keys:
+            if len(selected) >= target_total:
+                break
+            cands = by_tool[tk]
+            idx = cursors[tk]
+            if idx < len(cands):
+                selected.append(cands[idx])
+                cursors[tk] = idx + 1
+                progressed = True
+        if not progressed:
+            break
+
+    out_rows: list[dict[str, Any]] = []
+    for row, skey, pk, pv in selected:
+        row_lang = str(row.get("language") or language or "en")
+        _, pack, _ = _lang_pack(row_lang)
+        utterance = _extract_utterance_from_row(row)
+        if not utterance:
+            continue
+
+        cloned_state = copy.deepcopy(row["state"])
+        target_list = cloned_state.get(skey)
+        if not isinstance(target_list, list):
+            continue
+        cloned_state[skey] = [
+            item for item in target_list
+            if _match_entity_in_list(pv, [item]) is None
+        ]
+        cloned_state = _shuffle_state_dict(cloned_state, rng)
+
+        tname = str(row.get("tool") or "").strip()
+        question = pack["missing_state_question"].format(val=pv, param=pk, tool=tname)
+        prompt = format_chatml_prompt(utterance, cloned_state, row_lang)
+        completion = format_tool_call(missing_param_fn, {"missing": pk, "question": question})
+        out_row: dict[str, Any] = {
+            "prompt": prompt,
+            "completion": completion,
+            "kind": "tool",
+            "tool": tname,
+            "called_function": missing_param_fn,
+            "category": "missing_state_entity",
+            "user_text": f"{_state_label(row_lang)}: {json.dumps(cloned_state, ensure_ascii=False)}\n{utterance}",
+            "state": cloned_state,
+        }
+        if row.get("language"):
+            out_row["language"] = row["language"]
+        out_rows.append(out_row)
+
+    return out_rows
+
+
 def _generate_with_teacher_api(
     *,
     tools: Sequence[dict[str, Any]],
@@ -1082,11 +1608,14 @@ def _generate_with_teacher_api(
     for idx, tool in enumerate(tools, start=1):
         t0 = time.time()
         print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) Pidiendo {per_tool} ejemplos para '{tool['name']}'...", flush=True)
+        coverage_hint = _build_teacher_coverage_hint(tool)
+        hint_block = f"Coverage requirements:\n{coverage_hint}\n" if coverage_hint else ""
         prompt = (
             f"Target language & regional persona: {lang_guide}\n"
             f"Generate {per_tool} diverse, realistic user commands for tool `{tool['name']}` matching that exact regional style.\n"
             f"Description: {tool['description']}\n"
             f"Parameters schema: {json.dumps({'properties': tool['properties'], 'required': tool['required']}, ensure_ascii=False)}\n"
+            f"{hint_block}"
             f"Keep parameter keys and enum values exact per the schema, while writing user_message naturally in the target regional style.\n"
             f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"parameters\": {{...}}}}."
         )
@@ -1337,6 +1866,10 @@ def generate_corpus(
     dedup_ngram: int = 3,
     dedup_mode: str = "char",
     seed: int = 42,
+    tree_spec_path: Optional[str | Path] = None,
+    model_hidden_size: Optional[int] = None,
+    bacodi_path: Optional[str | Path] = None,
+    grounding_missing_ratio: float = 0.15,
 ) -> dict[str, Any]:
     """Generate a balanced, deduplicated JSONL corpus for any `tools_schema.json`.
 
@@ -1348,9 +1881,32 @@ def generate_corpus(
     lang_str = ",".join(langs)
     _tp("pasos=cargar_schema,generar_tools,generar_missing,generar_escalate,generar_prosa,deduplicar,escribir")
 
-    # Stage 1: Load schema
+    # Stage 1: Load schema & run pre-generation capacity audit (1D)
     _tp(f'fase=cargar_schema detalle="Loading {Path(tools_schema_path).name} (langs={lang_str})"')
     tools = load_tools_schema(tools_schema_path)
+    if model_hidden_size is not None:
+        resolved_hidden_size = int(model_hidden_size)
+    elif bacodi_path:
+        resolved_hidden_size = _read_bacodi_hidden_size(bacodi_path, fallback=2560)
+    else:
+        resolved_hidden_size = 2560
+    capacity_audit = audit_group_capacity(
+        tools,
+        tree_spec_path=tree_spec_path,
+        model_hidden_size=resolved_hidden_size,
+    )
+    if capacity_audit["overall_severity"] != "ok":
+        b = capacity_audit["budgets"]
+        print(
+            f"\n[gen_corpus] CAPACITY WARNING ({capacity_audit['overall_severity'].upper()}) "
+            f"for D={capacity_audit['model_hidden_size']} "
+            f"(soft={b['soft_max_tools']} tools/{b['soft_max_params']} params, "
+            f"hard={b['hard_max_tools']} tools/{b['hard_max_params']} params):",
+            flush=True,
+        )
+        for warn_msg in capacity_audit["warnings"]:
+            print(f"[gen_corpus]   {warn_msg}", flush=True)
+        print("", flush=True)
     _tp(f'hecho=1 total=1 unidad=archivos detalle="{len(tools)} tools loaded ({lang_str})"')
     _tp(f'resultado="ok cargar_schema: {len(tools)} tools ({lang_str})"')
 
@@ -1435,9 +1991,9 @@ def generate_corpus(
 
     combined = tool_rows + missing_rows + escalate_rows + prose_rows
 
-    # Stage 6: Deduplicate with n-gram Jaccard
+    # Stage 6: Deduplicate with n-gram Jaccard, then synthesize contrastive state-grounding pairs (1B)
     _tp(f'fase=deduplicar detalle="Deduplicating {len(combined)} examples (Jaccard >= {dedup_threshold})"')
-    kept, dedup_stats = deduplicate_by_jaccard(
+    kept_base, dedup_stats = deduplicate_by_jaccard(
         combined,
         threshold=dedup_threshold,
         ngram_size=dedup_ngram,
@@ -1445,9 +2001,19 @@ def generate_corpus(
         strip_state=False,
         emit_progress=True,
     )
+    kept_tool_rows = [r for r in kept_base if r.get("category") == "tool"]
+    grounding_missing_rows = _generate_state_grounding_contrastive_pairs(
+        kept_tool_rows,
+        missing_param_fn=missing_param_fn,
+        language=langs[0],
+        rng=rng,
+        ratio=grounding_missing_ratio,
+    )
+    kept = list(kept_base) + grounding_missing_rows
     _tp(
         f'resultado="ok deduplicar: kept={dedup_stats["kept"]}/{dedup_stats["input"]} '
-        f'(exact={dedup_stats["removed_exact"]}, near={dedup_stats["removed_near"]})"'
+        f'(exact={dedup_stats["removed_exact"]}, near={dedup_stats["removed_near"]}, '
+        f'grounding_missing={len(grounding_missing_rows)})"'
     )
 
     # Stage 7: Write train (and optional stratified eval split)
@@ -1514,9 +2080,19 @@ def generate_corpus(
         "num_tools": len(tools),
         "train_count": len(train_out_rows),
         "eval_count": len(eval_out_rows),
+        "state_grounding_missing": len(grounding_missing_rows),
         "by_category": by_category,
         "dedup": dedup_stats,
+        "capacity_audit": capacity_audit,
     }
+
+
+class _ExplicitIntAction(argparse.Action):
+    """Store an integer value and record that the flag was explicitly provided."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, int(values))
+        setattr(namespace, f"_{self.dest}_explicit", True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1571,6 +2147,25 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dedup-ngram", type=int, default=3, help="N-gram length for Jaccard dedup (default: 3).")
     ap.add_argument("--dedup-mode", choices=["char", "word"], default="char", help="N-gram mode (default: char).")
     ap.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
+    ap.add_argument("--tree-spec", default=None, help="Optional tree_spec.json path for per-branch capacity audit.")
+    ap.add_argument(
+        "--model-hidden-size",
+        action=_ExplicitIntAction,
+        type=int,
+        default=2560,
+        help="Target model hidden_size D for group capacity warning (default: 2560).",
+    )
+    ap.add_argument(
+        "--bacodi",
+        default=None,
+        help="Optional .bacodi path to auto-read hidden_size D when --model-hidden-size is not explicitly set.",
+    )
+    ap.add_argument(
+        "--grounding-missing-ratio",
+        type=float,
+        default=0.15,
+        help="Fraction of valid tool rows cloned as entity-missing-from-state contrastive pairs (default: 0.15, 0.0=disabled).",
+    )
     ap.add_argument(
         "--audit-cdnv-bacodi",
         default=None,
@@ -1590,6 +2185,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    explicit_hs = getattr(args, "_model_hidden_size_explicit", False)
+    eff_hidden_size = args.model_hidden_size if (explicit_hs or not args.bacodi) else None
     summary = generate_corpus(
         tools_schema_path=args.tools_schema,
         output_path=args.output,
@@ -1614,6 +2211,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dedup_ngram=args.dedup_ngram,
         dedup_mode=args.dedup_mode,
         seed=args.seed,
+        tree_spec_path=args.tree_spec,
+        model_hidden_size=eff_hidden_size,
+        bacodi_path=args.bacodi,
+        grounding_missing_ratio=args.grounding_missing_ratio,
     )
     if args.audit_cdnv_bacodi:
         from .corpus_tools import format_cdnv_report, run_cdnv_diagnostic
