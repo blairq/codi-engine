@@ -149,9 +149,14 @@ def _normalize_tool_entry(entry: dict[str, Any]) -> dict[str, Any]:
             "branch": str(entry.get("branch") or "").strip(),
         }
     fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
-    params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
-    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
-    req = [str(r) for r in (params.get("required") or []) if str(r) in props]
+    raw_params = fn.get("parameters")
+    if isinstance(raw_params, list):
+        props = {str(p): {"type": "string"} for p in raw_params if str(p).strip()}
+        req = list(props.keys())
+    else:
+        params = raw_params if isinstance(raw_params, dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        req = [str(r) for r in (params.get("required") or []) if str(r) in props]
     return {
         "name": str(fn.get("name") or "").strip(),
         "description": str(fn.get("description") or "").strip(),
