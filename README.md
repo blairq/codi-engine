@@ -17,14 +17,27 @@ with **CODI continuous latent reasoning (`K` steps)**, **hot-plug hierarchical T
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.2%2F1.3%20Wave32%2F64%20%2B%20WMMA-AC162C?style=flat-square&logo=vulkan&logoColor=white)](docs/en/benchmarks.md)
 [![CPU Multi-ISA](https://img.shields.io/badge/CPU-AVX--512%20%7C%20AVX2%20%7C%20Scalar-F59E0B?style=flat-square)](docs/en/benchmarks.md)
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Levels-8B5CF6?style=flat-square)](docs/en/architecture.md)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
 
-**[Full English Docs](docs/en/README.md)** · **[Documentación en Español](docs/es/README.md)** · **[Train & Tool Tree Guide (EN)](docs/en/tools/train.md)** · **[Guía de Entrenamiento (ES)](docs/es/tools/train.md)**
+**[Full English Docs](docs/en/README.md)** · **[Documentación en Español](docs/es/README.md)** · **[codi-studio Guide (EN)](docs/en/tools/studio.md)** · **[Guía codi-studio (ES)](docs/es/tools/studio.md)**
 
 *No vLLM · No PyTorch in release · No llama.cpp · `0` PTX spills · `0` `<tools>` in prompt · `0%` catastrophic forgetting*
 
 </div>
 
 ---
+
+> [!TIP]
+> ### No GPU or Powerful PC? Build Your Own CODI Model in Google Colab (`codi-studio`)
+>
+> [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
+>
+> **Run the full 7-step visual wizard straight from your browser — zero local GPU or CPU required:**
+> - **Use Cloud GPUs via Google Colab** (T4 / L4 / A100 / Blackwell) with an optional local Teacher LLM (`Gemma 3 27B`, `Qwen2.5-72B-AWQ`, `Qwen4-35B`) or external API.
+> - **Save everything safely in your own Google Drive:** each project lives in its own isolated directory (`projects/<slug>/`), shares the quantized `.bacodi` base, tracks disk usage, and **only retrains modified `.toolpack` branches** (SHA-256 incremental sync).
+> - **Create & publish your own Hugging Face Hub repository in 1 click:** automatic Model Card (`README.md`), `codi-manifest.json`, and per-branch Git tags (`tp/<branch>-v1`) uploaded directly from Colab at datacenter speeds.
+> - **Multilingual & guided from start to finish:** AI Tool Tree designer, multilingual corpus generation (`es_ar`, `es`, `en_us`, `en_gb`, `pt_br`), incremental CDNV collision audit, hold-out evaluation with AI diagnostics, and a live Hot-Plug test server UI.
+> - **100% CLI parity:** everything `codi-studio` orchestrates is also available headless in `tools/train/codi_train.py` (`hardware`, `design-tree`, `import-csv`, `cdnv --only-branches`, `tree-status`, `train-tree`, `diagnose-eval`, `publish-hf`).
 
 ## Overview
 
@@ -93,15 +106,15 @@ python3 examples/codi_cli.py \
   "Check the deployment status and mute audio alerts"
 ```
 
-### 4. Visual 7-Step Training Wizard (`codi-studio` Web UI)
+### 4. Visual 7-Step Training Wizard (`codi-studio` Web UI & Google Colab)
 
-Quick shortcuts: `make studio` (local) · `make studio-colab` ([![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb) — zero tunnels, Google Drive storage, L4/A100/Blackwell GPUs).
+Quick shortcuts: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb) · `make studio` (local) · [Full Studio Guide (EN)](docs/en/tools/studio.md) / [Guía (ES)](docs/es/tools/studio.md).
 
 ```bash
 python3 examples/codi_studio/studio.py --host 0.0.0.0 --port 8090 --workdir ./runs/studio
 ```
 
-Open `http://127.0.0.1:8090/` for the zero-Node guided Web UI: hardware auto-detection, Qwen3.5 base download/quantization, interactive tool/CSV editor with a 1-click **20-Tool Demo**, corpus generation, native `codi-engine` CDNV audit, `.toolpack` + `.codirouter` training with live SSE progress, built-in test server launcher, and 1-repo Hugging Face Hub publishing.
+Open `http://127.0.0.1:8090/` (or launch directly in **Google Colab** with persistent **Google Drive** storage) for the zero-Node guided Web UI: multi-project management with Drive links & disk usage, hardware auto-detection, Qwen3.5 base quantization, AI Tool Tree designer + CSV import/export + 1-click **20-Tool Demo**, multilingual Teacher corpus generation (`es_ar`, `es`, `en_us`, `en_gb`, `pt_br`), incremental native CDNV audit + AI auto-fix, incremental per-branch `.toolpack` + `.codirouter` training, live Hot-Plug test server with A/B comparison, and 1-click Hugging Face Hub repo publishing.
 
 ---
 

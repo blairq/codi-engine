@@ -18,12 +18,27 @@ rotaciones **Hadamard `Q_res`**, cuantización **`W4` / `E8P 2-bit`** y **Concur
 [![CPU Multi-ISA](https://img.shields.io/badge/CPU-AVX--512%20%7C%20AVX2%20%7C%20Scalar-F59E0B?style=flat-square)](#stack-multi-backend--pipeline-de-entrenamiento-genérico-toolstrain)
 [![CODI](https://img.shields.io/badge/CODI-K%20Pasos%20Latentes-06B6D4?style=flat-square)](#loop-de-estados-internos-codi-k-pasos-latentes-continuos)
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Niveles-8B5CF6?style=flat-square)](#árbol-de-herramientas-jerárquico-tool-tree-y-router-mlproutertree)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
 
-**[README Raíz](../../README.md)** · **[Full English Docs](../en/README.md)** · **[Architecture (EN)](../en/architecture.md)** · **[Benchmarks (EN)](../en/benchmarks.md)** · **[Hugging Face Hub (EN)](../en/huggingface-hub.md)** · **[Guía de Entrenamiento (ES)](tools/train.md)**
+**[README Raíz](../../README.md)** · **[Full English Docs](../en/README.md)** · **[Guía codi-studio (ES)](tools/studio.md)** · **[Guía de Entrenamiento (ES)](tools/train.md)** · **[Hoja de Ruta (ES)](roadmap-upgrades.md)**
 
 *Sin vLLM · Sin PyTorch en release · Sin llama.cpp · `0` spills en PTX · `0` `<tools>` en prompt · `0 %` catastrophic forgetting*
 
 </div>
+
+---
+
+> [!TIP]
+> ### ¿No tenés GPU ni PC potente? Entrená y publicá tu propio modelo CODI en Google Colab (`codi-studio`)
+>
+> [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
+>
+> **Usá todo el asistente visual de 7 pasos directo desde el navegador, sin instalar nada ni necesitar GPU/CPU local:**
+> - **Entrená en la nube vía Google Colab** (T4 / L4 / A100 / Blackwell) con Teacher LLM integrado (`Gemma 3 27B`, `Qwen2.5-72B-AWQ`, `Qwen4-35B`) o tu propia API.
+> - **Guardá tus datos en tu propio Google Drive:** cada proyecto vive aislado en su propia carpeta (`projects/<slug>/`), comparte el `.bacodi` base sin duplicar gigabytes, muestra el espacio ocupado y **reentrena solo las ramas que modificaste** (fingerprints SHA-256 incrementales).
+> - **Creá y publicá tu propio repositorio en Hugging Face Hub en 1 click:** genera automáticamente la Model Card (`README.md`), `codi-manifest.json` y etiquetas Git por rama (`tp/<rama>-v1`), subiendo directo a velocidad de datacenter.
+> - **Multilingüe y guiado de punta a punta:** diseñador IA de Tool Trees, generación de corpus multilingüe (`es_ar`, `es`, `en_us`, `en_gb`, `pt_br`), auditoría CDNV incremental con auto-fix IA, evaluación hold-out con diagnóstico experto y servidor web Hot-Plug para probar tus capas en vivo.
+> - **100 % paridad por CLI:** todo lo que orquesta `codi-studio` también está disponible sin interfaz en `tools/train/codi_train.py` (`hardware`, `design-tree`, `import-csv`, `cdnv --only-branches`, `tree-status`, `train-tree`, `diagnose-eval`, `publish-hf`).
 
 ---
 
