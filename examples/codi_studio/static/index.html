@@ -413,6 +413,33 @@
   }
   .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.22); }
   .btn-sm { padding: 5px 10px; font-size: 12px; }
+  @keyframes codiSpin { to { transform: rotate(360deg); } }
+  .codi-spinner {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: codiSpin 0.75s linear infinite;
+    flex-shrink: 0;
+  }
+  .working-pill {
+    display: none;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .working-pill.active { display: inline-flex; }
+  .working-pill:hover { background: rgba(245, 158, 11, 0.24); }
 
   .toolbar {
     display: flex;
@@ -903,6 +930,10 @@
     <button type="button" class="workspace-chip" id="top-workdir" onclick="goStep(0)" style="cursor:pointer;" title="Cambiar proyecto / credenciales HF">—</button>
   </div>
   <div class="topbar-right">
+    <button type="button" class="working-pill" id="top-working-pill" onclick="toggleConsole(true)" title="Ver consola en vivo">
+      <span class="codi-spinner"></span>
+      <span id="top-working-label">Trabajando…</span>
+    </button>
     <div class="hw-pill" id="top-hw-badge">Detecting hardware…</div>
     <button type="button" class="server-pill" id="top-server-pill" onclick="goStep(6)">
       <span class="dot"></span>
@@ -1190,7 +1221,7 @@
               <button type="button" id="c-mode-llm" class="active" onclick="setCorpusMode('llm')" data-i18n="s3_llm">Teacher LLM / codi-server</button>
               <button type="button" id="c-mode-offline" onclick="setCorpusMode('offline')" data-i18n="s3_offline">Offline Template (0 API, &lt; 3s)</button>
             </div>
-            <button type="button" class="btn btn-primary" onclick="runGenCorpus()">
+            <button type="button" class="btn btn-primary" data-job-btn="gen-corpus" onclick="runGenCorpus()">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="5 3 19 12 5 21 5 3"/></svg>
               <span data-i18n="s3_btn_run">Generar y Particionar Corpus</span>
             </button>
@@ -1289,7 +1320,7 @@
             <h1 data-i18n="s4_title">Auditoría CDNV Nativa en codi-engine</h1>
             <p data-i18n="s4_desc">Mide la separabilidad direccional (CDNV) directamente sobre los latentes post-CODI del .bacodi cuantizado (0 pesos PyTorch) antes de gastar minutos de GPU entrenando.</p>
           </div>
-          <button type="button" class="btn btn-primary" onclick="runCdnv()">
+          <button type="button" class="btn btn-primary" data-job-btn="cdnv" onclick="runCdnv()">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <span data-i18n="s4_btn_run">Ejecutar Auditoría CDNV</span>
           </button>
@@ -1337,7 +1368,7 @@
             <h1 data-i18n="s5_title">Entrenar Capas (.toolpack) & Router</h1>
             <p data-i18n="s5_desc">Entrena de forma secuencial los adaptadores LoRA modulares por rama con prefill + CODI congelados, y calibra el router conjunto sobre router_cal.jsonl.</p>
           </div>
-          <button type="button" class="btn btn-primary" onclick="runTrainTree()">
+          <button type="button" class="btn btn-primary" data-job-btn="train-tree" onclick="runTrainTree()">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             <span data-i18n="s5_btn_run">Entrenar Seleccionadas</span>
           </button>
@@ -1427,7 +1458,7 @@
                 <input type="number" id="e-device" class="mono" value="0" min="0" max="8" />
               </div>
             </div>
-            <button type="button" class="btn btn-primary" onclick="runEval()" data-i18n="s6_btn_eval">Ejecutar Evaluación</button>
+            <button type="button" class="btn btn-primary" data-job-btn="eval" onclick="runEval()" data-i18n="s6_btn_eval">Ejecutar Evaluación</button>
             <div id="s6-eval-results" style="margin-top:16px;">
               <div class="empty-state" data-i18n="s6_eval_empty">Sin resultados de evaluación aún.</div>
             </div>
@@ -3552,6 +3583,29 @@ function appendLog(line) {
   body.scrollTop = body.scrollHeight;
 }
 
+function setBusyJobUi(isRunning, title, progressText) {
+  const pill = document.getElementById("top-working-pill");
+  const lbl = document.getElementById("top-working-label");
+  if (pill) pill.classList.toggle("active", !!isRunning);
+  if (lbl && isRunning) {
+    const shortTitle = title || state._activeJobTitle || (state.lang === "es" ? "Trabajando" : "Working");
+    lbl.textContent = progressText ? `${shortTitle} · ${progressText}` : `${shortTitle}…`;
+  }
+  document.querySelectorAll("[data-job-btn]").forEach(btn => {
+    if (isRunning) {
+      if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = `<span class="codi-spinner"></span><span>${state.lang === "es" ? "Trabajando…" : "Working…"}</span>`;
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.origHtml) {
+        btn.innerHTML = btn.dataset.origHtml;
+        delete btn.dataset.origHtml;
+      }
+    }
+  });
+}
+
 function updateConsoleProgress(p, status = "running") {
   const fill = document.getElementById("console-progress-fill");
   const text = document.getElementById("console-progress-text");
@@ -3562,7 +3616,11 @@ function updateConsoleProgress(p, status = "running") {
   phase.textContent = p.phase || status;
   phase.className = "chip " + (status === "done" ? "ok" : status === "error" ? "err" : "warn");
   const unit = p.unit ? ` ${p.unit}` : "";
-  text.textContent = p.total > 0 ? `${p.done}/${p.total}${unit} (${pct}%)` : `${pct}%`;
+  const pTxt = p.total > 0 ? `${p.done}/${p.total}${unit} (${pct}%)` : `${pct}%`;
+  text.textContent = pTxt;
+  if (status === "running") {
+    setBusyJobUi(true, state._activeJobTitle, p.phase ? `${p.phase} ${pTxt}` : pTxt);
+  }
 }
 
 async function launchJob(kind, payload) {
@@ -3592,7 +3650,9 @@ function attachJobStream(jobId, title) {
   if (state.sse) { state.sse.close(); state.sse = null; }
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
   state.activeJobId = jobId;
-  document.getElementById("console-job-title").textContent = `${title} (#${jobId})`;
+  state._activeJobTitle = title;
+  setBusyJobUi(true, title, "0%");
+  document.getElementById("console-job-title").innerHTML = `<span class="codi-spinner" style="margin-right:6px;vertical-align:-1px;color:var(--amber);"></span>${esc(title)} (#${esc(jobId)})`;
   document.getElementById("btn-cancel-job").style.display = "inline-flex";
   const nextBtn = document.getElementById("btn-next-step");
   if (nextBtn) nextBtn.style.display = "none";
@@ -3608,6 +3668,9 @@ function attachJobStream(jobId, title) {
     if (state.sse) { state.sse.close(); state.sse = null; }
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     state.activeJobId = null;
+    state._activeJobTitle = "";
+    setBusyJobUi(false);
+    document.getElementById("console-job-title").textContent = `${title} (#${jobId})`;
     document.getElementById("btn-cancel-job").style.display = "none";
     const ok = rc === 0 && !cancelled;
     updateConsoleProgress({ phase: status, pct: ok ? 100 : 0, done: 0, total: 0 }, ok ? "done" : "error");

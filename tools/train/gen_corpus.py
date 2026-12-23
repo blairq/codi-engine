@@ -891,6 +891,16 @@ def _resolve_teacher_model(
     return req_m
 
 
+_LOGGED_CMPL_FALLBACK: bool = False
+
+
+def _fmt_eta(elapsed: float, done: int, total: int) -> str:
+    if done <= 0 or total <= done:
+        return "0s"
+    rem = (elapsed / done) * (total - done)
+    return f"{rem / 60.0:.1f} min" if rem >= 90 else f"{rem:.0f}s"
+
+
 def _call_openai_chat(
     *,
     api_base: str,
@@ -933,6 +943,10 @@ def _call_openai_chat(
                 pass
             if exc.code == 400 and any(k in detail.lower() for k in ("tokenizer_mode", "chat_template", "native chat encoding")):
                 # Automatic fallback to /v1/completions with ChatML (skip empty thinking block so JSON starts immediately)
+                global _LOGGED_CMPL_FALLBACK
+                if not _LOGGED_CMPL_FALLBACK:
+                    print("[gen_corpus] Info: endpoint usa /v1/completions (ChatML directo sin <think>) para mayor velocidad.", flush=True)
+                    _LOGGED_CMPL_FALLBACK = True
                 cmpl_url = api_base.rstrip("/") + "/completions"
                 cmpl_prompt = (
                     f"{CHATML_IM_START}system\n{system_prompt}{CHATML_IM_END}\n"
@@ -1016,9 +1030,10 @@ def _generate_with_teacher_api(
     _tp(f'fase=generar_tools detalle="Generating {len(tools) * per_tool} exact tool examples ({lang}) via {model}"')
     _tp(f'hecho=0 total={max(1, len(tools))} unidad=herramientas detalle="({lang}) starting"')
     tool_rows: list[dict[str, Any]] = []
+    t_stage = time.time()
     for idx, tool in enumerate(tools, start=1):
         t0 = time.time()
-        print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) Requesting {per_tool} examples for '{tool['name']}'...", flush=True)
+        print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) Pidiendo {per_tool} ejemplos para '{tool['name']}'...", flush=True)
         prompt = (
             f"Language: {lang}.\n"
             f"Generate {per_tool} diverse user commands for tool `{tool['name']}`.\n"
@@ -1032,6 +1047,7 @@ def _generate_with_teacher_api(
             temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
         )
         added = 0
+        sample_preview = ""
         for item in _extract_json_array(raw)[:per_tool]:
             st = item.get("state") if isinstance(item.get("state"), dict) else {}
             utt = str(item.get("user_message") or "").strip()
@@ -1049,18 +1065,29 @@ def _generate_with_teacher_api(
                     "state": st,
                 }
             )
+            if not sample_preview:
+                p_str = ", ".join(f"{k}={v}" for k, v in list(params.items())[:3])
+                sample_preview = f'"{utt[:65]}" -> {tool["name"]}({p_str})'
             added += 1
-        print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) '{tool['name']}' -> +{added} examples ({time.time() - t0:.1f}s)", flush=True)
-        _tp(f'hecho={idx} total={len(tools)} unidad=herramientas detalle="({lang}) {tool["name"]} (+{added})"')
-    _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples ({lang})"')
+        dt = time.time() - t0
+        eta = _fmt_eta(time.time() - t_stage, idx, len(tools))
+        print(
+            f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) '{tool['name']}' -> +{added}/{per_tool} en {dt:.1f}s "
+            f"(acum={len(tool_rows)}, ETA ~{eta}) | ej: {sample_preview}",
+            flush=True,
+        )
+        _tp(f'hecho={idx} total={len(tools)} unidad=herramientas detalle="({lang}) {tool["name"]} (+{added}, ETA ~{eta})"')
+    _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples ({lang}) in {time.time() - t_stage:.1f}s"')
 
     # 2. Missing parameter cases
     _tp(f'fase=generar_missing detalle="Generating missing-parameter examples ({missing_param_fn}, {lang})"')
     missing_rows: list[dict[str, Any]] = []
     eligible = [t for t in tools if t["required"]] if (missing_per_tool > 0 and missing_param_fn) else []
     _tp(f'hecho=0 total={max(1, len(eligible))} unidad=herramientas detalle="({lang}) missing params"')
+    t_stage = time.time()
     for idx, tool in enumerate(eligible, start=1):
         t0 = time.time()
+        print(f"[gen_corpus] missing [{idx}/{len(eligible)}] ({lang}) Pidiendo {missing_per_tool} aclaraciones para '{tool['name']}'...", flush=True)
         prompt = (
             f"Language: {lang}.\n"
             f"Generate {missing_per_tool} incomplete user requests for tool `{tool['name']}` where one required "
@@ -1074,6 +1101,7 @@ def _generate_with_teacher_api(
             temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
         )
         added = 0
+        sample_preview = ""
         for item in _extract_json_array(raw)[:missing_per_tool]:
             st = item.get("state") if isinstance(item.get("state"), dict) else {}
             utt = str(item.get("user_message") or "").strip()
@@ -1093,9 +1121,16 @@ def _generate_with_teacher_api(
                     "state": st,
                 }
             )
+            if not sample_preview:
+                sample_preview = f'"{utt[:60]}" -> falta {miss}'
             added += 1
-        print(f"[gen_corpus] missing [{idx}/{len(eligible)}] ({lang}) '{tool['name']}' -> +{added} ({time.time() - t0:.1f}s)", flush=True)
-        _tp(f'hecho={idx} total={max(1, len(eligible))} unidad=herramientas detalle="({lang}) {tool["name"]}"')
+        eta = _fmt_eta(time.time() - t_stage, idx, len(eligible))
+        print(
+            f"[gen_corpus] missing [{idx}/{len(eligible)}] ({lang}) '{tool['name']}' -> +{added}/{missing_per_tool} "
+            f"en {time.time() - t0:.1f}s (ETA ~{eta}) | ej: {sample_preview}",
+            flush=True,
+        )
+        _tp(f'hecho={idx} total={max(1, len(eligible))} unidad=herramientas detalle="({lang}) {tool["name"]} (ETA ~{eta})"')
     if not eligible:
         _tp('hecho=1 total=1 unidad=herramientas detalle="Skipped"')
     _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples ({lang})"')
@@ -1113,6 +1148,7 @@ def _generate_with_teacher_api(
             if want <= 0:
                 break
             t0 = time.time()
+            print(f"[gen_corpus] escalate [{ci + 1}/{n_chunks}] ({lang}) Pidiendo {want} ejemplos de escalado...", flush=True)
             prompt = (
                 f"Language: {lang}.\n"
                 f"Generate {want} complex, multi-step, or out-of-scope requests that CANNOT be solved by "
@@ -1124,6 +1160,7 @@ def _generate_with_teacher_api(
                 system_prompt=sys_msg, user_prompt=prompt,
                 temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
             )
+            sample_preview = ""
             for item in _extract_json_array(raw)[:want]:
                 st = item.get("state") if isinstance(item.get("state"), dict) else {}
                 utt = str(item.get("user_message") or "").strip()
@@ -1142,7 +1179,9 @@ def _generate_with_teacher_api(
                         "state": st,
                     }
                 )
-            print(f"[gen_corpus] escalate [{ci + 1}/{n_chunks}] ({lang}) total={len(escalate_rows)} ({time.time() - t0:.1f}s)", flush=True)
+                if not sample_preview:
+                    sample_preview = f'"{utt[:60]}" -> {reason}'
+            print(f"[gen_corpus] escalate [{ci + 1}/{n_chunks}] ({lang}) acum={len(escalate_rows)} ({time.time() - t0:.1f}s) | ej: {sample_preview}", flush=True)
             _tp(f'hecho={ci + 1} total={n_chunks} unidad=lotes detalle="({lang}) escalate={len(escalate_rows)}"')
     else:
         _tp('hecho=1 total=1 unidad=lotes detalle="Skipped"')
@@ -1160,6 +1199,7 @@ def _generate_with_teacher_api(
             if want <= 0:
                 break
             t0 = time.time()
+            print(f"[gen_corpus] prose [{ci + 1}/{n_chunks}] ({lang}) Pidiendo {want} pares de prosa (clase 0)...", flush=True)
             prompt = (
                 f"Language: {lang}.\n"
                 f"Generate {want} diverse general-knowledge or conversational Q&A pairs unrelated to tool calling.\n"
@@ -1170,6 +1210,7 @@ def _generate_with_teacher_api(
                 system_prompt=sys_msg, user_prompt=prompt,
                 temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
             )
+            sample_preview = ""
             for item in _extract_json_array(raw)[:want]:
                 utt = str(item.get("user_message") or "").strip()
                 ans = str(item.get("answer") or "").strip()
@@ -1185,7 +1226,9 @@ def _generate_with_teacher_api(
                         "user_text": utt,
                     }
                 )
-            print(f"[gen_corpus] prose [{ci + 1}/{n_chunks}] ({lang}) total={len(prose_rows)} ({time.time() - t0:.1f}s)", flush=True)
+                if not sample_preview:
+                    sample_preview = f'Q: "{utt[:50]}" -> A: "{ans[:45]}"'
+            print(f"[gen_corpus] prose [{ci + 1}/{n_chunks}] ({lang}) acum={len(prose_rows)} ({time.time() - t0:.1f}s) | ej: {sample_preview}", flush=True)
             _tp(f'hecho={ci + 1} total={n_chunks} unidad=lotes detalle="({lang}) prose={len(prose_rows)}"')
     else:
         _tp('hecho=1 total=1 unidad=lotes detalle="Skipped"')
