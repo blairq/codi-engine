@@ -1358,8 +1358,14 @@
               <label>Missing-param fn</label>
               <input type="text" id="c-missing-fn" class="mono" value="ask_clarification" />
             </div>
+            <div class="field">
+              <label>Grounding-missing ratio</label>
+              <input type="number" id="c-grounding-missing-ratio" class="mono" value="0.15" min="0" max="0.5" step="0.05" />
+            </div>
           </div>
         </div>
+
+        <div id="s3-capacity-audit" class="section-block" style="display:none;"></div>
 
         <div class="section-block">
           <h2 class="section-heading">
@@ -1494,6 +1500,18 @@
               <label>LoRA+ Ratio (η_B / η_A)</label>
               <input type="number" id="t-lora-plus" class="mono" value="4.0" min="1" max="16" step="0.5" />
             </div>
+            <div class="field">
+              <label>ASVD_commit energía</label>
+              <input type="number" id="t-asvd-energy" class="mono" value="0.98" min="0" max="1.0" step="0.01" />
+            </div>
+            <div class="field">
+              <label>Logit-KL CODI (λ_distill)</label>
+              <input type="number" id="t-codi-distill" class="mono" value="0.15" min="0" max="1.0" step="0.05" />
+            </div>
+            <div class="field">
+              <label>Multi-GPU devices</label>
+              <input type="text" id="t-devices" class="mono" placeholder="ej. 0,1 (opcional)" />
+            </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
             <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;">
@@ -1516,6 +1534,14 @@
               <label class="checkbox-row">
                 <input type="checkbox" id="t-fisher-lda" checked />
                 <span>Fisher-LDA en W1 (0.00 ms runtime)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-permute-state" checked />
+                <span>State-Set Permutation (equivariancia listas JSON)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-entropy-focus" />
+                <span>Entropy-Focus 10:1 (opt-in slots grounded)</span>
               </label>
             </div>
             <span class="chip info" id="s5-eta-hint">ETA: —</span>
@@ -1577,6 +1603,10 @@
               <div class="field">
                 <label>API Key</label>
                 <input type="text" id="srv-key" class="mono" value="codi-dev-key" />
+              </div>
+              <div class="field">
+                <label>Anytime Banach τ</label>
+                <input type="number" id="srv-banach-tau" class="mono" value="0.70" min="0" max="1.0" step="0.05" />
               </div>
             </div>
             <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
@@ -2126,6 +2156,7 @@ const FIELD_HELP = {
   "c-eval-ratio": { es: "Fracción del corpus reservada estrictamente para evaluación hold-out (0 fuga hacia train).", en: "Fraction of corpus reserved for zero-leakage hold-out evaluation.", def: "0.20 (20%)" },
   "c-dedup": { es: "Umbral de similitud Jaccard de n-gramas para eliminar prompts casi duplicados (0 desactiva dedup).", en: "N-gram Jaccard similarity cutoff to remove near-duplicate prompts.", def: "0.85" },
   "c-missing-fn": { es: "Nombre de la función auxiliar emitida cuando falta un parámetro requerido.", en: "Helper function name emitted when a required parameter is missing.", def: "ask_clarification" },
+  "c-grounding-missing-ratio": { es: "Fracción de ejemplos negativos donde una entidad solicitada NO existe en el Estado JSON para entrenar abstención grounded (0 desactiva).", en: "Ratio of negative examples where the requested entity is absent from JSON State to train grounded abstention (0 = off).", def: "0.15" },
   // Step 4: CDNV
   "cdnv-label-field": { es: "Nivel de granularidad de la auditoría: 'branch' audita colisiones entre ramas del router; 'tool' audita tools individuales.", en: "Audit granularity: 'branch' checks router collisions; 'tool' checks individual tools.", def: "branch" },
   "cdnv-backend": { es: "Backend nativo de codi-engine para extraer latentes z_{K-1} directo del .bacodi cuantizado sin cargar PyTorch.", en: "Native codi-engine backend to extract z_{K-1} latents directly from .bacodi.", def: "auto (usa CUDA si está compilado)" },
@@ -2146,11 +2177,17 @@ const FIELD_HELP = {
   "t-boost-hard": { es: "Entrenamiento boosteado en 2 rondas: en la 2ª mitad multiplica por 3× el peso del top 30% de ejemplos más difíciles para mejorar FnExact.", en: "2-round hard-example boosting: multiplies weight by 3x on top-30% hardest examples in round 2.", def: "Activado (checked)" },
   "t-clean-intent": { es: "Quita bloques Estado/State JSON al extraer latentes del router para que no contamine la señal de intención (+10 a +15 pts en prompts con estado grande).", en: "Strips leading Estado/State JSON blocks when training the router to avoid state-noise contamination.", def: "Activado (checked)" },
   "t-fisher-lda": { es: "Aplica blanqueo intra-clase Fisher-LDA offline y lo absorbe dentro de W1 del router CODIRT01 con 0.00 ms de costo extra en runtime (auto-off con Clean-Intent o N < 1.2 D).", en: "Absorbs offline Fisher-LDA intra-class whitening into W1 with 0.00 ms runtime overhead (auto-off when Clean-Intent or N < 1.2 D).", def: "Activado (checked)" },
+  "t-asvd-energy": { es: "Umbral de energía para compresión exacta r×r Activation-Weighted SVD (ASVD_commit) del .toolpack (0.0 = desactivado; >= 0.98 recomendado para comprimir sin perder precisión).", en: "Exact r×r Activation-Weighted SVD (ASVD_commit) energy threshold (0.0 = off; >= 0.98 recommended).", def: "0.98" },
+  "t-codi-distill": { es: "Peso λ de destilación Logit-KL CODI intra-rama contra plan simbólico (annealed hasta 0.03; 0.0 = desactivado).", en: "Intra-branch Logit-KL CODI distillation weight against symbolic plan (cosine-annealed to 0.03; 0.0 = off).", def: "0.15" },
+  "t-devices": { es: "Lista opcional de GPUs separadas por coma (ej. 0,1) para entrenar varias ramas .toolpack en paralelo multi-GPU. Vacío usa el dispositivo individual.", en: "Optional comma-separated GPU IDs (e.g. 0,1) for multi-GPU parallel branch training. Blank uses single device.", def: "Vacío (single GPU) o 0,1" },
+  "t-permute-state": { es: "State-Set Permutation Equivariance: permuta listas no ordenadas dentro del Estado JSON durante el entrenamiento para evitar sesgo posicional (0.00 ms en runtime).", en: "State-Set Permutation Equivariance: shuffles unordered entity lists in JSON State during training to eliminate positional bias (0.00 ms runtime).", def: "Activado (checked)" },
+  "t-entropy-focus": { es: "Goldilocks 10:1 Entropy-Classified Value-Focus (opt-in): detecta automáticamente slots grounded vs texto abierto desde el corpus y enfoca pérdida en valores críticos.", en: "Opt-in Goldilocks 10:1 Entropy-Classified Value-Focus: auto-detects grounded vs open-prose slots from corpus.", def: "Desactivado (opt-in)" },
   // Step 6: Eval & Server
   "e-backend": { es: "Backend de codi-engine usado durante la evaluación hold-out sobre eval_holdout.jsonl.", en: "codi-engine backend used for hold-out evaluation.", def: "auto" },
   "e-device": { es: "Índice de GPU CUDA para la evaluación (0 = primera GPU).", en: "CUDA GPU device index for evaluation (0 = first GPU).", def: "0" },
   "srv-port": { es: "Puerto TCP donde escuchará codi-server. En Colab evitá 8080 (reservado por Colab); 8091 es seguro.", en: "TCP port for codi-server (avoid 8080 on Colab; 8091 is safe).", def: "8091" },
   "srv-key": { es: "Clave Bearer / X-API-Key requerida por los endpoints /v1/* del servidor de prueba.", en: "Bearer / X-API-Key required by codi-server /v1/* endpoints.", def: "codi-dev-key" },
+  "srv-banach-tau": { es: "Umbral τ de parada temprana Anytime Banach durante los pasos latentes CODI (0 desactiva parada temprana; 0.70 acelera inferencia en consultas fáciles sin perder precisión).", en: "Anytime Banach early-exit threshold τ during CODI latent steps (0 = off; 0.70 speeds up easy queries without accuracy loss).", def: "0.70" },
   "srv-no-prose": { es: "Bloquea la clase 0 (prosa) y fuerza a que todas las consultas se ruteen a alguna rama de herramientas.", en: "Disables class-0 prose and forces routing to a tool branch.", def: "Desactivado (false)" },
   "srv-filter-state": { es: "Recorta bloques grandes de Estado/State JSON dejando solo las claves relevantes a las ramas activas antes del prefill (-5× a -10× tokens).", en: "Filters large Estado/State JSON blocks to active branch-relevant keys before prefill.", def: "Desactivado (activar si Estado > 300 tok)" },
   "srv-mock": { es: "Levanta codi-server en modo simulado sin cargar pesos .bacodi en GPU (útil solo para probar UI/API).", en: "Runs codi-server in mock mode without loading .bacodi weights.", def: "Desactivado (false)" },
@@ -2500,7 +2537,8 @@ function renderWorkspace() {
   renderCrud();
   renderWizardFooter();
 
-  // Step 3 corpus chart
+  // Step 3 corpus chart & capacity audit
+  renderCapacityAudit(ws.corpus && ws.corpus.capacity_audit);
   renderCorpusChart(ws.corpus && ws.corpus.split_summary);
 
   // Step 4 CDNV
@@ -3342,6 +3380,43 @@ function applyTeacherPreset(key) {
   }
 }
 
+function renderCapacityAudit(audit) {
+  const box = document.getElementById("s3-capacity-audit");
+  if (!box) return;
+  if (!audit || !Array.isArray(audit.groups) || !audit.groups.length) {
+    box.style.display = "none";
+    box.innerHTML = "";
+    return;
+  }
+  const es = state.lang === "es";
+  const sev = audit.overall_severity || "ok";
+  const dDim = audit.model_hidden_size || 2560;
+  const bdg = audit.budgets || {};
+  const warns = audit.warnings || [];
+  box.style.display = "block";
+  if (sev === "ok") {
+    box.innerHTML = `<div class="panel-box" style="border-color:rgba(52,211,153,0.40);background:rgba(52,211,153,0.06);font-size:12px;">
+      <span class="chip ok">CAPACIDAD D=${esc(String(dDim))} OK</span>
+      <span style="margin-left:8px;color:var(--text-2);">${es
+        ? `Todas las ramas caben dentro del presupuesto latente (soft: ${bdg.soft_max_tools || "?"} tools / ${bdg.soft_max_params || "?"} params · hard: ${bdg.hard_max_tools || "?"} tools / ${bdg.hard_max_params || "?"} params).`
+        : `All branches fit within the latent-dim budget (soft: ${bdg.soft_max_tools || "?"} tools / ${bdg.soft_max_params || "?"} params · hard: ${bdg.hard_max_tools || "?"} tools / ${bdg.hard_max_params || "?"} params).`}</span>
+    </div>`;
+    return;
+  }
+  const borderCol = sev === "high" ? "rgba(248,113,113,0.50)" : "rgba(251,191,36,0.50)";
+  const bgCol = sev === "high" ? "rgba(248,113,113,0.08)" : "rgba(251,191,36,0.08)";
+  const chipCls = sev === "high" ? "err" : "warn";
+  box.innerHTML = `<div class="panel-box" style="border-color:${borderCol};background:${bgCol};font-size:12.5px;">
+    <div style="margin-bottom:6px;">
+      <span class="chip ${chipCls}">${sev === "high" ? "CAPACIDAD EXCEDIDA" : "ADVERTENCIA CAPACIDAD"} (D=${esc(String(dDim))})</span>
+      <span style="margin-left:8px;color:var(--text-2);font-size:12px;">soft=${bdg.soft_max_tools || "?"}t/${bdg.soft_max_params || "?"}p · hard=${bdg.hard_max_tools || "?"}t/${bdg.hard_max_params || "?"}p</span>
+    </div>
+    <ul style="margin:0;padding-left:18px;color:var(--text-2);line-height:1.5;">
+      ${warns.map(w => `<li>${esc(w)}</li>`).join("")}
+    </ul>
+  </div>`;
+}
+
 function renderCorpusChart(summary) {
   const box = document.getElementById("s3-chart-box");
   const badge = document.getElementById("s3-leak-badge");
@@ -3401,7 +3476,7 @@ state.cdnvFilter = state.cdnvFilter || "all";
 
 function setCdnvFilter(f) {
   state.cdnvFilter = f;
-  renderCdnv(state.workspace && state.workspace.cdnv);
+  renderCdnv(state.ws && state.ws.cdnv);
 }
 
 function renderCdnv(report) {
@@ -3416,7 +3491,13 @@ function renderCdnv(report) {
   const maxRaw = Number(s.max_cdnv_dir || 0);
   const meanClean = s.mean_cdnv_clean !== undefined ? Number(s.mean_cdnv_clean) : meanRaw;
   const maxClean = s.max_cdnv_clean !== undefined ? Number(s.max_cdnv_clean) : maxRaw;
+  const maxMm = s.max_cdnv_multimodal !== undefined ? Number(s.max_cdnv_multimodal) : maxRaw;
+  const looAcc = s.loo_codirt03_accuracy !== undefined ? Number(s.loo_codirt03_accuracy) : null;
+  const effDim = s.effective_dim !== undefined ? Number(s.effective_dim) : null;
+  const capStatus = s.capacity_status || "ok";
+  const meanRho = s.mean_codi_contraction_rho !== undefined && s.mean_codi_contraction_rho !== null ? Number(s.mean_codi_contraction_rho) : null;
   const nNoise = Number(s.num_noise_only_pairs || 0);
+  const nMmOk = Number(s.num_multimodal_ok_pairs || 0);
   const nSem = Number(s.num_semantic_collisions !== undefined ? s.num_semantic_collisions : (s.num_high_pairs || 0));
   const noiseRatio = meanClean > 1e-6 ? (meanRaw / meanClean) : 1.0;
 
@@ -3427,24 +3508,28 @@ function renderCdnv(report) {
     const dg = p.diagnosis || (v > 0.15 ? "semantic_collision" : (v >= 0.08 ? "noise_only" : "ok"));
     if (filt === "semantic") return dg === "semantic_collision";
     if (filt === "noise") return dg === "noise_only";
+    if (filt === "multimodal_ok") return dg === "multimodal_ok";
     if (filt === "ok") return dg === "ok";
     return true;
   }).slice(0, 40);
 
+  const intraAll = (report.intra_branch_collisions || []);
+  const intraWarn = intraAll.filter(r => r.severity && r.severity !== "ok");
+
   let diagBanner = "";
-  if (nSem === 0 && nNoise > 0) {
+  if (nSem === 0 && (nNoise > 0 || nMmOk > 0)) {
     diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);font-size:12.5px;">
-      <strong>⚡ ${es ? "Diagnóstico: Ruido de Estado/Contexto (0 choques semánticos reales)" : "Diagnosis: State/Context Noise Only (0 true semantic collisions)"}</strong><br/>
+      <strong>⚡ ${es ? "Diagnóstico: Sin choques semánticos reales" : "Diagnosis: 0 true semantic collisions"}</strong><br/>
       <span style="color:var(--text-2);">${es
-        ? `Tus ramas se separan muy bien (CDNV_clean máx = ${maxClean.toFixed(4)} < 0.10), pero el ruido intra-clase infla CDNV_raw ${noiseRatio.toFixed(1)}×. No hace falta rearmar el árbol: en Paso 5 elegí Router GBDT (CODIRT02) o Fisher-LDA, y en Paso 6 activá "Filtrar Estado".`
-        : `Branches are cleanly separable (max CDNV_clean = ${maxClean.toFixed(4)} < 0.10), while prompt/state noise inflates CDNV_raw by ${noiseRatio.toFixed(1)}×. No tree restructuring needed: pick GBDT (CODIRT02) or Fisher-LDA in Step 5 and enable State Filtering in Step 6.`}</span>
+        ? `Tus ramas se separan limpiamente (${nMmOk} pares multimodales OK en CODIRT03 · ${nNoise} solo ruido, CDNV_clean máx = ${maxClean.toFixed(4)}). No hace falta fusionar ramas: en Paso 5 usá CODIRT03 Multi-Proto INT8.`
+        : `Branches separate cleanly (${nMmOk} multimodal-OK pairs under CODIRT03 · ${nNoise} noise-only, max CDNV_clean = ${maxClean.toFixed(4)}). No branch merges needed: use CODIRT03 Multi-Proto INT8 in Step 5.`}</span>
     </div>`;
   } else if (nSem > 0) {
     diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(248,113,113,0.45);background:rgba(248,113,113,0.08);font-size:12.5px;">
       <strong>⚠ ${es ? `Atención: ${nSem} choque(s) semántico(s) real(es) detectado(s)` : `Warning: ${nSem} true semantic collision(s) detected`}</strong><br/>
       <span style="color:var(--text-2);">${es
-        ? "Incluso después de blanquear ruido (CDNV_clean > 0.15), estos pares se solapan. Hacé clic en «Arreglar →» para reescribir descripciones con el Teacher o agruparlos bajo una rama padre."
-        : "Even after intra-class whitening (CDNV_clean > 0.15), these pairs overlap. Click 'Fix →' to rewrite descriptions with the Teacher or group under a parent branch."}</span>
+        ? "Incluso con sub-prototipos multimodales y blanqueo, estos pares se solapan. Hacé clic en «Arreglar →» para reescribir descripciones con el Teacher o agruparlos bajo una rama padre."
+        : "Even with multimodal sub-prototypes and whitening, these pairs overlap. Click 'Fix →' to rewrite descriptions with the Teacher or group under a parent branch."}</span>
     </div>`;
   } else {
     diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(52,211,153,0.45);background:rgba(52,211,153,0.08);font-size:12.5px;">
@@ -3455,10 +3540,11 @@ function renderCdnv(report) {
   const maxBar = Math.max(0.25, maxRaw);
   el.innerHTML = `
     <div class="kpi-strip" style="margin-bottom:14px;">
-      <div class="kpi-cell"><div class="kpi-label">CDNV_raw (media / máx)</div><div class="kpi-val ${maxRaw > 0.15 ? "warn" : "ok"}">${meanRaw.toFixed(4)} / ${maxRaw.toFixed(4)}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">CDNV_clean (media / máx)</div><div class="kpi-val ${maxClean > 0.15 ? "err" : "ok"}">${meanClean.toFixed(4)} / ${maxClean.toFixed(4)}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">${es ? "Factor Ruido" : "Noise Ratio"}</div><div class="kpi-val">${noiseRatio.toFixed(1)}×</div></div>
-      <div class="kpi-cell"><div class="kpi-label">${es ? "Solo Ruido" : "Noise-Only"}</div><div class="kpi-val ${nNoise > 0 ? "warn" : "ok"}">${nNoise}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">LOO-CODIRT03 (M=6)</div><div class="kpi-val ${looAcc !== null && looAcc < 0.95 ? "warn" : "ok"}">${looAcc !== null ? (100 * looAcc).toFixed(1) + "%" : "—"}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">CDNV_raw / CDNV_mm</div><div class="kpi-val ${maxMm > 0.15 ? "warn" : "ok"}">${maxRaw.toFixed(4)} / ${maxMm.toFixed(4)}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">CDNV_clean (máx)</div><div class="kpi-val ${maxClean > 0.15 ? "err" : "ok"}">${maxClean.toFixed(4)} (${noiseRatio.toFixed(1)}×)</div></div>
+      <div class="kpi-cell"><div class="kpi-label">D_eff / Cap</div><div class="kpi-val ${capStatus === "high" ? "err" : (capStatus === "warn" ? "warn" : "ok")}">${effDim !== null ? effDim.toFixed(1) : "—"} (${esc(capStatus)})</div></div>
+      ${meanRho !== null ? `<div class="kpi-cell"><div class="kpi-label">ρ_CODI (k4/k0)</div><div class="kpi-val ${meanRho < 0.75 ? "ok" : "warn"}">${meanRho.toFixed(3)}</div></div>` : ""}
       <div class="kpi-cell"><div class="kpi-label">${es ? "Choques Reales" : "Semantic Collisions"}</div><div class="kpi-val ${nSem > 0 ? "err" : "ok"}">${nSem}</div></div>
       <div class="kpi-cell"><div class="kpi-label">Nearest-Centroid</div><div class="kpi-val ok">${(100 * (s.nearest_centroid_accuracy || 0)).toFixed(1)}%</div></div>
     </div>
@@ -3466,36 +3552,66 @@ function renderCdnv(report) {
     <div class="toolbar" style="margin-bottom:10px;gap:6px;flex-wrap:wrap;">
       <button type="button" class="btn btn-sm ${filt === "all" ? "btn-primary" : ""}" onclick="setCdnvFilter('all')">${es ? "Todos" : "All"} (${allPairs.length})</button>
       <button type="button" class="btn btn-sm ${filt === "semantic" ? "btn-primary" : ""}" onclick="setCdnvFilter('semantic')">${es ? "Choques reales" : "Semantic"} (${nSem})</button>
+      <button type="button" class="btn btn-sm ${filt === "multimodal_ok" ? "btn-primary" : ""}" onclick="setCdnvFilter('multimodal_ok')">Multimodal OK (${nMmOk})</button>
       <button type="button" class="btn btn-sm ${filt === "noise" ? "btn-primary" : ""}" onclick="setCdnvFilter('noise')">${es ? "Solo ruido" : "Noise-only"} (${nNoise})</button>
       <button type="button" class="btn btn-sm ${filt === "ok" ? "btn-primary" : ""}" onclick="setCdnvFilter('ok')">OK</button>
     </div>
     <div class="panel-box">
       <table class="data-table">
-        <thead><tr><th>${es ? "Par de ramas" : "Branch Pair"}</th><th>CDNV_raw → CDNV_clean</th><th>${es ? "Diagnóstico" : "Diagnosis"}</th><th>${es ? "Acción" : "Action"}</th></tr></thead>
+        <thead><tr><th>${es ? "Par de ramas" : "Branch Pair"}</th><th>CDNV_raw → clean / mm</th><th>LOO-CODIRT03${meanRho !== null ? " · ρ_CODI" : ""}</th><th>${es ? "Diagnóstico" : "Diagnosis"}</th><th>${es ? "Acción" : "Action"}</th></tr></thead>
         <tbody>
           ${pairs.length ? pairs.map(p => {
             const v = Number(p.cdnv_dir || 0);
             const vc = p.cdnv_clean !== undefined ? Number(p.cdnv_clean) : v;
+            const vmm = p.cdnv_multimodal !== undefined ? Number(p.cdnv_multimodal) : v;
+            const pLoo = p.pair_loo_accuracy !== undefined ? Number(p.pair_loo_accuracy) : null;
+            const pRho = p.codi_contraction_rho !== undefined ? Number(p.codi_contraction_rho) : null;
             const dg = p.diagnosis || (v > 0.15 ? "semantic_collision" : (v >= 0.08 ? "noise_only" : "ok"));
-            const dgLbl = dg === "noise_only" ? (es ? "Ruido (GBDT/LDA OK)" : "Noise (GBDT/LDA OK)") : (dg === "semantic_collision" ? (es ? "Choque semántico" : "Semantic collision") : "OK");
+            const dgLbl = dg === "multimodal_ok"
+              ? "Multimodal OK (CODIRT03)"
+              : (dg === "noise_only"
+                ? (es ? "Ruido (GBDT/LDA OK)" : "Noise (GBDT/LDA OK)")
+                : (dg === "semantic_collision" ? (es ? "Choque semántico" : "Semantic collision") : "OK"));
             const dgCls = dg === "semantic_collision" ? "err" : (dg === "noise_only" ? "warn" : "ok");
             const wRaw = Math.min(100, Math.max(2, (v / maxBar) * 100));
             const wClean = Math.min(100, Math.max(2, (vc / maxBar) * 100));
-            const showFix = (dg === "semantic_collision") || (v >= 0.08);
+            const showFix = (dg === "semantic_collision") || (v >= 0.08 && dg !== "multimodal_ok");
             return `<tr>
               <td class="mono">${esc(p.class_a)} ↔ ${esc(p.class_b)}</td>
               <td style="min-width:210px;">
-                <div class="mono" style="font-size:11.5px;margin-bottom:4px;">${v.toFixed(4)} → <span style="color:${vc < 0.10 ? "#34d399" : "#fbbf24"};font-weight:700;">${vc.toFixed(4)}</span></div>
+                <div class="mono" style="font-size:11.5px;margin-bottom:4px;">${v.toFixed(4)} → <span style="color:${vc < 0.10 ? "#34d399" : "#fbbf24"};font-weight:700;">${vc.toFixed(4)}</span> · mm=${vmm.toFixed(4)}</div>
                 <div style="height:5px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;margin-bottom:2px;"><div style="height:100%;width:${wRaw.toFixed(1)}%;background:#fbbf24;"></div></div>
                 <div style="height:5px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;"><div style="height:100%;width:${wClean.toFixed(1)}%;background:${vc < 0.10 ? "#34d399" : "#f87171"};"></div></div>
+              </td>
+              <td class="mono" style="font-size:11.5px;">
+                ${pLoo !== null ? `<span style="color:${pLoo >= 0.985 ? "#34d399" : (pLoo >= 0.93 ? "#fbbf24" : "#f87171")};font-weight:700;">${(100 * pLoo).toFixed(1)}%</span>` : "—"}
+                ${p.pair_loo_errors ? ` <span style="color:var(--muted);">(${p.pair_loo_errors} err)</span>` : ""}
+                ${pRho !== null ? `<div style="color:${p.codi_resolved ? "#34d399" : "var(--muted)"};">ρ=${pRho.toFixed(2)}${p.codi_resolved ? " ✓" : ""}</div>` : ""}
               </td>
               <td><span class="chip ${dgCls}">${dgLbl}</span></td>
               <td>${showFix ? `<button type="button" class="btn btn-sm" onclick="openCdnvFix('${esc(p.class_a)}','${esc(p.class_b)}',${v.toFixed(4)})">${es ? "Arreglar →" : "Fix →"}</button>` : `<span style="color:var(--muted);font-size:11px;">—</span>`}</td>
             </tr>`;
-          }).join("") : `<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:16px;">${es ? "Sin pares en este filtro." : "No pairs in this filter."}</td></tr>`}
+          }).join("") : `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px;">${es ? "Sin pares en este filtro." : "No pairs in this filter."}</td></tr>`}
         </tbody>
       </table>
     </div>
+    ${intraWarn.length ? `
+    <div class="panel-box" style="margin-top:14px;">
+      <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;color:#fbbf24;">
+        ⚠ ${es ? `Colisiones Intra-Rama entre Herramientas (${intraWarn.length})` : `Intra-Branch Tool Collisions (${intraWarn.length})`}
+      </div>
+      <table class="data-table">
+        <thead><tr><th>${es ? "Rama" : "Branch"}</th><th>${es ? "Par de tools" : "Tool Pair"}</th><th>CDNV_dir</th><th>${es ? "Severidad" : "Severity"}</th></tr></thead>
+        <tbody>
+          ${intraWarn.slice(0, 15).map(r => `<tr>
+            <td class="mono">${esc(r.branch)}</td>
+            <td class="mono">${esc(r.tool_a)} ↔ ${esc(r.tool_b)} <span style="color:var(--muted);font-size:11px;">(${r.count_a}/${r.count_b})</span></td>
+            <td class="mono">${Number(r.cdnv_dir || 0).toFixed(4)}</td>
+            <td><span class="chip ${r.severity === "high" ? "err" : "warn"}">${esc(String(r.severity || "").toUpperCase())}</span></td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>` : ""}
     <div id="cdnv-fix-box" style="display:none;margin-top:14px;" class="panel-box"></div>
   `;
 }
@@ -3579,6 +3695,7 @@ async function rewriteAndRetestCdnv(ba, bb, oldCdnv) {
         eval_ratio: Number(document.getElementById("c-eval-ratio").value),
         dedup_threshold: Number(document.getElementById("c-dedup").value),
         missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
+        grounding_missing_ratio: Number(document.getElementById("c-grounding-missing-ratio").value || 0),
         api_base: document.getElementById("c-api-base").value.trim(),
         model: document.getElementById("c-model").value.trim(),
         api_key: document.getElementById("c-api-key").value
@@ -4135,6 +4252,7 @@ function runGenCorpus() {
     eval_ratio: Number(document.getElementById("c-eval-ratio").value),
     dedup_threshold: Number(document.getElementById("c-dedup").value),
     missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
+    grounding_missing_ratio: Number(document.getElementById("c-grounding-missing-ratio").value || 0),
     api_base: apiBase,
     model: model,
     api_key: apiKey
@@ -4200,7 +4318,13 @@ function runTrainTree() {
     exact_w4_quant: document.getElementById("t-exact-w4").checked,
     boost_hard_examples: document.getElementById("t-boost-hard").checked,
     clean_intent: document.getElementById("t-clean-intent").checked,
-    fisher_lda: document.getElementById("t-fisher-lda").checked
+    fisher_lda: document.getElementById("t-fisher-lda").checked,
+    asvd_energy: Number(document.getElementById("t-asvd-energy").value || 0),
+    codi_distill_weight: Number(document.getElementById("t-codi-distill").value || 0),
+    codi_distill_min_weight: 0.03,
+    permute_state_lists: document.getElementById("t-permute-state").checked,
+    entropy_value_focus: document.getElementById("t-entropy-focus").checked,
+    devices: document.getElementById("t-devices").value.trim()
   });
 }
 
@@ -4232,6 +4356,7 @@ async function startTestServer() {
         api_key: document.getElementById("srv-key").value.trim() || "codi-dev-key",
         no_prose: document.getElementById("srv-no-prose").checked,
         filter_state: document.getElementById("srv-filter-state").checked,
+        banach_tau: Number(document.getElementById("srv-banach-tau").value || 0),
         mock: document.getElementById("srv-mock").checked
       })
     });

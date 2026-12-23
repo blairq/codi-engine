@@ -83,32 +83,6 @@ TOOLPACK_PROFILES: dict[str, dict[str, Any]] = {
             LoraTargetId.MLP_DOWN,
         ],
     },
-    "toolpack_std_k": {
-        "layer_range": "upper_half",
-        "targets": [
-            LoraTargetId.GDN_IN_QKV,
-            LoraTargetId.GDN_OUT_PROJ,
-            LoraTargetId.ATTN_Q_PROJ,
-            LoraTargetId.ATTN_K_PROJ,
-            LoraTargetId.ATTN_V_PROJ,
-            LoraTargetId.ATTN_O_PROJ,
-            LoraTargetId.MLP_DOWN,
-        ],
-    },
-    "toolpack_rich": {
-        "layer_range": "upper_half",
-        "targets": [
-            LoraTargetId.GDN_IN_QKV,
-            LoraTargetId.GDN_OUT_PROJ,
-            LoraTargetId.ATTN_Q_PROJ,
-            LoraTargetId.ATTN_K_PROJ,
-            LoraTargetId.ATTN_V_PROJ,
-            LoraTargetId.ATTN_O_PROJ,
-            LoraTargetId.MLP_GATE,
-            LoraTargetId.MLP_UP,
-            LoraTargetId.MLP_DOWN,
-        ],
-    },
     "toolpack_all_mid": {
         "layer_range": "all",
         "targets": [
@@ -190,26 +164,13 @@ class ToolpackTrainConfig:
     ema_decay: float = 0.0
     use_rslora: bool = False
     skip_router_latents: bool = False
-    lora_prefill: bool = False
-    intent_first: bool = False
     asvd_energy: float = 0.0
     asvd_dual_output: str = ""
-    value_focus_loss: bool = False
-    soft_value_focus: bool = False
-    slot_balanced_loss: bool = False
     entropy_value_focus: bool = False
-    minority_floor: float = 0.75
+    minority_floor: float = 1.0
     permute_state_lists: bool = False
-    param_loss_cap: float = 0.0
     codi_distill_weight: float = 0.0
     codi_distill_min_weight: float = -1.0
-    simpo_steps: int = 0
-    simpo_beta: float = 2.0
-    simpo_gamma: float = 0.5
-    save_lora_ckpt: str = ""
-    init_lora_ckpt: str = ""
-    skip_sft: bool = False
-    label_smoothing: float = 0.0
     commit_steps: int = 1
     codi_k_override: Optional[int] = None
     tree_depth: int = 1
@@ -937,6 +898,119 @@ def _rmsnorm_scale_np(norm_mod: Any) -> np.ndarray:
     return w
 
 
+def _compute_token_weights(
+    tokenizer: Any,
+    c_ids_list: Sequence[int],
+    is_tool: bool,
+    *,
+    function_weight: float = 4.0,
+    param_weight: float = 2.5,
+) -> list[float]:
+    """Classic token weighting for `<tool_call>` completions with BPE-symmetric `<function=`."""
+    if not is_tool or not c_ids_list:
+        return [1.0] * len(c_ids_list)
+    weights = [1.0] * len(c_ids_list)
+    in_fn = False
+    in_param = False
+    buf = ""
+    for ti, tid in enumerate(c_ids_list):
+        piece = tokenizer.decode([int(tid)], skip_special_tokens=False)
+        buf += piece
+        if "<function=" in buf:
+            in_fn = True
+            buf = buf.split("<function=", 1)[-1]
+        if "<parameter=" in buf:
+            in_param = True
+            in_fn = False
+            buf = buf.split("<parameter=", 1)[-1]
+        if in_fn:
+            weights[ti] = float(function_weight)
+            if ">" in piece:
+                in_fn = False
+        elif in_param:
+            weights[ti] = float(param_weight)
+            if "</parameter>" in buf:
+                in_param = False
+                buf = ""
+        elif "<tool_call>" in piece or "</tool_call>" in piece or "</function>" in buf:
+            weights[ti] = 1.5
+    return weights
+
+
+def _classify_decision_tokens(
+    tokenizer: Any,
+    c_ids_list: Sequence[int],
+    is_tool: bool,
+    *,
+    fn_weight: float = 4.0,
+    val_weight: float = 4.0,
+) -> tuple[list[int], list[float]]:
+    """100% domain-agnostic BPE-symmetric decision-token classifier for Logit-KL CODI distillation.
+
+    Guarantees BPE-merge symmetry at `<function=`: the token completing `<function=` ALWAYS
+    receives `fn_weight` (4.0) and enters `dec_idx` identically whether BPE emits `=` or `=fn`.
+    Returns `(dec_idx, dec_w)` covering function-name and parameter-value decision tokens.
+    """
+    n_tok = len(c_ids_list)
+    if not is_tool or n_tok == 0:
+        d_idx = list(range(min(8, n_tok)))
+        return d_idx, [1.0] * len(d_idx)
+
+    dec_idx: list[int] = []
+    dec_w: list[float] = []
+    state = "syntax"
+    buf = ""
+    for ti, tid in enumerate(c_ids_list):
+        piece = tokenizer.decode([int(tid)], skip_special_tokens=False)
+        buf += piece
+        if state == "syntax":
+            if "<function=" in buf:
+                rem = buf.split("<function=", 1)[-1]
+                # BPE-merge symmetry invariant: token completing `<function=` ALWAYS gets fn_weight (4.0)
+                dec_idx.append(ti)
+                dec_w.append(float(fn_weight))
+                if ">" in rem:
+                    state = "syntax"
+                    buf = ""
+                else:
+                    state = "fn"
+                    buf = rem
+            elif "<parameter=" in buf:
+                rem = buf.split("<parameter=", 1)[-1]
+                if ">" in rem:
+                    state = "pval"
+                    buf = ""
+                else:
+                    state = "pname"
+                    buf = rem
+        elif state == "fn":
+            if ">" in piece:
+                pre_gt = piece.split(">", 1)[0]
+                if pre_gt.strip():
+                    dec_idx.append(ti)
+                    dec_w.append(float(fn_weight))
+                state = "syntax"
+                buf = ""
+            elif piece.strip():
+                dec_idx.append(ti)
+                dec_w.append(float(fn_weight))
+        elif state == "pname":
+            if ">" in piece:
+                state = "pval"
+                buf = ""
+        elif state == "pval":
+            if "</parameter>" in buf or "</" in piece:
+                if "</" in piece and piece.split("</", 1)[0].strip():
+                    dec_idx.append(ti)
+                    dec_w.append(float(val_weight))
+                state = "syntax"
+                buf = ""
+            elif piece.strip() != "":
+                dec_idx.append(ti)
+                dec_w.append(float(val_weight))
+    return dec_idx, dec_w
+
+
 # ---------------------------------------------------------------------------
 # Main entry point A: train_toolpack (5 phases with linear @@TP progress)
 # ---------------------------------------------------------------------------
@@ -1311,97 +1385,6 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 out_ids.extend(tokenizer.encode(ch, add_special_tokens=False))
         return out_ids
 
-    def _compute_decomposed_loss(loss_tok: torch.Tensor, c_ids_list: list[int], is_tool: bool) -> torch.Tensor:
-        """100% domain-agnostic Orthogonal Decomposed Loss for `<tool_call>` grammar:
-          L = 0.50 * mean(L_fn) + 0.40 * wmean(L_param) + 0.10 * mean(L_syntax)
-        Eliminates length/parameter-count skew in function-selection gradients across 0..N-param tools.
-        """
-        if not is_tool or not c_ids_list:
-            return loss_tok.mean()
-        n_tok = len(c_ids_list)
-        fn_w = [0.0] * n_tok
-        param_w = [0.0] * n_tok
-        syn_w = [0.0] * n_tok
-        state = "syntax"  # syntax | fn | pname | pval
-        buf = ""
-        for ti, tid in enumerate(c_ids_list):
-            piece = tokenizer.decode([tid], skip_special_tokens=False)
-            buf += piece
-            if state == "syntax":
-                if "<function=" in buf:
-                    state = "fn"
-                    buf = buf.split("<function=", 1)[-1]
-                    if buf and not buf.startswith(">"):
-                        fn_w[ti] = 1.0
-                    else:
-                        syn_w[ti] = 1.0
-                elif "<parameter=" in buf:
-                    state = "pname"
-                    buf = buf.split("<parameter=", 1)[-1]
-                    if buf and not buf.startswith(">"):
-                        param_w[ti] = 1.0
-                    else:
-                        syn_w[ti] = 1.0
-                else:
-                    syn_w[ti] = 1.0
-            elif state == "fn":
-                if ">" in piece:
-                    if piece.strip() == ">":
-                        syn_w[ti] = 1.0
-                    else:
-                        fn_w[ti] = 1.0
-                    state = "syntax"
-                    buf = ""
-                else:
-                    fn_w[ti] = 1.0
-            elif state == "pname":
-                if ">" in piece:
-                    if piece.strip() == ">":
-                        syn_w[ti] = 1.0
-                    else:
-                        param_w[ti] = 1.0
-                    state = "pval"
-                    buf = ""
-                else:
-                    param_w[ti] = 1.0
-            elif state == "pval":
-                if "</parameter>" in buf or "</" in piece:
-                    syn_w[ti] = 1.0
-                    if "</parameter>" in buf:
-                        state = "syntax"
-                        buf = ""
-                elif piece.strip() == "":
-                    syn_w[ti] = 1.0
-                else:
-                    param_w[ti] = 2.0  # 2x weight on parameter value vs parameter key inside param block
-
-        fn_t = torch.tensor(fn_w, dtype=loss_tok.dtype, device=loss_tok.device)
-        pr_t = torch.tensor(param_w, dtype=loss_tok.dtype, device=loss_tok.device)
-        sy_t = torch.tensor(syn_w, dtype=loss_tok.dtype, device=loss_tok.device)
-
-        total = torch.zeros((), dtype=loss_tok.dtype, device=loss_tok.device)
-        fn_sum = fn_t.sum()
-        pr_sum = pr_t.sum()
-        sy_sum = sy_t.sum()
-        cap_c = float(getattr(cfg, "param_loss_cap", 0.0) or 0.0)
-        if cap_c > 0.0:
-            # Generic M-estimator (Huber/log-capped parameter loss): full linear gradient on
-            # structured values (L < c), logarithmic damping on irreducible high-entropy free text.
-            fn_coef, pr_coef, sy_coef = 0.55, 0.35, 0.10
-            loss_param_eff = cap_c * torch.log1p(loss_tok / cap_c)
-        else:
-            fn_coef, pr_coef, sy_coef = 0.50, 0.40, 0.10
-            loss_param_eff = loss_tok
-        if fn_sum > 0:
-            total = total + fn_coef * ((loss_tok * fn_t).sum() / fn_sum)
-        if pr_sum > 0:
-            total = total + pr_coef * ((loss_param_eff * pr_t).sum() / pr_sum)
-        if sy_sum > 0:
-            total = total + sy_coef * ((loss_tok * sy_t).sum() / sy_sum)
-        if fn_sum == 0 and pr_sum == 0:
-            return loss_tok.mean()
-        return total
-
     # 100% domain-agnostic Empirical Slot Grounding / Entropy classifier from train_pool:
     # Identifies Open-Ended Prose slots (H(V|X) >> 0: not numeric/bool, rarely copied from prompt,
     # high cardinality > 8, multi-word >= 2.2 avg words) vs Deterministic/Grounded slots (H(V|X) ~ 0).
@@ -1585,211 +1568,6 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         st_perm = _shuf_obj(st, is_root=True)
         return pre + rebuild_user_turn(st_perm, lbl, intent) + suf
 
-    def _classify_slot_balanced_tokens(
-        c_ids_list: list[int], is_tool: bool
-    ) -> tuple[list[float], list[bool], list[int], list[float]]:
-        """100% domain-agnostic Slot-Conserved Energy Weighting:
-        Each semantic XML slot receives a length-invariant weight budget distributed across its
-        BPE tokens so long free-text parameters NEVER dilute <function=...> via per_example_norm:
-          - function slot: W_fn = 12.0 -> per-token clip(12.0 / L_fn, 2.0, 4.5)
-          - param key slot: W_pkey = 2.0 -> per-token clip(2.0 / L_k, 0.5, 2.0)
-          - param val slot: W_pval = 6.0 -> per-token clip(6.0 / L_v, 0.25, 4.0)
-          - XML syntax & EOS: fixed 1.0 (max token ratio <= 4.5:1, zero 40:1 overfit).
-        Returns (weights, is_val_mask, decision_indices, decision_weights)."""
-        n_tok = len(c_ids_list)
-        if not is_tool or n_tok == 0:
-            d_idx = list(range(min(8, n_tok)))
-            return [1.0] * n_tok, [False] * n_tok, d_idx, [1.0] * len(d_idx)
-
-        fn_slots: list[list[int]] = []
-        pkey_slots: list[list[int]] = []
-        pval_slots: list[list[int]] = []
-        cur_fn: list[int] = []
-        cur_pkey: list[int] = []
-        cur_pval: list[int] = []
-
-        state = "syntax"
-        buf = ""
-        for ti, tid in enumerate(c_ids_list):
-            piece = tokenizer.decode([tid], skip_special_tokens=False)
-            buf += piece
-            if state == "syntax":
-                if "<function=" in buf:
-                    rem = buf.split("<function=", 1)[-1]
-                    cur_fn = [ti]
-                    if ">" in rem:
-                        fn_slots.append(cur_fn)
-                        cur_fn = []
-                        state = "syntax"
-                        buf = ""
-                    else:
-                        state = "fn"
-                        buf = rem
-                elif "<parameter=" in buf:
-                    rem = buf.split("<parameter=", 1)[-1]
-                    cur_pkey = [ti]
-                    if ">" in rem:
-                        pkey_slots.append(cur_pkey)
-                        cur_pkey = []
-                        cur_pval = []
-                        state = "pval"
-                        buf = ""
-                    else:
-                        state = "pname"
-                        buf = rem
-            elif state == "fn":
-                if ">" in piece:
-                    if piece.split(">", 1)[0].strip():
-                        cur_fn.append(ti)
-                    if cur_fn:
-                        fn_slots.append(cur_fn)
-                    cur_fn = []
-                    state = "syntax"
-                    buf = ""
-                else:
-                    if piece.strip():
-                        cur_fn.append(ti)
-            elif state == "pname":
-                if ">" in piece:
-                    if piece.split(">", 1)[0].strip():
-                        cur_pkey.append(ti)
-                    if cur_pkey:
-                        pkey_slots.append(cur_pkey)
-                    cur_pkey = []
-                    cur_pval = []
-                    state = "pval"
-                    buf = ""
-                else:
-                    if piece.strip():
-                        cur_pkey.append(ti)
-            elif state == "pval":
-                if "</parameter>" in buf or "</" in piece:
-                    if "</" in piece and piece.split("</", 1)[0].strip():
-                        cur_pval.append(ti)
-                    if cur_pval:
-                        pval_slots.append(cur_pval)
-                    cur_pval = []
-                    state = "syntax"
-                    buf = ""
-                elif piece.strip() != "":
-                    cur_pval.append(ti)
-
-        if cur_fn:
-            fn_slots.append(cur_fn)
-        if cur_pkey:
-            pkey_slots.append(cur_pkey)
-        if cur_pval:
-            pval_slots.append(cur_pval)
-
-        weights = [1.0] * n_tok
-        is_val = [False] * n_tok
-        dec_idx: list[int] = []
-        dec_w: list[float] = []
-
-        for slot in fn_slots:
-            w_slot = min(4.5, max(2.0, 12.0 / float(max(1, len(slot)))))
-            for ti in slot:
-                weights[ti] = w_slot
-                dec_idx.append(ti)
-                dec_w.append(w_slot)
-        for slot in pkey_slots:
-            w_slot = min(2.0, max(0.5, 2.0 / float(max(1, len(slot)))))
-            for ti in slot:
-                weights[ti] = w_slot
-        for slot in pval_slots:
-            w_slot = min(4.0, max(0.25, 6.0 / float(max(1, len(slot)))))
-            for ti in slot:
-                weights[ti] = w_slot
-                is_val[ti] = True
-                dec_idx.append(ti)
-                dec_w.append(w_slot)
-
-        return weights, is_val, dec_idx, dec_w
-
-    def _compute_slot_balanced_loss(
-        loss_tok: torch.Tensor, c_ids_list: list[int], is_tool: bool
-    ) -> tuple[torch.Tensor, list[int], list[float]]:
-        """Slot-Conserved Value Focus + C^1 Huber-log cap on parameter value tokens."""
-        w_list, is_val, dec_idx, dec_w = _classify_slot_balanced_tokens(c_ids_list, is_tool)
-        tok_w = torch.tensor(w_list, dtype=loss_tok.dtype, device=loss_tok.device)
-        cap_c = float(getattr(cfg, "param_loss_cap", 0.0) or 0.0)
-        if cap_c > 0.0 and any(is_val):
-            val_m = torch.tensor(is_val, dtype=torch.bool, device=loss_tok.device)
-            capped = torch.where(loss_tok <= cap_c, loss_tok, cap_c + torch.log1p((loss_tok - cap_c).clamp_min(0.0)))
-            loss_eff = torch.where(val_m, capped, loss_tok)
-        else:
-            loss_eff = loss_tok
-        return (loss_eff * tok_w).sum() / tok_w.sum().clamp_min(1e-6), dec_idx, dec_w
-
-    def _classify_soft_value_tokens(c_ids_list: list[int], is_tool: bool) -> tuple[list[float], list[bool], list[int]]:
-        """100% domain-agnostic safe 4:1 token weighting:
-          syntax = 1.0 (preserves autoregressive manifold), fn = 4.0, param_key = 2.0, param_val = 4.0.
-        Returns (weights, is_val_mask, decision_indices)."""
-        n_tok = len(c_ids_list)
-        if not is_tool or n_tok == 0:
-            return [1.0] * n_tok, [False] * n_tok, list(range(min(8, n_tok)))
-        weights = [1.0] * n_tok
-        is_val = [False] * n_tok
-        dec_idx: list[int] = []
-        state = "syntax"
-        buf = ""
-        for ti, tid in enumerate(c_ids_list):
-            piece = tokenizer.decode([tid], skip_special_tokens=False)
-            buf += piece
-            if state == "syntax":
-                if "<function=" in buf:
-                    state = "fn"
-                    buf = buf.split("<function=", 1)[-1]
-                    if buf and not buf.startswith(">"):
-                        weights[ti] = 4.0
-                        dec_idx.append(ti)
-                elif "<parameter=" in buf:
-                    state = "pname"
-                    buf = buf.split("<parameter=", 1)[-1]
-                    if buf and not buf.startswith(">"):
-                        weights[ti] = 2.0
-            elif state == "fn":
-                if ">" in piece:
-                    if piece.strip() != ">":
-                        weights[ti] = 4.0
-                        dec_idx.append(ti)
-                    state = "syntax"
-                    buf = ""
-                else:
-                    weights[ti] = 4.0
-                    dec_idx.append(ti)
-            elif state == "pname":
-                if ">" in piece:
-                    if piece.strip() != ">":
-                        weights[ti] = 2.0
-                    state = "pval"
-                    buf = ""
-                else:
-                    weights[ti] = 2.0
-            elif state == "pval":
-                if "</parameter>" in buf or "</" in piece:
-                    if "</parameter>" in buf:
-                        state = "syntax"
-                        buf = ""
-                elif piece.strip() != "":
-                    weights[ti] = 4.0
-                    is_val[ti] = True
-                    dec_idx.append(ti)
-        return weights, is_val, dec_idx
-
-    def _compute_soft_value_loss(loss_tok: torch.Tensor, c_ids_list: list[int], is_tool: bool) -> tuple[torch.Tensor, list[int]]:
-        """Safe 4:1 Soft-Ratio Value Focus + C^1 Huber-log cap (default c=2.0) on parameter values."""
-        w_list, is_val, dec_idx = _classify_soft_value_tokens(c_ids_list, is_tool)
-        tok_w = torch.tensor(w_list, dtype=loss_tok.dtype, device=loss_tok.device)
-        cap_c = float(getattr(cfg, "param_loss_cap", 0.0) or 0.0)
-        if cap_c > 0.0 and any(is_val):
-            val_m = torch.tensor(is_val, dtype=torch.bool, device=loss_tok.device)
-            capped = torch.where(loss_tok <= cap_c, loss_tok, cap_c + torch.log1p((loss_tok - cap_c).clamp_min(0.0)))
-            loss_eff = torch.where(val_m, capped, loss_tok)
-        else:
-            loss_eff = loss_tok
-        return (loss_eff * tok_w).sum() / tok_w.sum().clamp_min(1e-6), dec_idx
-
     def _build_generic_symbolic_cot(completion_str: str, is_tool: bool) -> str:
         """100% domain-agnostic compact symbolic plan extracted from XML `<tool_call>` grammar
         for intra-branch CODI latent self-distillation (never emitted at inference time)."""
@@ -1807,53 +1585,6 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             body = ", ".join(f"{k}={v}" for k, v in p_pairs[:6])
             return f"Plan: fn={fn_n} | {body}\n"
         return f"Plan: fn={fn_n}\n"
-
-    def _compute_token_weights(c_ids_list: list[int], is_tool: bool) -> list[float]:
-        if not is_tool or not c_ids_list:
-            return [1.0] * len(c_ids_list)
-        weights = [1.0] * len(c_ids_list)
-        in_fn = False
-        in_param = False
-        buf = ""
-        for ti, tid in enumerate(c_ids_list):
-            piece = tokenizer.decode([tid], skip_special_tokens=False)
-            buf += piece
-            if "<function=" in buf:
-                in_fn = True
-                buf = buf.split("<function=", 1)[-1]
-            if "<parameter=" in buf:
-                in_param = True
-                in_fn = False
-                buf = buf.split("<parameter=", 1)[-1]
-            if in_fn:
-                weights[ti] = float(cfg.function_weight)
-                if ">" in piece:
-                    in_fn = False
-            elif in_param:
-                weights[ti] = float(cfg.param_weight)
-                if "</parameter>" in buf:
-                    in_param = False
-                    buf = ""
-            elif "<tool_call>" in piece or "</tool_call>" in piece or "</function>" in buf:
-                weights[ti] = 1.5
-        return weights
-
-    def _split_intent_first_prompt(prompt_str: str) -> tuple[str, str]:
-        """Split `<|im_start|>user\nEstado: ...\nPedido: ...\n<|im_end|>...` into
-        Causal Fork `(prefix_intent, suffix_state)` so Branch B computes
-        `[prefix_intent (LoRA OFF)] -> [suffix_state (LoRA ON)]`."""
-        m_u = re.search(r"(<\|im_start\|>user\n)(.*?)(<\|im_end\|>.*)", prompt_str, flags=re.S)
-        if not m_u:
-            return "", prompt_str
-        from codi_runtime.state_filter import split_state_and_intent
-
-        pre, ut, suf = m_u.group(1), m_u.group(2), m_u.group(3)
-        st, lbl, intent = split_state_and_intent(ut)
-        if not st:
-            return "", prompt_str
-        lbl_c = (lbl or "Estado").strip()
-        st_s = json.dumps(st, ensure_ascii=False, separators=(",", ":")) if isinstance(st, dict) else str(st).strip()
-        return f"{pre}{intent.strip()}", f"\n{lbl_c}: {st_s}{suf}"
 
     # LoRA+ differential LR (Hayou et al., 2024): lr(lora_B) = lora_plus_ratio * lr(lora_A)
     lora_a_params, lora_b_params, other_params = [], [], []
@@ -1878,22 +1609,8 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     backbone = _get_backbone(peft_model)
     lm_head = peft_model.get_base_model().lm_head
 
-    # Optional LoRA checkpoint initialization (for chaining SimPO / stage-2 refinement cleanly)
-    init_ckpt_s = str(getattr(cfg, "init_lora_ckpt", "") or "").strip()
-    if init_ckpt_s:
-        ckpt_state = torch.load(init_ckpt_s, map_location=cfg.device, weights_only=True)
-        loaded_n = 0
-        with torch.no_grad():
-            for n_p, p in peft_model.named_parameters():
-                if n_p in ckpt_state:
-                    p.data.copy_(ckpt_state[n_p].to(device=p.device, dtype=p.dtype))
-                    loaded_n += 1
-        print(f"[train_toolpack] Loaded {loaded_n} LoRA tensors from {init_ckpt_s}", flush=True)
-
     step = 0
     step_loss = 0.0
-    if bool(getattr(cfg, "skip_sft", False)):
-        total_steps = 0
     pool_idx = 0
     rng_shuf = random.Random(cfg.seed)
     # Track per-example weights & losses for round-1 minority balancing (#14) + round-2 Hard-Example Boosting (#3)
@@ -1906,7 +1623,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             ex_fn_tags.append(tag)
             fn_counts[tag] = fn_counts.get(tag, 0) + 1
         mean_cnt = float(len(train_pool)) / max(1.0, float(len(fn_counts)))
-        min_fl = max(0.5, min(1.0, float(getattr(cfg, "minority_floor", 0.75) or 0.75)))
+        min_fl = max(0.5, min(1.0, float(getattr(cfg, "minority_floor", 1.0) or 1.0)))
         raw_init_w = [
             min(2.0, max(min_fl, (mean_cnt / max(1.0, float(fn_counts[tag]))) ** 0.35))
             for tag in ex_fn_tags
@@ -2009,154 +1726,64 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             if not p_ids or not c_ids:
                 continue
 
-            if bool(getattr(cfg, "lora_prefill", False)):
-                # Test 2 / Test 3 / Micro-CODI: LoRA-Active Prefill (K_exec_frozen=0, optional m* Micro-CODI steps with LoRA ON)
-                m_micro = max(0, int(cfg.commit_steps))
-                if bool(getattr(cfg, "intent_first", False)):
-                    pref_s, suff_s = _split_intent_first_prompt(ex.prompt)
-                else:
-                    pref_s, suff_s = "", ex.prompt
-
-                if pref_s:
-                    # Exact Causal Fork parity: frozen prefix [intent] (LoRA OFF) -> [state] (LoRA ON) -> optional m_micro CODI -> completion
-                    pref_ids = tokenizer.encode(pref_s, add_special_tokens=False)
-                    suff_ids = tokenizer.encode(suff_s, add_special_tokens=False)
-                    with peft_model.disable_adapter(), torch.no_grad():
-                        out_pre = backbone(
-                            input_ids=torch.tensor([pref_ids], dtype=torch.long, device=cfg.device),
-                            use_cache=True,
-                        )
-                        pkv_0 = out_pre.past_key_values
-                    pkv_grad = _clone_past_key_values(pkv_0)
-                    if m_micro == 0:
-                        tail_ids = suff_ids + c_ids[:-1]
-                        out_tail = backbone(
-                            input_ids=torch.tensor([tail_ids], dtype=torch.long, device=cfg.device),
-                            past_key_values=pkv_grad,
-                            use_cache=True,
-                        )
-                        h_comp = out_tail.last_hidden_state[:, len(suff_ids) - 1 :, :]
-                        logits_all = lm_head(h_comp)
-                    else:
-                        out_s, z_cur = _extract_last_layer_pre_norm(
-                            backbone,
-                            input_ids=torch.tensor([suff_ids], dtype=torch.long, device=cfg.device),
-                            past_key_values=pkv_grad,
-                            use_cache=True,
-                        )
-                        pkv_grad = out_s.past_key_values
-                        out_c = None
-                        for _ in range(m_micro):
-                            z_normed = backbone.norm(z_cur.unsqueeze(1))
-                            out_c, z_cur = _extract_last_layer_pre_norm(
-                                backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
-                            )
-                            pkv_grad = out_c.past_key_values
-                        logits_first = lm_head(out_c.last_hidden_state)
-                        if len(c_ids) > 1:
-                            out_comp = backbone(
-                                input_ids=torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device),
-                                past_key_values=pkv_grad,
-                                use_cache=True,
-                            )
-                            logits_all = torch.cat([logits_first, lm_head(out_comp.last_hidden_state)], dim=1)
-                        else:
-                            logits_all = logits_first
-                elif m_micro == 0:
-                    # Single causal forward pass with LoRA ON across full [Estado + intent + completion]
-                    full_ids = p_ids + c_ids[:-1]
-                    out_full = backbone(
-                        input_ids=torch.tensor([full_ids], dtype=torch.long, device=cfg.device),
-                        use_cache=False,
+            # 1) Prefill + K CODI steps on FROZEN base (adapter disabled, no_grad)
+            with peft_model.disable_adapter(), torch.no_grad():
+                inp = torch.tensor([p_ids], dtype=torch.long, device=cfg.device)
+                out, z_cur = _extract_last_layer_pre_norm(backbone, input_ids=inp, use_cache=True)
+                pkv = out.past_key_values
+                for _ in range(codi_k):
+                    z_normed = backbone.norm(z_cur.unsqueeze(1))
+                    out, z_cur = _extract_last_layer_pre_norm(
+                        backbone, inputs_embeds=z_normed, past_key_values=pkv, use_cache=True
                     )
-                    h_comp = out_full.last_hidden_state[:, len(p_ids) - 1 :, :]
-                    logits_all = lm_head(h_comp)
-                else:
-                    # Fiber-Bundle Micro-CODI: LoRA-Active Prefill + m_micro continuous latent reasoning steps (LoRA ON!)
-                    out_p, z_cur = _extract_last_layer_pre_norm(
-                        backbone,
-                        input_ids=torch.tensor([p_ids], dtype=torch.long, device=cfg.device),
-                        use_cache=True,
-                    )
-                    pkv_grad = out_p.past_key_values
-                    out_c = None
-                    for _ in range(m_micro):
-                        z_normed = backbone.norm(z_cur.unsqueeze(1))
-                        out_c, z_cur = _extract_last_layer_pre_norm(
-                            backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
-                        )
-                        pkv_grad = out_c.past_key_values
-                    logits_first = lm_head(out_c.last_hidden_state)
-                    if len(c_ids) > 1:
-                        out_comp = backbone(
-                            input_ids=torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device),
-                            past_key_values=pkv_grad,
-                            use_cache=True,
-                        )
-                        logits_all = torch.cat([logits_first, lm_head(out_comp.last_hidden_state)], dim=1)
-                    else:
-                        logits_all = logits_first
-            else:
-                # 1) Prefill + K CODI steps on FROZEN base (adapter disabled, no_grad)
-                with peft_model.disable_adapter(), torch.no_grad():
-                    inp = torch.tensor([p_ids], dtype=torch.long, device=cfg.device)
-                    out, z_cur = _extract_last_layer_pre_norm(backbone, input_ids=inp, use_cache=True)
                     pkv = out.past_key_values
-                    for _ in range(codi_k):
-                        z_normed = backbone.norm(z_cur.unsqueeze(1))
-                        out, z_cur = _extract_last_layer_pre_norm(
-                            backbone, inputs_embeds=z_normed, past_key_values=pkv, use_cache=True
-                        )
-                        pkv = out.past_key_values
 
-                # 2) Detach KV/GDN state and run commit_steps + completion WITH LoRA enabled
-                #    Use _extract_last_layer_pre_norm so backbone.norm is never applied twice!
-                pkv_grad = _clone_past_key_values(pkv)
-                z_in = z_cur.detach()
-                out_c = None
-                for _ in range(max(1, cfg.commit_steps)):
-                    z_normed = backbone.norm(z_in.unsqueeze(1))
-                    out_c, z_in = _extract_last_layer_pre_norm(
-                        backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
-                    )
-                    pkv_grad = out_c.past_key_values
+            # 2) Detach KV/GDN state and run commit_steps + completion WITH LoRA enabled
+            #    Use _extract_last_layer_pre_norm so backbone.norm is never applied twice!
+            pkv_grad = _clone_past_key_values(pkv)
+            z_in = z_cur.detach()
+            out_c = None
+            for _ in range(max(1, cfg.commit_steps)):
+                z_normed = backbone.norm(z_in.unsqueeze(1))
+                out_c, z_in = _extract_last_layer_pre_norm(
+                    backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
+                )
+                pkv_grad = out_c.past_key_values
 
-                if cfg.cdnv_loss_weight > 0.0:
-                    batch_z_cdnv.append(z_in.squeeze(0))
-                    m_fn = re.search(r"<function=([^>\s]+)>", ex.completion or "")
-                    batch_lbl_cdnv.append(m_fn.group(1) if m_fn else ("prose" if ex.kind == "prose" else "other"))
+            if cfg.cdnv_loss_weight > 0.0:
+                batch_z_cdnv.append(z_in.squeeze(0))
+                m_fn = re.search(r"<function=([^>\s]+)>", ex.completion or "")
+                batch_lbl_cdnv.append(m_fn.group(1) if m_fn else ("prose" if ex.kind == "prose" else "other"))
 
-                # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
-                logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
-                if len(c_ids) > 1:
-                    comp_in = torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device)
-                    out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=True)
-                    logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
-                    logits_all = torch.cat([logits_first, logits_rest], dim=1)
-                else:
-                    logits_all = logits_first
+            # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
+            logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
+            if len(c_ids) > 1:
+                comp_in = torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device)
+                out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=True)
+                logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
+                logits_all = torch.cat([logits_first, logits_rest], dim=1)
+            else:
+                logits_all = logits_first
 
             targets_t = torch.tensor([c_ids], dtype=torch.long, device=cfg.device)
-            ls_val = max(0.0, min(0.25, float(getattr(cfg, "label_smoothing", 0.0) or 0.0)))
             loss_tok = F.cross_entropy(
                 logits_all.reshape(-1, logits_all.shape[-1]),
                 targets_t.reshape(-1),
                 reduction="none",
-                label_smoothing=ls_val,
             )
             dec_idx_kl: list[int] = []
             dec_w_kl: list[float] = []
             if bool(getattr(cfg, "entropy_value_focus", False)):
                 loss_ex, dec_idx_kl, dec_w_kl = _compute_entropy_value_loss(loss_tok, c_ids, ex.kind != "prose")
-            elif bool(getattr(cfg, "slot_balanced_loss", False)):
-                loss_ex, dec_idx_kl, dec_w_kl = _compute_slot_balanced_loss(loss_tok, c_ids, ex.kind != "prose")
-            elif bool(getattr(cfg, "soft_value_focus", False)):
-                loss_ex, dec_idx_kl = _compute_soft_value_loss(loss_tok, c_ids, ex.kind != "prose")
-            elif bool(getattr(cfg, "value_focus_loss", False)):
-                loss_ex = _compute_decomposed_loss(loss_tok, c_ids, ex.kind != "prose")
             else:
                 tok_w = torch.tensor(
-                    _compute_token_weights(c_ids, ex.kind != "prose"),
+                    _compute_token_weights(
+                        tokenizer,
+                        c_ids,
+                        ex.kind != "prose",
+                        function_weight=cfg.function_weight,
+                        param_weight=cfg.param_weight,
+                    ),
                     dtype=loss_tok.dtype,
                     device=loss_tok.device,
                 )
@@ -2173,12 +1800,12 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 codi_w = codi_w_min + 0.5 * (codi_w_max - codi_w_min) * (1.0 + math.cos(math.pi * prog_kl))
             else:
                 codi_w = codi_w_max
-            if codi_w > 0.0 and not bool(getattr(cfg, "lora_prefill", False)):
+            if codi_w > 0.0:
                 cot_str = _build_generic_symbolic_cot(ex.completion, ex.kind != "prose")
                 cot_ids = _encode_active_vocab(cot_str)
                 if cot_ids:
                     if not dec_idx_kl:
-                        _, _, dec_idx_kl, dec_w_kl = _classify_slot_balanced_tokens(c_ids, ex.kind != "prose")
+                        dec_idx_kl, dec_w_kl = _classify_decision_tokens(tokenizer, c_ids, ex.kind != "prose")
                     if dec_idx_kl:
                         with torch.no_grad():
                             tea_seq = p_ids + cot_ids + c_ids[:-1]
@@ -2234,232 +1861,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                     p.data.copy_(ema_shadow[n_p].to(p.dtype))
         print(f"[train_toolpack] Applied Trajectory-EMA (decay={ema_decay:.2f}, start={ema_start}/{total_steps}) to {len(ema_shadow)} LoRA tensors", flush=True)
 
-    # Optional Reference-Free Intra-Branch Mini-SimPO refinement (100% domain-agnostic)
-    simpo_steps = int(getattr(cfg, "simpo_steps", 0) or 0)
-    if simpo_steps > 0 and pos_train:
-        beta_sp = float(getattr(cfg, "simpo_beta", 2.0) or 2.0)
-        gamma_sp = float(getattr(cfg, "simpo_gamma", 0.5) or 0.5)
-        t_sp0 = time.perf_counter()
-
-        # 1) Build stratified index by function name + mine on-policy greedy errors & hard counterfactuals
-        by_fn_ex: dict[str, list[Any]] = {}
-        for ex_it in pos_train:
-            m_f = re.search(r"<function=([^>\s]+)>", ex_it.completion or "")
-            by_fn_ex.setdefault(m_f.group(1) if m_f else "__other__", []).append(ex_it)
-
-        rng_sp = random.Random(cfg.seed + 99)
-        mine_candidates: list[Any] = []
-        fn_keys = sorted(by_fn_ex.keys())
-        per_fn_cap = max(2, 48 // max(1, len(fn_keys)))
-        for fk in fn_keys:
-            pool_fk = list(by_fn_ex[fk])
-            rng_sp.shuffle(pool_fk)
-            mine_candidates.extend(pool_fk[:per_fn_cap])
-        mine_candidates = mine_candidates[:48]
-
-        simpo_pairs: list[tuple[Any, str]] = []  # (chosen_ex, rejected_completion)
-        peft_model.eval()
-        eos_id_sp = tokenizer.eos_token_id
-        im_end_id_sp = tokenizer.convert_tokens_to_ids("<|im_end|>")
-        stop_ids_sp = {x for x in (eos_id_sp, im_end_id_sp) if isinstance(x, int) and x >= 0}
-
-        with torch.no_grad():
-            for ex_m in mine_candidates:
-                mp_ids = _encode_active_vocab(ex_m.prompt)
-                if not mp_ids:
-                    continue
-                with peft_model.disable_adapter():
-                    out_m, z_m = _extract_last_layer_pre_norm(
-                        backbone, input_ids=torch.tensor([mp_ids], dtype=torch.long, device=cfg.device), use_cache=True
-                    )
-                    pkv_m = out_m.past_key_values
-                    for _ in range(codi_k):
-                        zn = backbone.norm(z_m.unsqueeze(1))
-                        out_m, z_m = _extract_last_layer_pre_norm(
-                            backbone, inputs_embeds=zn, past_key_values=pkv_m, use_cache=True
-                        )
-                        pkv_m = out_m.past_key_values
-                out_cm = None
-                for _ in range(max(1, cfg.commit_steps)):
-                    zn = backbone.norm(z_m.unsqueeze(1))
-                    out_cm, z_m = _extract_last_layer_pre_norm(
-                        backbone, inputs_embeds=zn, past_key_values=pkv_m, use_cache=True
-                    )
-                    pkv_m = out_cm.past_key_values
-                tok_cur = int(lm_head(out_cm.last_hidden_state)[:, -1, :].argmax(dim=-1).item())
-                gen_m = [tok_cur]
-                for _ in range(44):
-                    if tok_cur in stop_ids_sp:
-                        break
-                    out_g = backbone(
-                        input_ids=torch.tensor([[tok_cur]], dtype=torch.long, device=cfg.device),
-                        past_key_values=pkv_m,
-                        use_cache=True,
-                    )
-                    pkv_m = out_g.past_key_values
-                    tok_cur = int(lm_head(out_g.last_hidden_state)[:, -1, :].argmax(dim=-1).item())
-                    gen_m.append(tok_cur)
-                got_str = tokenizer.decode(gen_m, skip_special_tokens=False)
-                clean_got = got_str.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
-                clean_ref = (ex_m.completion or "").replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
-                if clean_got != clean_ref and "<function=" in clean_got:
-                    simpo_pairs.append((ex_m, clean_got))
-
-        n_onpolicy = len(simpo_pairs)
-        # Top up with domain-agnostic intra-branch counterfactual pairs (cross-tool + same-tool value swap)
-        target_pairs = max(64, simpo_steps * 4)
-        all_pos_shuf = list(pos_train)
-        rng_sp.shuffle(all_pos_shuf)
-        for ex_c in all_pos_shuf:
-            if len(simpo_pairs) >= target_pairs:
-                break
-            m_f = re.search(r"<function=([^>\s]+)>", ex_c.completion or "")
-            fn_c = m_f.group(1) if m_f else ""
-            # 50% same-tool different-params negative, 50% cross-tool negative
-            same_cands = [x.completion for x in by_fn_ex.get(fn_c, []) if x.completion != ex_c.completion]
-            other_fns = [fk for fk in fn_keys if fk != fn_c]
-            if same_cands and (not other_fns or rng_sp.random() < 0.50):
-                simpo_pairs.append((ex_c, rng_sp.choice(same_cands)))
-            elif other_fns:
-                alt_fn = rng_sp.choice(other_fns)
-                simpo_pairs.append((ex_c, rng_sp.choice(by_fn_ex[alt_fn]).completion))
-
-        print(
-            f"[train_toolpack] Mini-SimPO starting ({simpo_steps} steps, beta={beta_sp}, gamma={gamma_sp}): "
-            f"{n_onpolicy} on-policy hard errors + {len(simpo_pairs) - n_onpolicy} counterfactual pairs "
-            f"(mined in {time.perf_counter() - t_sp0:.1f}s)",
-            flush=True,
-        )
-
-        peft_model.train()
-        sp_lr = cfg.lr * 0.10
-        sp_opt = torch.optim.AdamW(
-            [
-                {"params": lora_a_params + other_params, "lr": sp_lr},
-                {"params": lora_b_params, "lr": sp_lr * min(4.0, lp_ratio)},
-            ],
-            weight_decay=0.01,
-        )
-
-        def _score_seq(pkv_base: Any, z_base: torch.Tensor, seq_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-            pkv_s = _clone_past_key_values(pkv_base)
-            z_s = z_base.detach()
-            out_cs = None
-            for _ in range(max(1, cfg.commit_steps)):
-                zn = backbone.norm(z_s.unsqueeze(1))
-                out_cs, z_s = _extract_last_layer_pre_norm(
-                    backbone, inputs_embeds=zn, past_key_values=pkv_s, use_cache=True
-                )
-                pkv_s = out_cs.past_key_values
-            lg_first = lm_head(out_cs.last_hidden_state)
-            if len(seq_ids) > 1:
-                out_r = backbone(
-                    input_ids=torch.tensor([seq_ids[:-1]], dtype=torch.long, device=cfg.device),
-                    past_key_values=pkv_s,
-                    use_cache=True,
-                )
-                lg_all = torch.cat([lg_first, lm_head(out_r.last_hidden_state)], dim=1)
-            else:
-                lg_all = lg_first
-            tgt = torch.tensor([seq_ids], dtype=torch.long, device=cfg.device)
-            nll = F.cross_entropy(lg_all.reshape(-1, lg_all.shape[-1]), tgt.reshape(-1), reduction="none")
-            return -nll.mean(), nll
-
-        sp_accum = 4
-        sp_idx = 0
-        rng_sp.shuffle(simpo_pairs)
-        for sp_step in range(1, simpo_steps + 1):
-            sp_opt.zero_grad(set_to_none=True)
-            sp_loss_val = 0.0
-            n_valid_sp = 0
-            for _ in range(sp_accum):
-                if sp_idx >= len(simpo_pairs):
-                    rng_sp.shuffle(simpo_pairs)
-                    sp_idx = 0
-                ex_p, rej_s = simpo_pairs[sp_idx]
-                sp_idx += 1
-                pp_ids = _encode_active_vocab(ex_p.prompt)
-                cw_ids = _encode_active_vocab(ex_p.completion)
-                rl_ids = _encode_active_vocab(rej_s)
-                if not pp_ids or not cw_ids or not rl_ids or cw_ids == rl_ids:
-                    continue
-                with peft_model.disable_adapter(), torch.no_grad():
-                    out_sp, z_sp = _extract_last_layer_pre_norm(
-                        backbone, input_ids=torch.tensor([pp_ids], dtype=torch.long, device=cfg.device), use_cache=True
-                    )
-                    pkv_sp = out_sp.past_key_values
-                    for _ in range(codi_k):
-                        zn = backbone.norm(z_sp.unsqueeze(1))
-                        out_sp, z_sp = _extract_last_layer_pre_norm(
-                            backbone, inputs_embeds=zn, past_key_values=pkv_sp, use_cache=True
-                        )
-                        pkv_sp = out_sp.past_key_values
-                _, nll_w = _score_seq(pkv_sp, z_sp, cw_ids)
-                _, nll_l = _score_seq(pkv_sp, z_sp, rl_ids)
-
-                # Divergent-Span SimPO: mask contrastive margin strictly to tokens that DIFFER
-                # between y_w and y_l so shared XML tags and EOS (<|im_end|>) are NEVER displaced!
-                # Clamp start indices so strict-prefix pairs never yield an empty slice (mean() -> NaN).
-                pref_len = 0
-                min_len = min(len(cw_ids), len(rl_ids))
-                while pref_len < min_len and cw_ids[pref_len] == rl_ids[pref_len]:
-                    pref_len += 1
-                suff_len = 0
-                while suff_len < (min_len - pref_len) and cw_ids[len(cw_ids) - 1 - suff_len] == rl_ids[len(rl_ids) - 1 - suff_len]:
-                    suff_len += 1
-                w_start = min(pref_len, len(cw_ids) - 1)
-                l_start = min(pref_len, len(rl_ids) - 1)
-                w_end = max(w_start + 1, len(cw_ids) - suff_len)
-                l_end = max(l_start + 1, len(rl_ids) - suff_len)
-                # Surgical function-boundary cap for cross-tool pairs: if divergence begins inside
-                # `<function=...>`, cap the span at the closing `>` so shared parameters are NEVER penalized!
-                pref_txt = tokenizer.decode(cw_ids[:pref_len], skip_special_tokens=False)
-                if "<function=" in pref_txt and ">" not in pref_txt.split("<function=", 1)[-1]:
-                    for j in range(w_start, w_end):
-                        pj = tokenizer.decode([cw_ids[j]], skip_special_tokens=False)
-                        if ">" in pj:
-                            w_end = max(w_start + 1, j if pj.strip() == ">" else j + 1)
-                            break
-                    for j in range(l_start, l_end):
-                        pj = tokenizer.decode([rl_ids[j]], skip_special_tokens=False)
-                        if ">" in pj:
-                            l_end = max(l_start + 1, j if pj.strip() == ">" else j + 1)
-                            break
-                lp_w_div = -nll_w[w_start:w_end].mean()
-                lp_l_div = -nll_l[l_start:l_end].mean()
-
-                margin_sp = beta_sp * (lp_w_div - lp_l_div) - gamma_sp
-                if bool(getattr(cfg, "slot_balanced_loss", False)):
-                    sft_anchor, _, _ = _compute_slot_balanced_loss(nll_w, cw_ids, ex_p.kind != "prose")
-                elif bool(getattr(cfg, "soft_value_focus", False)):
-                    sft_anchor, _ = _compute_soft_value_loss(nll_w, cw_ids, ex_p.kind != "prose")
-                elif bool(getattr(cfg, "value_focus_loss", False)):
-                    sft_anchor = _compute_decomposed_loss(nll_w, cw_ids, ex_p.kind != "prose")
-                else:
-                    sft_anchor = nll_w.mean()
-                loss_pair = -F.logsigmoid(margin_sp) + 1.0 * sft_anchor
-                if not torch.isfinite(loss_pair):
-                    continue
-                (loss_pair / float(sp_accum)).backward()
-                sp_loss_val += float(loss_pair.detach().item()) / float(sp_accum)
-                n_valid_sp += 1
-            if n_valid_sp > 0:
-                if cfg.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
-                sp_opt.step()
-            if sp_step % 5 == 0 or sp_step == simpo_steps:
-                print(f"[train_toolpack] Mini-SimPO step {sp_step}/{simpo_steps}: loss={sp_loss_val:.4f}", flush=True)
-        print(f"[train_toolpack] Mini-SimPO finished in {time.perf_counter() - t_sp0:.1f}s", flush=True)
-
-    # Optional LoRA checkpoint save (for fast stage-2 SimPO chaining without re-running SFT)
-    save_ckpt_s = str(getattr(cfg, "save_lora_ckpt", "") or "").strip()
-    if save_ckpt_s:
-        Path(save_ckpt_s).parent.mkdir(parents=True, exist_ok=True)
-        lora_sd = {n_p: p.detach().cpu() for n_p, p in peft_model.named_parameters() if p.requires_grad}
-        torch.save(lora_sd, save_ckpt_s)
-        print(f"[train_toolpack] Saved {len(lora_sd)} LoRA tensors -> {save_ckpt_s}", flush=True)
-
-    _tp(f'resultado="ok entrenar_lora: {total_steps} steps + {simpo_steps} simpo, final_loss={step_loss:.4f}"')
+    _tp(f'resultado="ok entrenar_lora: {total_steps} steps, final_loss={step_loss:.4f}"')
 
     # ------------------------------------------------------------------
     # Phase 4: calibrar_router
@@ -2635,52 +2037,39 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             calib_ex = pos_train[: min(48, len(pos_train))]
             with torch.no_grad():
                 for cex in calib_ex:
-                    if bool(getattr(cfg, "lora_prefill", False)):
-                        if bool(getattr(cfg, "intent_first", False)):
-                            ps, ss = _split_intent_first_prompt(cex.prompt)
-                            c_prompt = (ps + ss) if ps else cex.prompt
-                        else:
-                            c_prompt = cex.prompt
-                        c_full = _encode_active_vocab(c_prompt + cex.completion)
-                        if not c_full:
-                            continue
-                        hook_active[0] = True
-                        backbone(input_ids=torch.tensor([c_full], dtype=torch.long, device=cfg.device), use_cache=False)
-                        hook_active[0] = False
-                    else:
-                        # Runtime-exact ASVD calibration: LoRA only executes on commit + completion tokens!
-                        cp_ids = _encode_active_vocab(cex.prompt)
-                        cc_ids = _encode_active_vocab(cex.completion)
-                        if not cp_ids or not cc_ids:
-                            continue
-                        hook_active[0] = False
-                        with peft_model.disable_adapter():
-                            out_p, z_c = _extract_last_layer_pre_norm(
-                                backbone,
-                                input_ids=torch.tensor([cp_ids], dtype=torch.long, device=cfg.device),
-                                use_cache=True,
-                            )
-                            pkv_c = out_p.past_key_values
-                            for _ in range(codi_k):
-                                zn = backbone.norm(z_c.unsqueeze(1))
-                                out_p, z_c = _extract_last_layer_pre_norm(
-                                    backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
-                                )
-                                pkv_c = out_p.past_key_values
-                        hook_active[0] = True
-                        for _ in range(max(1, cfg.commit_steps)):
+                    # Runtime-exact ASVD calibration: LoRA only executes on commit + completion tokens!
+                    cp_ids = _encode_active_vocab(cex.prompt)
+                    cc_ids = _encode_active_vocab(cex.completion)
+                    if not cp_ids or not cc_ids:
+                        continue
+                    hook_active[0] = False
+                    with peft_model.disable_adapter():
+                        out_p, z_c = _extract_last_layer_pre_norm(
+                            backbone,
+                            input_ids=torch.tensor([cp_ids], dtype=torch.long, device=cfg.device),
+                            use_cache=True,
+                        )
+                        pkv_c = out_p.past_key_values
+                        for _ in range(codi_k):
                             zn = backbone.norm(z_c.unsqueeze(1))
-                            out_cm, z_c = _extract_last_layer_pre_norm(
+                            out_p, z_c = _extract_last_layer_pre_norm(
                                 backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
                             )
-                            pkv_c = out_cm.past_key_values
-                        if len(cc_ids) > 1:
-                            backbone(
-                                input_ids=torch.tensor([cc_ids[:-1]], dtype=torch.long, device=cfg.device),
-                                past_key_values=pkv_c,
-                                use_cache=True,
-                            )
-                        hook_active[0] = False
+                            pkv_c = out_p.past_key_values
+                    hook_active[0] = True
+                    for _ in range(max(1, cfg.commit_steps)):
+                        zn = backbone.norm(z_c.unsqueeze(1))
+                        out_cm, z_c = _extract_last_layer_pre_norm(
+                            backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
+                        )
+                        pkv_c = out_cm.past_key_values
+                    if len(cc_ids) > 1:
+                        backbone(
+                            input_ids=torch.tensor([cc_ids[:-1]], dtype=torch.long, device=cfg.device),
+                            past_key_values=pkv_c,
+                            use_cache=True,
+                        )
+                    hook_active[0] = False
         finally:
             for hk in hooks:
                 hk.remove()

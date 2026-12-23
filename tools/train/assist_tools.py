@@ -221,13 +221,21 @@ def suggest_cdnv_fix(
     tools_schema: list[dict[str, Any]],
     *,
     force_action: str = "",
+    pair_metrics: dict[str, Any] | None = None,
+    cdnv_summary: dict[str, Any] | None = None,
     api_base: str = "",
     model: str = "",
     api_key: str = "",
 ) -> dict[str, Any]:
-    """Suggest a fix (merge | group_parent | rewrite_descriptions) for a colliding CDNV pair."""
+    """Suggest a fix (merge | group_parent | rewrite_descriptions | no_action) for a colliding CDNV pair."""
     ba = branch_a.strip()
     bb = branch_b.strip()
+    pm = pair_metrics or {}
+    csum = cdnv_summary or {}
+    diag_kind = str(pm.get("diagnosis") or "").strip()
+    pair_loo = pm.get("pair_loo_accuracy")
+    cdnv_mm = pm.get("cdnv_multimodal")
+    rho_codi = pm.get("codi_contraction_rho")
     key = api_key or os.environ.get("CODI_TEACHER_API_KEY") or ""
     branches = (tree_spec or {}).get("branches") or {}
     tools_a = (branches.get(ba) or {}).get("tools") or []
@@ -253,6 +261,19 @@ def suggest_cdnv_fix(
             "reason": f"Descripciones diferenciadas explícitamente entre '{ba}' y '{bb}' para reducir CDNV ({cdnv_val:.3f}).",
             "parent_name": "",
             "rewritten_descriptions": rew_heur,
+            "source": "heuristic",
+        }
+    elif diag_kind == "multimodal_ok":
+        loo_str = f"{float(pair_loo) * 100:.1f}%" if pair_loo is not None else ">=98.5%"
+        mm_str = f"{float(cdnv_mm):.4f}" if cdnv_mm is not None else "<high"
+        heur = {
+            "action": "no_action",
+            "reason": (
+                f"'{ba}' y '{bb}' son multimodales pero cleanly separables por CODIRT03 "
+                f"(LOO={loo_str}, CDNV_mm={mm_str}). No hace falta fusionarlas ni agruparlas."
+            ),
+            "parent_name": "",
+            "rewritten_descriptions": {},
             "source": "heuristic",
         }
     elif ba in ("prosa", "prose", "escalate") or bb in ("prosa", "prose", "escalate"):
@@ -315,17 +336,45 @@ def suggest_cdnv_fix(
                 "5. Choose 'rewrite_descriptions' when branches must stay separate but generic/overlapping wording "
                 "causes synthetic corpus prompts to collide. Provide sharp, mutually exclusive Spanish descriptions "
                 "for every tool in the colliding domain branch(es) (never rewrite 'escalate').\n"
+                "6. If CDNV v2 reports diagnosis='multimodal_ok' (high pair_loo_accuracy >= 98.5% with CODIRT03 M=6 and low cdnv_multimodal), "
+                "DO NOT suggest 'merge' or 'group_parent' — return action='no_action' explaining that CODIRT03 already separates the multimodal lobes cleanly.\n"
                 "Return ONLY a valid JSON object with exact keys: "
-                '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
+                '"action" ("merge" | "group_parent" | "rewrite_descriptions" | "no_action"), '
                 '"reason" (concise Spanish explanation grounded in the real tree), '
                 '"parent_name" (short snake_case if group_parent else ""), '
                 '"rewritten_descriptions" ({tool_name: "sharper description", ...} if rewrite_descriptions else {}).'
             )
+            pair_ctx: dict[str, Any] = {
+                "branch_a": ba,
+                "branch_b": bb,
+                "cdnv_dir": round(cdnv_val, 4),
+                "severity": "high" if cdnv_val >= 0.15 else "warn",
+            }
+            if diag_kind:
+                pair_ctx["diagnosis"] = diag_kind
+            if cdnv_mm is not None:
+                pair_ctx["cdnv_multimodal"] = round(float(cdnv_mm), 4)
+            if pair_loo is not None:
+                pair_ctx["pair_loo_accuracy"] = round(float(pair_loo), 4)
+            if rho_codi is not None:
+                pair_ctx["codi_contraction_rho"] = round(float(rho_codi), 4)
+            cdnv_v2_ctx = {
+                k: csum[k]
+                for k in (
+                    "loo_codirt03_accuracy",
+                    "effective_dim",
+                    "capacity_ratio",
+                    "capacity_status",
+                    "mean_codi_contraction_rho",
+                )
+                if k in csum and csum[k] is not None
+            }
             if force_action == "rewrite_descriptions":
                 user_msg = json.dumps(
                     {
                         "task": "FORCE action='rewrite_descriptions'. Rewrite EVERY domain tool description in Branch A and/or Branch B (excluding 'escalate') so vocabulary and domain cues are maximally distinct.",
-                        "pair": {"branch_a": ba, "branch_b": bb, "cdnv_dir": round(cdnv_val, 4)},
+                        "pair": pair_ctx,
+                        "cdnv_v2_summary": cdnv_v2_ctx,
                         "current_descriptions": desc_map,
                         "tree_overview": tree_overview,
                     },
@@ -334,7 +383,8 @@ def suggest_cdnv_fix(
             else:
                 user_msg = json.dumps(
                     {
-                        "pair": {"branch_a": ba, "branch_b": bb, "cdnv_dir": round(cdnv_val, 4), "severity": "high" if cdnv_val >= 0.15 else "warn"},
+                        "pair": pair_ctx,
+                        "cdnv_v2_summary": cdnv_v2_ctx,
                         "branch_a_tools": tools_a,
                         "branch_b_tools": tools_b,
                         "current_descriptions": desc_map,
@@ -352,6 +402,9 @@ def suggest_cdnv_fix(
                 timeout=35,
             )
             # Hard guard even if Teacher ignores prompt rule
+            if diag_kind == "multimodal_ok" and force_action != "rewrite_descriptions" and parsed_fix.get("action") in ("merge", "group_parent"):
+                parsed_fix["action"] = "no_action"
+                parsed_fix["parent_name"] = ""
             if (ba in ("escalate", "prose", "prosa") or bb in ("escalate", "prose", "prosa")) and parsed_fix.get("action") in ("merge", "group_parent"):
                 parsed_fix["action"] = "rewrite_descriptions"
                 parsed_fix["parent_name"] = ""
@@ -496,6 +549,12 @@ def diagnose_eval_report(
     cur_lr = str(cur_params.get("lr") or "3e-4")
 
     worst_cdnv = (cdnv.get("worst_pairs") or [])[:5]
+    intra_collisions = [
+        r for r in (cdnv.get("intra_branch_collisions") or []) if r.get("severity") in ("warn", "high")
+    ][:10]
+    intra_by_branch: dict[str, list[dict[str, Any]]] = {}
+    for ic in intra_collisions:
+        intra_by_branch.setdefault(str(ic.get("branch") or ""), []).append(ic)
     for b_name, bm in branches_ev.items():
         r_acc = _parse_ratio(bm.get("route"))
         f_acc = _parse_ratio(bm.get("fn_name"))
@@ -520,7 +579,15 @@ def diagnose_eval_report(
             quick_apply["per_tool"] = max(int(quick_apply.get("per_tool") or cur_per_tool), cur_per_tool + 15, 40)
         elif f_acc is not None and f_acc < 0.80:
             bn_type = "fn_name"
-            diag = f"Rutea bien ({bm.get('route')}) pero falla eligiendo la tool ({bm.get('fn_name')} = {f_acc*100:.0f}%): el LoRA de esta rama está sub-entrenado o tiene demasiadas tools parecidas."
+            b_intra = intra_by_branch.get(b_name) or []
+            intra_note = ""
+            if b_intra:
+                top_ic = b_intra[0]
+                intra_note = (
+                    f" Colisión intra-rama detectada por CDNV v2: "
+                    f"{top_ic.get('tool_a')} ↔ {top_ic.get('tool_b')} (CDNV={float(top_ic.get('cdnv_dir') or 0):.3f})."
+                )
+            diag = f"Rutea bien ({bm.get('route')}) pero falla eligiendo la tool ({bm.get('fn_name')} = {f_acc*100:.0f}%): el LoRA de esta rama está sub-entrenado o tiene demasiadas tools parecidas.{intra_note}"
             new_ep = max(int(cur_epochs) + 2, 5)
             new_pt = max(cur_per_tool + 20, 45)
             quick_apply["epochs"] = max(int(quick_apply.get("epochs") or 0), new_ep)
@@ -583,6 +650,7 @@ def diagnose_eval_report(
                     "eval_branches": branches_ev,
                     "cdnv_summary": cdnv.get("summary"),
                     "cdnv_worst_pairs": worst_cdnv,
+                    "cdnv_intra_branch_collisions": intra_collisions,
                     "split_counts": split.get("counts"),
                     "tree_branches": {
                         k: {"parent": v.get("parent", ""), "n_tools": len(v.get("tools") or [])}

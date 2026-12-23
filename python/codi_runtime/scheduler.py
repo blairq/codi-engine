@@ -32,9 +32,10 @@ class GenerationResult:
     telemetry: list[dict[str, Any]] = field(default_factory=list)
     routed_packs: list[dict[str, Any]] = field(default_factory=list)
     router_confidence: float = 0.0
+    banach_steps_used: int | None = None
 
     def metrics_dict(self) -> dict[str, object]:
-        return {
+        d: dict[str, object] = {
             "ttft_ms": round(self.ttft_ms, 2),
             "total_ms": round(self.total_ms, 2),
             "decode_tps": round(self.decode_tps, 2),
@@ -47,6 +48,9 @@ class GenerationResult:
             ],
             "router_confidence": round(float(self.router_confidence), 4),
         }
+        if self.banach_steps_used is not None:
+            d["banach_steps_used"] = int(self.banach_steps_used)
+        return d
 
 
 @dataclass
@@ -96,6 +100,7 @@ class _ActiveSlot:
     max_batch_seen: int = 1
     routed_packs: list[dict[str, Any]] = field(default_factory=list)
     router_confidence: float = 0.0
+    banach_steps_used: int | None = None
     active_trie: Any = None
 
 
@@ -108,10 +113,12 @@ class ContinuousBatchScheduler:
         metrics: PrometheusMetrics | None = None,
         *,
         trie_max_draft: int = 6,
+        banach_tau: float = 0.70,
     ):
         self.runtime = runtime
         self.metrics = metrics or PrometheusMetrics()
         self.trie_max_draft = int(trie_max_draft)
+        self.banach_tau = float(banach_tau)
 
         self.metrics.set_model_memory(
             weights_bytes=int(runtime.info.vram_weights_bytes),
@@ -292,6 +299,7 @@ class ContinuousBatchScheduler:
             telemetry=[ev.to_dict() for ev in slot.request.telemetry_events] if slot.request.include_telemetry else [],
             routed_packs=list(slot.routed_packs),
             router_confidence=slot.router_confidence,
+            banach_steps_used=slot.banach_steps_used,
         )
         slot.request.result = res
         self.metrics.observe_e2e(total_s)
@@ -388,12 +396,29 @@ class ContinuousBatchScheduler:
                                 tok_by_slot[slot.slot_id] = self.runtime.run_codi_batch([slot.slot_id], num_steps=0)[0]
                             first_tokens = [tok_by_slot[s.slot_id] for s in admitted_slots]
                         else:
-                            self.runtime.step_codi_batch(slot_ids)
                             prose_slots: list[_ActiveSlot] = []
                             tool_slots: list[_ActiveSlot] = []
+                            k_total = int(
+                                self.runtime.codi_k_override
+                                if self.runtime.codi_k_override is not None
+                                else max(0, int(self.runtime.info.codi_k))
+                            )
+                            use_banach = float(getattr(self, "banach_tau", 0.0)) > 0.0
+                            if not use_banach:
+                                self.runtime.step_codi_batch(slot_ids)
                             for slot in admitted_slots:
                                 want_k = max(2, rcfg.max_active_packs) if float(getattr(self, "route_margin", 0.0)) > 0.0 else rcfg.max_active_packs
-                                dec = self.runtime.route_slot(slot.slot_id, max_k=want_k)
+                                if use_banach:
+                                    dec, steps_done = self.runtime.route_slot_anytime(
+                                        slot.slot_id,
+                                        max_k=want_k,
+                                        max_steps=k_total,
+                                        banach_tau=self.banach_tau,
+                                    )
+                                    slot.banach_steps_used = steps_done
+                                else:
+                                    dec = self.runtime.route_slot(slot.slot_id, max_k=want_k)
+                                    steps_done = k_total
                                 margin_thr = float(getattr(self, "route_margin", 0.0))
                                 chosen = list(dec.packs)
                                 if margin_thr > 0.0 and len(chosen) >= 2:
@@ -402,6 +427,15 @@ class ContinuousBatchScheduler:
                                         chosen = chosen[:1]
                                 pids = [p.pack_id for p in chosen]
                                 wts = [p.weight for p in chosen]
+                                # U-shaped attractor invariant:
+                                # - Prose (no packs): do NOT run remaining CODI steps.
+                                # - Tool (packs non-empty): finish remaining CODI steps so
+                                #   the toolpack always lands on the K_exec = K attractor.
+                                if use_banach and dec.packs and steps_done < k_total:
+                                    self.runtime.step_codi_batch(
+                                        [slot.slot_id],
+                                        num_steps=k_total - steps_done,
+                                    )
                                 self.runtime.set_slot_toolpacks(slot.slot_id, pids, wts)
                                 slot.routed_packs = [
                                     {"pack_id": p.pack_id, "name": p.name, "weight": p.weight}

@@ -269,6 +269,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     "router_route_layer": getattr(self.server.runtime, "router_route_layer", 0),
                     "mid_layer_routing": bool(self.server.runtime.uses_mid_layer_routing()) if hasattr(self.server.runtime, "uses_mid_layer_routing") else False,
                     "filter_state": bool(getattr(self.server, "filter_state", False)),
+                    "banach_tau": float(getattr(self.server.scheduler, "banach_tau", 0.0)),
                 },
             )
             return
@@ -927,6 +928,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Margin-adaptive top-2 routing threshold (e.g. 0.25): activates 2nd pack only when p1 - p2 < margin (default: 0.0).",
     )
+    ap.add_argument(
+        "--banach-tau",
+        type=float,
+        default=0.70,
+        help="Anytime Adaptive Banach Halting confidence threshold (default: 0.70; 0.0 disables).",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -961,7 +968,11 @@ def main(argv: list[str] | None = None) -> int:
         rcfg.disable_prose = True
         runtime.set_router_config(rcfg)
     metrics = PrometheusMetrics()
-    scheduler = ContinuousBatchScheduler(runtime, metrics)
+    scheduler = ContinuousBatchScheduler(
+        runtime,
+        metrics,
+        banach_tau=float(getattr(args, "banach_tau", 0.70)),
+    )
     scheduler.route_margin = float(getattr(args, "route_margin", 0.0) or 0.0)
     scheduler.start()
 

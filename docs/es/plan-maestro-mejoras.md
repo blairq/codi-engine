@@ -20,19 +20,19 @@
 | Ítem | Estado | Qué resuelve / Impacto |
 |---|---|---|
 | Generación teacher LLM + `--offline-template`, multi-idioma (`es/en/pt`), `missing_param`, `escalate`, `prose`, `state_keys` | ✅ Implementado | Base funcional actual |
-| **1A. Grilla obligatoria de bordes, rangos, booleanos y parámetros opcionales** del `tools_schema.json` | 📋 Bloque 3 | Ataca el **`40 %`** de los errores totales (valores con `0` ejemplos en train) |
-| **1B. Pares contrastivos de *grounding* contra `Estado`** (clonar ejemplo válido y borrar la entidad pedida del `Estado` → abstención) | 📋 Bloque 3 | Enseña a verificar que la entidad exista en `Estado` en vez de alucinar |
-| **1C. Variación de orden y cantidad de distractores en listas de `Estado`** desde la generación | 📋 Bloque 3 | Elimina el sesgo posicional `Estado[0]` de raíz |
-| **1D. Alerta temprana de saturación de grupo escalada por espacio latente $D$** (antes de generar corpus!) | 📋 Bloque 3 | Lee $D$ del modelo elegido (`2B/4B/9B`), cuenta tools + complejidad de parámetros por grupo y **avisa en CLI y Studio antes de gastar API** si querés meter demasiadas tools en una sola capa (ej. `>14–16` en `4B` $D=2560$, `>24–28` en `9B` $D=4096$), sugiriendo dividir el grupo |
+| **1A. Grilla obligatoria de bordes, rangos, booleanos y parámetros opcionales** del `tools_schema.json` | ✅ Implementado (`gen_corpus.py`) | Ataca el **`40 %`** de los errores totales (valores con `0` ejemplos en train) |
+| **1B. Pares contrastivos de *grounding* contra `Estado`** (clonar ejemplo válido y borrar la entidad pedida del `Estado` → abstención) | ✅ Implementado (`gen_corpus.py`) | Enseña a verificar que la entidad exista en `Estado` en vez de alucinar |
+| **1C. Variación de orden y cantidad de distractores en listas de `Estado`** desde la generación | ✅ Implementado (`gen_corpus.py`) | Elimina el sesgo posicional `Estado[0]` de raíz |
+| **1D. Alerta temprana de saturación de grupo escalada por espacio latente $D$** (antes de generar corpus!) | ✅ Implementado (`gen_corpus.py` + Studio) | Lee $D$ del modelo elegido (`2B/4B/9B`), cuenta tools + complejidad de parámetros por grupo y **avisa en CLI y Studio antes de gastar API** si querés meter demasiadas tools en una sola capa (ej. `>14–16` en `4B` $D=2560$, `>24–28` en `9B` $D=4096$), sugiriendo dividir el grupo |
 | **1E. Mini-Encoder acoplado ($T_M, \mathbb{R}^{D_M}$) para filtro online y cobertura activa** mientras el teacher genera | 🔮 Bloque 4 | Rechaza colisiones en tiempo real y evita paráfrasis redundantes (`~50×` más rápido que el modelo grande) |
 
 ### Etapa 2 — Auditoría y Diseño del Árbol (`CDNV` en `corpus_tools.py` + `assist_tools.py` + `CODI Studio`)
 | Ítem | Estado | Qué resuelve / Impacto |
 |---|---|---|
 | CDNV direccional unimodal + `cdnv_clean` + `cdnv-fix` + re-ejecución incremental (`--only-branches`) | ✅ Implementado | Base funcional actual |
-| **2A. CDNV Multimodal (`M=6`) + `LOO-CODIRT03` real (`< 0.5 s` CPU)** | 📋 Bloque 3 | Mide la separabilidad real que ve `CODIRT03` y elimina falsas alarmas unimodales |
-| **2B. CDNV de Trayectoria CODI ($\rho_{ab} = \mathrm{CDNV}_{k=4}/\mathrm{CDNV}_{k=0}$)** | 📋 Bloque 3 | Separa colisiones que CODI resuelve solo vs colisiones semánticas irreducibles |
-| **2C. CDNV Intra-Rama + Capacidad $D_{\text{eff}}$ (invariante `2B / 4B / 9B`)** | 📋 Bloque 3 | Detecta choques *dentro* de una capa y estima cuántas tools caben según el tamaño del modelo |
+| **2A. CDNV Multimodal (`M=6`) + `LOO-CODIRT03` real (`< 0.5 s` CPU)** | ✅ Implementado (`corpus_tools.py` + Studio) | Mide la separabilidad real que ve `CODIRT03` (`99.83%` en 109 tools) y elimina falsas alarmas unimodales |
+| **2B. CDNV de Trayectoria CODI ($\rho_{ab} = \mathrm{CDNV}_{k=4}/\mathrm{CDNV}_{k=0}$)** | ✅ Implementado (`corpus_tools.py` + Studio) | Separa colisiones que CODI ya resuelve (`rho=0.599`, 45/55 pares) vs colisiones semánticas irreducibles |
+| **2C. CDNV Intra-Rama + Capacidad $D_{\text{eff}}$ (invariante `2B / 4B / 9B`)** | ✅ Implementado (`corpus_tools.py` + Studio) | Detecta choques *dentro* de una capa y estima capacidad con fórmula exacta de Gram ($D_{\text{eff}} = 33.7$ en 109 tools) |
 | **2D. Re-evaluación CDNV instantánea (`< 1 s`) en Studio con Mini-Encoder** | 🔮 Bloque 4 | Feedback en vivo al mover tools o comparar `4B` vs `9B` |
 
 ### Etapa 3 — Modelo Base `.bacodi` (`prepare_base.py`, `trainer_codi.py`, `train_codi_base_router.py`, `exporter_bacodi.py`)
@@ -47,7 +47,7 @@
 | Ítem | Estado | Qué resuelve / Impacto |
 |---|---|---|
 | **`CODIRT03` INT8 Multi-Prototype (`M=6`)** + margen adaptativo `max_k=2` (`0.25`) | ✅ Implementado (⭐ Default) | `166 KB`, `53.6 µs` C++, **`94.55%` (`1171`) / `92.83%` (`290`)**, 100 % hot-plug |
-| **4A. Parada Adaptativa de Banach (`Anytime CODIRT03`)** (`0→4` o `0→1→2→4`) | 🧪 Validado (→ Bloque 2) | **`128 L → 9.8 L` (`13.1×` menos capas, `Δ = 0.00%`)** o `20.9 L` con **0 bytes extra** |
+| **4A. Parada Adaptativa de Banach (`Anytime CODIRT03`)** (`0→4` o `0→1→2→4`) | ✅ Implementado (`engine.py`, `scheduler.py`, `codi_server`, Studio) | **`128 L → 9.8 L` (`13.1×` menos capas, `Δ = 0.00%`)** o `20.9 L` con **0 bytes extra** (`--banach-tau 0.70`) |
 | **4B. Fusión modular `[z_0, z_4]` en `CODIRT03`** | 📋 Bloque 3 | Combina señal léxica ($k=0$) y razonamiento ($k=4$) sin perder hot-plug |
 | **4C. Mini-Front (`~3 ms`) sobre la misma tabla `CODIRT03`** | 🔮 Bloque 4 | Filtra `Estado` con `state_keys` *antes* de correr el prefill grande |
 
@@ -55,20 +55,20 @@
 | Ítem | Estado | Qué resuelve / Impacto |
 |---|---|---|
 | `Exact-.bacodi QLoRA` (`cos=0.9997`) + `toolpack_std` (`L16..31`) + `K_exec=4, commit=1` + `α=2r` + `LoRA+ 6×` + `NoOOV` | ✅ Implementado | Núcleo ganador validado (`0/95` errores entre acciones) |
-| **`Exact ASVD_commit >= 0.98`** (calibrado solo en `commit + completion`) | 🧪 Validado (→ Bloque 2) | **`-49 %` a `-58 %` de tamaño (`~14 MB`) a `Δ = 0.0` pts** (11/11 corridas invicto) |
-| **`Logit-KL CODI`** ($T=2.0$, annealing coseno) | 🧪 Validado (→ Bloque 2) | Replicado 2×: **`+4.2` `FnName` / `+2.1` `FnExact`** y baja el rango intrínseco |
-| **`State-Set Permutation Equivariance`** (`--permute-state-lists`) | 🧪 Validado (→ Bloque 2) | **`+10.5` pts global (`+19.0` Rama A)** a costo `0 s` |
-| **Simetría BPE en `<function=`** + `minority_floor = 1.0` + `Entropy-Focus` (`cap = 0`) | 🧪 Arreglado (→ Bloque 1) | Corrige asimetría `20×` en `=` vs `=x`; falta 1 corrida limpia de 12 min |
-| **5A. Limpieza de flags descartados + exposición limpia en `CODI Studio`** (con tooltips `?`) | 📋 Bloque 2 | Deja el código y la UI prolijos antes de mergear a `master` |
-| **5B. Paralelismo Multi-GPU (`--devices 0,1`)** en `train-tree` | 📋 Bloque 2 | `2×` velocidad en máquinas multi-GPU |
+| **`Exact ASVD_commit >= 0.98`** (calibrado solo en `commit + completion`) | ✅ Implementado (`train_toolpack.py`, `codi_train.py`, Studio) | **`-49 %` a `-58 %` de tamaño (`~14 MB`) a `Δ = 0.0` pts** (11/11 corridas invicto) |
+| **`Logit-KL CODI`** ($T=2.0$, annealing coseno) | ✅ Implementado (`train_toolpack.py`, `codi_train.py`, Studio) | Replicado 2×: **`+4.2` `FnName` / `+2.1` `FnExact`** y baja el rango intrínseco |
+| **`State-Set Permutation Equivariance`** (`--permute-state-lists`) | ✅ Implementado (`train_toolpack.py`, `codi_train.py`, Studio) | **`+10.5` pts global (`+19.0` Rama A)** a costo `0 s` |
+| **Simetría BPE en `<function=`** + `minority_floor = 1.0` + `Entropy-Focus` (`cap = 0`) | ✅ Validado (Bloque 1: `fp_abs 20 → 2`, `FnName +17.9`!) | Corrige asimetría `20×` en `=` vs `=x` |
+| **5A. Limpieza de flags descartados + exposición limpia en `CODI Studio`** (con tooltips `?`) | ✅ Implementado (`-457` líneas netas!) | Código y UI prolijos con 100 % cobertura de tooltips `?` |
+| **5B. Paralelismo Multi-GPU (`--devices 0,1`)** en `train-tree` | ✅ Implementado (`codi_train.py` + Studio) | `2×` velocidad en máquinas multi-GPU |
 | **5C. `Readout Residual Adapter` por `.toolpack` antes de `lm_head` (`320 KB`, `0.01 ms`)** | 📋 Bloque 4 | Afina logits de tool calling sin distorsionar GDN/KV; 100 % hot-plug |
 
 ### Etapa 6 — Motor de Inferencia y Decode (`codi_runtime`, C++/CUDA, `codi_server`)
 | Ítem | Estado | Qué resuelve / Impacto |
 |---|---|---|
 | `state_keys` declarativos + **Absorción `verify_tokens` del Trie en CUDA Graph** | ✅ Implementado | `-5.8×` prompt y **`-56 %` llamadas de decode** (`Δ = 0.000` bit-exacto) |
-| **6A. `NoOOV` subword BPE nativo en `CodiRuntime.encode()`** | 📋 Bloque 2 | Lleva el `+7.1` pts OOV al motor productivo con costo `0` |
-| **6B. `Anytime Banach CODIRT03` en `CodiRuntime` / `codi_server`** | 📋 Bloque 2 | Activa el `13.1×` menos capas en producción |
+| **6A. `NoOOV` subword BPE nativo en `CodiRuntime.encode()`** | ✅ Implementado (`engine.py` + `test_runtime_v2.py`) | Lleva el `+7.1` pts OOV al motor productivo con costo `0` |
+| **6B. `Anytime Banach CODIRT03` en `CodiRuntime` / `codi_server`** | ✅ Implementado (`engine.py`, `scheduler.py`, `server.py`) | Activa la parada temprana de Banach (`--banach-tau 0.70`) preservando el atractor `K=4` en `.toolpack` |
 | **6C. Chequeo de entropía en primer token de valor bajo Trie** | 📋 Bloque 3 | Evita forzar alucinación cuando falta un dato |
 | **6D. Mini-Draft EAGLE (`1` capa en $\mathbb{R}^D$) sobre `verify_tokens`** | 🔮 Bloque 4 | `2–3×` más velocidad en valores y prosa, salida bit-exacta |
 

@@ -502,6 +502,7 @@ class CodiRuntime:
         self.prefix_text: str = ""
         self.trie: ToolSpecTrie | None = None
         self.info = CodiModelInfo()
+        self._active_vocab: set[int] | None = None
 
         # Tool Tree hot-plug state
         self._tp_lock = threading.RLock()
@@ -535,6 +536,7 @@ class CodiRuntime:
             raise FileNotFoundError(f"Modelo .bacodi no encontrado: {model_path!r}")
 
         self._load_native(backend=backend, lib_path=Path(lib_path) if lib_path else None)
+        self._load_active_vocab()
         self._load_prefix_text()
         self.tokenizer = _load_tokenizer(tokenizer, self.model_path)
         self.eos_ids = set(self.tokenizer.eos_ids)
@@ -914,6 +916,25 @@ class CodiRuntime:
             ]
             L.codi_engine_step_codi_mid_route.restype = ctypes.c_int
 
+    def _load_active_vocab(self) -> None:
+        if self.mock or not self.model_path or not self.model_path.is_file():
+            self._active_vocab = None
+            return
+        try:
+            from codi_dev.format_io import BacodiFile  # type: ignore
+
+            with BacodiFile(self.model_path, verify_sha256=False) as bf:
+                if bf.vocab is not None and getattr(bf.vocab, "act_to_orig", None) is not None:
+                    self._active_vocab = set(int(x) for x in bf.vocab.act_to_orig.tolist())
+                    return
+        except Exception:
+            pass
+        self._active_vocab = None
+
+    @property
+    def active_vocab(self) -> set[int] | None:
+        return self._active_vocab
+
     def _load_prefix_text(self) -> None:
         if not self.model_path:
             return
@@ -1011,8 +1032,36 @@ class CodiRuntime:
         parts.append(asst_suffix)
         return "".join(parts), False
 
-    def encode(self, text: str) -> list[int]:
-        return self.tokenizer.encode(text, add_special_tokens=False)
+    def encode(self, text: str, oov_fallback: bool = True) -> list[int]:
+        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        vocab = self._active_vocab
+        if not oov_fallback or not vocab or all(tid in vocab for tid in ids):
+            return ids
+        out: list[int] = []
+        for tid in ids:
+            if tid in vocab:
+                out.append(tid)
+                continue
+            piece = self.tokenizer.decode([tid], skip_special_tokens=False)
+            if not piece:
+                out.append(tid)
+                continue
+            if piece.startswith(" ") and len(piece) > 1:
+                sub = (
+                    self.tokenizer.encode(" ", add_special_tokens=False)
+                    + self.tokenizer.encode(piece[1:], add_special_tokens=False)
+                )
+                if sub and all(s in vocab for s in sub):
+                    out.extend(sub)
+                    continue
+            char_ids: list[int] = []
+            for ch in piece:
+                char_ids.extend(self.tokenizer.encode(ch, add_special_tokens=False))
+            if char_ids:
+                out.extend(char_ids)
+            else:
+                out.append(tid)
+        return out
 
     def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
         return self.tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
@@ -1860,6 +1909,52 @@ class CodiRuntime:
             confidence=float(top_conf.value) if n_sel > 0 else float(prose_sc.value),
             prose_score=float(prose_sc.value),
         )
+
+    def route_slot_anytime(
+        self,
+        slot_id: int,
+        *,
+        max_k: int | None = None,
+        max_steps: int | None = None,
+        banach_tau: float = 0.70,
+    ) -> tuple[RouteDecision, int]:
+        """Anytime Adaptive Banach Halting over CODI latent steps.
+
+        Evaluates the router at s = 0 (zero CODI layers executed) and halts
+        immediately if prose_score >= banach_tau (when prose) or
+        confidence >= banach_tau (when tool). Otherwise steps 1 CODI step at a
+        time up to k_total, halting as soon as confidence reaches banach_tau.
+        Returns `(decision, steps_executed)`.
+        """
+        if max_steps is not None:
+            k_total = max(0, int(max_steps))
+        else:
+            default_k = self.codi_k_override if self.codi_k_override is not None else int(self.info.codi_k)
+            k_total = max(0, int(default_k))
+
+        tau = float(banach_tau)
+        if tau <= 0.0 or k_total == 0:
+            if k_total > 0:
+                self.step_codi_batch([slot_id], num_steps=k_total)
+            dec = self.route_slot(slot_id, max_k=max_k)
+            return dec, k_total
+
+        def _should_halt(d: RouteDecision) -> bool:
+            if not d.packs:
+                return float(d.prose_score) >= tau
+            return float(d.confidence) >= tau
+
+        dec = self.route_slot(slot_id, max_k=max_k)
+        if _should_halt(dec):
+            return dec, 0
+
+        for s in range(1, k_total + 1):
+            self.step_codi_batch([slot_id], num_steps=1)
+            dec = self.route_slot(slot_id, max_k=max_k)
+            if _should_halt(dec) or s == k_total:
+                return dec, s
+
+        return dec, k_total
 
     def set_slot_toolpacks(self, slot_id: int, pack_ids: list[int], weights: list[float]) -> None:
         if not self.has_toolpacks:

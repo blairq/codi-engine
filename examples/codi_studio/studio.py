@@ -458,6 +458,9 @@ class ManagedTestServer:
             cmd.append("--no-prose")
         if bool(cfg.get("filter_state", False)):
             cmd.append("--filter-state")
+        banach_tau = float(cfg.get("banach_tau") or 0.0)
+        if banach_tau > 0.0 and not use_mock:
+            cmd.extend(["--banach-tau", str(banach_tau)])
 
         if not use_mock:
             stop_local_vllm_teacher(log_fn=lambda m: self._logs.append(m))
@@ -465,7 +468,7 @@ class ManagedTestServer:
         with self._lock:
             if use_mock:
                 self._logs.clear()
-            self._logs.append(f"[studio] Launching codi-server on port {port} (mock={use_mock}, no_prose={no_prose})")
+            self._logs.append(f"[studio] Launching codi-server on port {port} (mock={use_mock}, no_prose={no_prose}, banach_tau={banach_tau})")
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(REPO_ROOT),
@@ -482,6 +485,7 @@ class ManagedTestServer:
                 "api_key": api_key,
                 "mock": use_mock,
                 "no_prose": no_prose,
+                "banach_tau": banach_tau,
                 "model": "" if use_mock else model_path,
                 "toolpacks_dir": toolpacks_dir,
                 "router": router_path,
@@ -533,6 +537,7 @@ class ManagedTestServer:
             "url": f"http://127.0.0.1:{port}/",
             "mock": cfg.get("mock", False),
             "no_prose": cfg.get("no_prose", False),
+            "banach_tau": cfg.get("banach_tau", 0.0),
             "api_key": cfg.get("api_key", "codi-dev-key"),
             "model": cfg.get("model", ""),
             "toolpacks_dir": cfg.get("toolpacks_dir", ""),
@@ -919,6 +924,37 @@ class StudioApp:
         shared = sorted((self.root_workdir / "base").glob("*.bacodi"))
         return str(shared[0]) if shared else ""
 
+    def compute_capacity_audit(self, active_bacodi: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
+        tree_spec_path = self.workdir / "specs" / "tree_spec.json"
+        if not tools_schema:
+            return None
+        hidden_size = 2560
+        if active_bacodi and active_bacodi.get("hidden_size"):
+            try:
+                hidden_size = int(active_bacodi["hidden_size"])
+            except Exception:
+                hidden_size = 2560
+        else:
+            bp = self.active_bacodi_path()
+            if bp:
+                info = safe_inspect_bacodi(Path(bp), verify_sha256=False)
+                if info.get("hidden_size"):
+                    try:
+                        hidden_size = int(info["hidden_size"])
+                    except Exception:
+                        hidden_size = 2560
+        try:
+            from tools.train.gen_corpus import audit_group_capacity
+
+            return audit_group_capacity(
+                tools_schema,
+                tree_spec_path=tree_spec_path if tree_spec_path.is_file() else None,
+                model_hidden_size=hidden_size,
+            )
+        except Exception:
+            return None
+
     def get_workspace_snapshot(self) -> dict[str, Any]:
         self._ensure_dirs()
         st = self.load_state()
@@ -951,6 +987,7 @@ class StudioApp:
         split_summary = self._read_json(self.workdir / "split" / "split_summary.json")
         raw_train_n = self._count_jsonl(self.workdir / "raw" / "train.jsonl")
         raw_eval_n = self._count_jsonl(self.workdir / "raw" / "eval.jsonl")
+        capacity_audit = self.compute_capacity_audit(active_bacodi=active_bacodi)
 
         # CDNV
         cdnv_report = self._read_json(self.workdir / "cdnv_report.json")
@@ -1022,6 +1059,7 @@ class StudioApp:
                 "raw_train_count": raw_train_n,
                 "raw_eval_count": raw_eval_n,
                 "split_summary": split_summary,
+                "capacity_audit": capacity_audit,
             },
             "cdnv": cdnv_report,
             "toolpacks": toolpacks,
@@ -1239,6 +1277,11 @@ class StudioApp:
         missing_param_fn = str(params.get("missing_param_fn") or "ask_clarification").strip()
         escalate_fn = str(params.get("escalate_fn") or "escalate").strip()
         missing_max_ratio = float(params.get("missing_param_max_ratio") or 0.15)
+        grounding_missing_ratio = float(
+            params.get("grounding_missing_ratio")
+            if params.get("grounding_missing_ratio") is not None
+            else 0.15
+        )
         seed = int(params.get("seed") or 42)
 
         raw_train = self.workdir / "raw" / "train.jsonl"
@@ -1272,6 +1315,8 @@ class StudioApp:
             missing_param_fn,
             "--escalate-fn",
             escalate_fn,
+            "--grounding-missing-ratio",
+            str(grounding_missing_ratio),
             "--dedup-threshold",
             str(dedup_threshold),
             "--seed",
@@ -1461,6 +1506,18 @@ class StudioApp:
         route_layer = int(params.get("route_layer") or 31)
         cmd.extend(["--route-layer", str(route_layer)])
         cmd.append("--fisher-lda" if bool(params.get("fisher_lda", True)) else "--no-fisher-lda")
+        asvd_energy = float(params.get("asvd_energy") if params.get("asvd_energy") is not None else 0.98)
+        cmd.extend(["--asvd-energy", str(asvd_energy)])
+        codi_distill_w = float(params.get("codi_distill_weight") if params.get("codi_distill_weight") is not None else 0.15)
+        cmd.extend(["--codi-distill-weight", str(codi_distill_w)])
+        if codi_distill_w > 0.0:
+            codi_distill_min = float(params.get("codi_distill_min_weight") if params.get("codi_distill_min_weight") is not None else 0.03)
+            cmd.extend(["--codi-distill-min-weight", str(codi_distill_min)])
+        cmd.append("--permute-state-lists" if bool(params.get("permute_state_lists", True)) else "--no-permute-state-lists")
+        cmd.append("--entropy-value-focus" if bool(params.get("entropy_value_focus", False)) else "--no-entropy-value-focus")
+        devices = str(params.get("devices") or "").strip()
+        if devices:
+            cmd.extend(["--devices", devices])
 
         rc = self._run_subprocess(job, cmd)
         if rc != 0 or job.cancelled:
@@ -1836,6 +1893,10 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 self._send_json(app.test_server.status())
                 return
 
+            if path == "/api/corpus/capacity-audit":
+                self._send_json({"capacity_audit": app.compute_capacity_audit()})
+                return
+
             if path == "/api/tools/sample-prompts":
                 by_tool: dict[str, list[str]] = {}
                 for cand in (
@@ -1969,13 +2030,23 @@ def make_handler(app: StudioApp, api_token: str = ""):
 
                 if path == "/api/cdnv/suggest-fix":
                     body = self._read_json_body()
+                    ba = str(body.get("branch_a") or "").strip()
+                    bb = str(body.get("branch_b") or "").strip()
+                    cdnv_rep = app._read_json(app.workdir / "cdnv_report.json") or {}
+                    matched_pair: dict[str, Any] | None = None
+                    for p in (cdnv_rep.get("worst_pairs") or []):
+                        if (p.get("class_a") == ba and p.get("class_b") == bb) or (p.get("class_a") == bb and p.get("class_b") == ba):
+                            matched_pair = p
+                            break
                     res = suggest_cdnv_fix(
-                        str(body.get("branch_a") or ""),
-                        str(body.get("branch_b") or ""),
+                        ba,
+                        bb,
                         float(body.get("cdnv") or 0.0),
                         app._read_json(app.workdir / "specs" / "tree_spec.json") or {},
                         app._read_json(app.workdir / "specs" / "tools_schema.json") or [],
                         force_action=str(body.get("force_action") or "").strip(),
+                        pair_metrics=matched_pair,
+                        cdnv_summary=cdnv_rep.get("summary") or {},
                         api_base=str(body.get("api_base") or "").strip().rstrip("/"),
                         model=str(body.get("model") or "").strip(),
                         api_key=str(body.get("api_key") or "").strip(),
@@ -2141,6 +2212,7 @@ def make_handler(app: StudioApp, api_token: str = ""):
                         "router": str(body.get("router") or ""),
                         "no_prose": bool(body.get("no_prose", False)),
                         "filter_state": bool(body.get("filter_state", False)),
+                        "banach_tau": float(body.get("banach_tau") if body.get("banach_tau") is not None else 0.70),
                         "mock": bool(body.get("mock", False)),
                     }
                     if not cfg["router"]:
