@@ -1956,8 +1956,10 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                     tok_cur = int(lm_head(out_g.last_hidden_state)[:, -1, :].argmax(dim=-1).item())
                     gen_m.append(tok_cur)
                 got_str = tokenizer.decode(gen_m, skip_special_tokens=False)
-                if got_str.strip() != (ex_m.completion or "").strip() and "<function=" in got_str:
-                    simpo_pairs.append((ex_m, got_str))
+                clean_got = got_str.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
+                clean_ref = (ex_m.completion or "").replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
+                if clean_got != clean_ref and "<function=" in clean_got:
+                    simpo_pairs.append((ex_m, clean_got))
 
         n_onpolicy = len(simpo_pairs)
         # Top up with domain-agnostic intra-branch counterfactual pairs (cross-tool + same-tool value swap)
@@ -2025,6 +2027,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         for sp_step in range(1, simpo_steps + 1):
             sp_opt.zero_grad(set_to_none=True)
             sp_loss_val = 0.0
+            n_valid_sp = 0
             for _ in range(sp_accum):
                 if sp_idx >= len(simpo_pairs):
                     rng_sp.shuffle(simpo_pairs)
@@ -2034,7 +2037,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 pp_ids = _encode_active_vocab(ex_p.prompt)
                 cw_ids = _encode_active_vocab(ex_p.completion)
                 rl_ids = _encode_active_vocab(rej_s)
-                if not pp_ids or not cw_ids or not rl_ids:
+                if not pp_ids or not cw_ids or not rl_ids or cw_ids == rl_ids:
                     continue
                 with peft_model.disable_adapter(), torch.no_grad():
                     out_sp, z_sp = _extract_last_layer_pre_norm(
@@ -2052,6 +2055,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
 
                 # Divergent-Span SimPO: mask contrastive margin strictly to tokens that DIFFER
                 # between y_w and y_l so shared XML tags and EOS (<|im_end|>) are NEVER displaced!
+                # Clamp start indices so strict-prefix pairs never yield an empty slice (mean() -> NaN).
                 pref_len = 0
                 min_len = min(len(cw_ids), len(rl_ids))
                 while pref_len < min_len and cw_ids[pref_len] == rl_ids[pref_len]:
@@ -2059,10 +2063,12 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 suff_len = 0
                 while suff_len < (min_len - pref_len) and cw_ids[len(cw_ids) - 1 - suff_len] == rl_ids[len(rl_ids) - 1 - suff_len]:
                     suff_len += 1
-                w_end = max(pref_len + 1, len(cw_ids) - suff_len)
-                l_end = max(pref_len + 1, len(rl_ids) - suff_len)
-                lp_w_div = -nll_w[pref_len:w_end].mean()
-                lp_l_div = -nll_l[pref_len:l_end].mean()
+                w_start = min(pref_len, len(cw_ids) - 1)
+                l_start = min(pref_len, len(rl_ids) - 1)
+                w_end = max(w_start + 1, len(cw_ids) - suff_len)
+                l_end = max(l_start + 1, len(rl_ids) - suff_len)
+                lp_w_div = -nll_w[w_start:w_end].mean()
+                lp_l_div = -nll_l[l_start:l_end].mean()
 
                 margin_sp = beta_sp * (lp_w_div - lp_l_div) - gamma_sp
                 if bool(getattr(cfg, "soft_value_focus", False)):
@@ -2072,11 +2078,15 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 else:
                     sft_anchor = nll_w.mean()
                 loss_pair = -F.logsigmoid(margin_sp) + 0.50 * sft_anchor
+                if not torch.isfinite(loss_pair):
+                    continue
                 (loss_pair / float(sp_accum)).backward()
                 sp_loss_val += float(loss_pair.detach().item()) / float(sp_accum)
-            if cfg.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
-            sp_opt.step()
+                n_valid_sp += 1
+            if n_valid_sp > 0:
+                if cfg.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
+                sp_opt.step()
             if sp_step % 5 == 0 or sp_step == simpo_steps:
                 print(f"[train_toolpack] Mini-SimPO step {sp_step}/{simpo_steps}: loss={sp_loss_val:.4f}", flush=True)
         print(f"[train_toolpack] Mini-SimPO finished in {time.perf_counter() - t_sp0:.1f}s", flush=True)
