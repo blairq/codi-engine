@@ -57,10 +57,27 @@ for _p in (str(REPO_ROOT / "python"), str(REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from tools.train.assist_tools import (
+    apply_cdnv_fix,
+    design_tree_from_prompt,
+    diagnose_eval_report,
+    suggest_cdnv_fix,
+)
+from tools.train.spec_tools import (
+    bump_patch_version,
+    detect_hardware as _detect_hardware_shared,
+    export_specs_to_csv,
+    parse_csv_to_specs,
+    resolve_next_version as _resolve_next_version_shared,
+)
 from tools.train.tree_sync import (
     compute_tree_depth as _compute_tree_depth,
     inspect_tree_sync,
 )
+
+
+def detect_hardware(workdir: Path) -> dict[str, Any]:
+    return _detect_hardware_shared(workdir, repo_root=REPO_ROOT)
 
 
 # ---------------------------------------------------------------------------
@@ -125,318 +142,6 @@ def safe_inspect_toolpack(path: Path) -> dict[str, Any]:
             "size_mib": round(size_bytes / (1024 ** 2), 2),
             "warning": str(exc),
         }
-
-
-# ---------------------------------------------------------------------------
-# Hardware & Compiled Backends Detection
-# ---------------------------------------------------------------------------
-
-def detect_hardware(workdir: Path) -> dict[str, Any]:
-    """Detect GPUs, Apple Silicon MPS, CPU, RAM, Disk, and compiled native libs."""
-    gpus: list[dict[str, Any]] = []
-    try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,name,memory.total,memory.free,driver_version",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.strip().splitlines():
-                parts = [c.strip() for c in line.split(",")]
-                if len(parts) >= 4:
-                    total_mb = int(float(parts[2]))
-                    free_mb = int(float(parts[3]))
-                    gpus.append(
-                        {
-                            "index": int(parts[0]),
-                            "name": parts[1],
-                            "vram_total_gb": round(total_mb / 1024.0, 1),
-                            "vram_free_gb": round(free_mb / 1024.0, 1),
-                            "driver": parts[4] if len(parts) > 4 else "",
-                            "vendor": "nvidia",
-                        }
-                    )
-    except Exception:
-        pass
-
-    sys_name = platform.system()
-    machine = platform.machine().lower()
-    has_mps = sys_name == "Darwin" and machine in ("arm64", "aarch64")
-
-    # CPU model
-    cpu_cores = os.cpu_count() or 1
-    cpu_model = platform.processor() or machine
-    if sys_name == "Linux" and Path("/proc/cpuinfo").exists():
-        try:
-            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.lower().startswith("model name"):
-                    cpu_model = line.split(":", 1)[1].strip()
-                    break
-        except Exception:
-            pass
-
-    # RAM GB
-    ram_total_gb = 0.0
-    ram_avail_gb = 0.0
-    if sys_name == "Linux" and Path("/proc/meminfo").exists():
-        try:
-            mem_kv: dict[str, int] = {}
-            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    num = v.strip().split()[0]
-                    if num.isdigit():
-                        mem_kv[k.strip()] = int(num)
-            ram_total_gb = round(mem_kv.get("MemTotal", 0) / (1024.0 ** 2), 1)
-            ram_avail_gb = round(mem_kv.get("MemAvailable", mem_kv.get("MemFree", 0)) / (1024.0 ** 2), 1)
-        except Exception:
-            pass
-    elif hasattr(os, "sysconf"):
-        try:
-            pages = os.sysconf("SC_PHYS_PAGES")
-            page_sz = os.sysconf("SC_PAGE_SIZE")
-            ram_total_gb = round((pages * page_sz) / (1024.0 ** 3), 1)
-            ram_avail_gb = ram_total_gb
-        except Exception:
-            pass
-
-    # Disk free GB
-    disk_free_gb = 0.0
-    disk_total_gb = 0.0
-    try:
-        workdir.mkdir(parents=True, exist_ok=True)
-        du = shutil.disk_usage(workdir)
-        disk_free_gb = round(du.free / (1024.0 ** 3), 1)
-        disk_total_gb = round(du.total / (1024.0 ** 3), 1)
-    except Exception:
-        pass
-
-    # Native backends in repo
-    backend_candidates = {
-        "cuda": [REPO_ROOT / "build" / "libcodi.so"],
-        "cpu": [REPO_ROOT / "build-cpu" / "libcodi_cpu.so", REPO_ROOT / "build-cpu" / "libcodi_cpu_avx2.so"],
-        "vulkan": [REPO_ROOT / "build-vulkan" / "libcodi_vulkan.so", REPO_ROOT / "build" / "libcodi_vulkan.so"],
-        "metal": [REPO_ROOT / "build-metal" / "libcodi_metal.dylib"],
-    }
-    backends: dict[str, dict[str, Any]] = {}
-    for name, paths in backend_candidates.items():
-        found = next((p for p in paths if p.exists()), None)
-        backends[name] = {
-            "available": found is not None,
-            "path": str(found.relative_to(REPO_ROOT)) if found else str(paths[0].relative_to(REPO_ROOT)),
-        }
-
-    # Recommendations
-    max_vram = max((g["vram_total_gb"] for g in gpus), default=0.0)
-    if gpus:
-        device = "cuda:0"
-        engine_backend = "cuda" if backends["cuda"]["available"] else ("cpu" if backends["cpu"]["available"] else "auto")
-        if max_vram >= 22.0:
-            rec_model = "Qwen/Qwen3.5-4B"
-            rec_profile = "toolpack_std"
-            rec_r = 16
-            eta_hint = "~6-9 min / branch (24 GB+ GPU)"
-        elif max_vram >= 12.0:
-            rec_model = "Qwen/Qwen3.5-4B"
-            rec_profile = "toolpack_std"
-            rec_r = 16
-            eta_hint = "~8-12 min / branch (12-16 GB GPU)"
-        elif max_vram >= 7.5:
-            rec_model = "Qwen/Qwen3.5-2B"
-            rec_profile = "toolpack_lite"
-            rec_r = 16
-            eta_hint = "~5-8 min / branch (8 GB GPU)"
-        else:
-            rec_model = "Qwen/Qwen3.5-0.8B"
-            rec_profile = "toolpack_lite"
-            rec_r = 8
-            eta_hint = "~4-6 min / branch (< 8 GB GPU)"
-    elif has_mps:
-        device = "mps"
-        engine_backend = "metal" if backends["metal"]["available"] else "cpu"
-        rec_model = "Qwen/Qwen3.5-4B" if ram_total_gb >= 24.0 else "Qwen/Qwen3.5-2B"
-        rec_profile = "toolpack_lite"
-        rec_r = 16
-        eta_hint = "~15-25 min / branch (Apple Silicon MPS)"
-    else:
-        device = "cpu"
-        engine_backend = "cpu" if backends["cpu"]["available"] else "auto"
-        rec_model = "Qwen/Qwen3.5-0.8B" if ram_total_gb < 16.0 else "Qwen/Qwen3.5-2B"
-        rec_profile = "toolpack_lite"
-        rec_r = 8
-        eta_hint = "~30-60+ min / branch (CPU-only; GPU recommended for training)"
-
-    return {
-        "os": sys_name,
-        "arch": machine,
-        "gpus": gpus,
-        "mps": has_mps,
-        "cpu": {"cores": cpu_cores, "model": cpu_model},
-        "ram": {"total_gb": ram_total_gb, "available_gb": ram_avail_gb},
-        "disk": {"free_gb": disk_free_gb, "total_gb": disk_total_gb},
-        "backends": backends,
-        "recommended": {
-            "base_model": rec_model,
-            "profile": rec_profile,
-            "lora_r": rec_r,
-            "device": device,
-            "engine_backend": engine_backend,
-            "eta_hint": eta_hint,
-        },
-    }
-
-
-# ---------------------------------------------------------------------------
-# CSV <-> tools_schema.json + tree_spec.json conversion
-# ---------------------------------------------------------------------------
-
-
-def parse_csv_to_specs(csv_text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Parse CSV with columns:
-    [parent_branch,]branch,tool_name,tool_description,param_name,param_type,required,param_description
-    into (tools_schema, tree_spec). Supports arbitrary N-level parent_branch paths.
-    """
-    reader = csv.DictReader(io.StringIO(csv_text.strip()))
-    if not reader.fieldnames:
-        raise ValueError("Empty CSV or missing header row.")
-
-    # Normalize fieldnames
-    norm_fields = {f.strip().lower(): f for f in reader.fieldnames if f}
-    if "branch" not in norm_fields or "tool_name" not in norm_fields:
-        raise ValueError("CSV must include at least 'branch' and 'tool_name' columns.")
-
-    def _col(row: dict[str, Any], key: str) -> str:
-        orig = norm_fields.get(key)
-        return (row.get(orig) or "").strip() if orig else ""
-
-    branches: dict[str, dict[str, Any]] = {}
-    tools_by_name: dict[str, dict[str, Any]] = {}
-    tool_order: list[str] = []
-
-    for row in reader:
-        branch = _col(row, "branch")
-        parent_branch = (_col(row, "parent_branch") or _col(row, "parent")).strip().strip("/")
-        tool_name = _col(row, "tool_name")
-        if not branch or not tool_name:
-            continue
-
-        if branch not in branches:
-            branches[branch] = {
-                "parent": parent_branch,
-                "description": f"{branch} tools",
-                "tools": [],
-            }
-        elif parent_branch and not branches[branch].get("parent"):
-            branches[branch]["parent"] = parent_branch
-        if tool_name not in branches[branch]["tools"]:
-            branches[branch]["tools"].append(tool_name)
-
-        tool_desc = _col(row, "tool_description")
-        param_name = _col(row, "param_name")
-        param_type_raw = _col(row, "param_type") or "string"
-        required_raw = _col(row, "required").lower()
-        param_desc = _col(row, "param_description")
-
-        # Keep escalate out of domain tools_schema if it's the special escalation tool
-        # (it stays in tree_spec.branches["escalate"])
-        if tool_name not in tools_by_name:
-            tools_by_name[tool_name] = {
-                "type": "function",
-                "function": {
-                    "name": tool_name,
-                    "description": tool_desc or f"Execute {tool_name}.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {},
-                        "required": [],
-                    },
-                },
-            }
-            tool_order.append(tool_name)
-        elif tool_desc and tools_by_name[tool_name]["function"]["description"].startswith("Execute "):
-            tools_by_name[tool_name]["function"]["description"] = tool_desc
-
-        if param_name:
-            prop: dict[str, Any] = {}
-            if param_type_raw.lower().startswith("enum:"):
-                vals = [v.strip() for v in param_type_raw.split(":", 1)[1].split("|") if v.strip()]
-                prop["type"] = "string"
-                if vals:
-                    prop["enum"] = vals
-            else:
-                pt = param_type_raw.lower()
-                if pt not in ("string", "integer", "number", "boolean", "array", "object"):
-                    pt = "string"
-                prop["type"] = pt
-            if param_desc:
-                prop["description"] = param_desc
-
-            params = tools_by_name[tool_name]["function"]["parameters"]
-            params["properties"][param_name] = prop
-            if required_raw in ("true", "1", "yes", "y", "si", "sí") and param_name not in params["required"]:
-                params["required"].append(param_name)
-
-    # Filter out 'escalate' from tools_schema so gen_corpus generates escalation via --escalate-fn
-    tools_schema = [
-        tools_by_name[name]
-        for name in tool_order
-        if name != "escalate"
-    ]
-    tree_spec = {"branches": branches}
-    return tools_schema, tree_spec
-
-
-def export_specs_to_csv(tools_schema: list[dict[str, Any]], tree_spec: dict[str, Any]) -> str:
-    """Serialize tools_schema + tree_spec to CSV."""
-    tool_to_branch: dict[str, str] = {}
-    branches = (tree_spec or {}).get("branches") or {}
-    for b_name, b_meta in branches.items():
-        for t_name in (b_meta.get("tools") or []):
-            tool_to_branch[t_name] = b_name
-
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(
-        ["parent_branch", "branch", "tool_name", "tool_description", "param_name", "param_type", "required", "param_description"]
-    )
-
-    seen_tools: set[str] = set()
-    for item in tools_schema or []:
-        fn = item.get("function") or item
-        t_name = str(fn.get("name") or "").strip()
-        if not t_name:
-            continue
-        seen_tools.add(t_name)
-        b_name = tool_to_branch.get(t_name, "default")
-        p_branch = str((branches.get(b_name) or {}).get("parent") or "").strip()
-        t_desc = str(fn.get("description") or "")
-        params = fn.get("parameters") or {}
-        props = params.get("properties") or {}
-        req_set = set(params.get("required") or [])
-        if not props:
-            writer.writerow([p_branch, b_name, t_name, t_desc, "", "", "", ""])
-        else:
-            for p_name, p_meta in props.items():
-                p_type = str(p_meta.get("type") or "string")
-                if p_meta.get("enum"):
-                    p_type = "enum:" + "|".join(str(x) for x in p_meta["enum"])
-                p_req = "true" if p_name in req_set else "false"
-                p_desc = str(p_meta.get("description") or "")
-                writer.writerow([p_branch, b_name, t_name, t_desc, p_name, p_type, p_req, p_desc])
-
-    # Include escalate or any branch-only tools
-    for b_name, b_meta in branches.items():
-        p_branch = str((b_meta or {}).get("parent") or "").strip()
-        for t_name in (b_meta.get("tools") or []):
-            if t_name not in seen_tools:
-                writer.writerow([p_branch, b_name, t_name, b_meta.get("description") or "", "reason", "string", "true", "Reason for escalation."])
-
-    return buf.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -1777,49 +1482,8 @@ class StudioApp:
         report = self._read_json(out_json) or {}
         job.finish(rc, {"eval_report": report})
 
-    @staticmethod
-    def _bump_patch_version(ver: str) -> str:
-        m = re.match(r"^(v?)(\d+)\.(\d+)\.(\d+)(.*)$", (ver or "").strip())
-        if not m:
-            return "v1.0.1"
-        prefix, maj, min_, pat, suffix = m.groups()
-        return f"{prefix or 'v'}{maj}.{min_}.{int(pat) + 1}{suffix}"
-
     def _resolve_next_version(self, requested: str, repo_id: str, token: str = "") -> str:
-        """Fetch existing remote codi-manifest.json (if any) and auto-bump version if already released."""
-        rel_dir = self.workdir / "release"
-        rel_dir.mkdir(parents=True, exist_ok=True)
-        local_mf_path = rel_dir / "codi-manifest.json"
-
-        # Pull remote codi-manifest.json when local copy is missing or belongs to another repo
-        local_mf = self._read_json(local_mf_path) or {}
-        if repo_id and "/" in repo_id and (not local_mf or local_mf.get("repo_id") != repo_id):
-            try:
-                from huggingface_hub import hf_hub_download  # type: ignore
-
-                dl = hf_hub_download(
-                    repo_id=repo_id,
-                    filename="codi-manifest.json",
-                    token=token or None,
-                )
-                shutil.copy2(dl, local_mf_path)
-                local_mf = self._read_json(local_mf_path) or {}
-            except Exception:
-                pass
-
-        existing_versions = {
-            str(r.get("version") or "").strip()
-            for r in (local_mf.get("releases") or [])
-            if isinstance(r, dict)
-        }
-        cur = (requested or "").strip()
-        if not cur or cur.lower() == "auto":
-            cur = str(local_mf.get("latest_release") or "v1.0.0").strip()
-            if cur in existing_versions:
-                cur = self._bump_patch_version(cur)
-        while cur in existing_versions:
-            cur = self._bump_patch_version(cur)
-        return cur
+        return _resolve_next_version_shared(requested, self.workdir / "release", repo_id=repo_id, token=token)
 
     def _job_manifest(self, job: Job, params: dict[str, Any]) -> None:
         bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
@@ -2232,435 +1896,70 @@ def make_handler(app: StudioApp, api_token: str = ""):
 
                 if path == "/api/eval/assist":
                     body = self._read_json_body()
-                    lang = str(body.get("language") or "es").strip()
-                    api_base = str(body.get("api_base") or "").strip().rstrip("/")
-                    model = str(body.get("model") or "").strip()
-                    api_key = str(body.get("api_key") or os.environ.get("CODI_TEACHER_API_KEY") or "").strip()
-                    cur_params = body.get("current_params") or {}
-
                     ev = app._read_json(app.workdir / "eval_report.json")
                     if not ev:
                         self._send_json({"error": "No hay eval_report.json todavía. Corré la evaluación primero."}, 400)
                         return
-                    cdnv = app._read_json(app.workdir / "cdnv_report.json") or {}
-                    split = app._read_json(app.workdir / "split" / "split_summary.json") or {}
-                    ts = app._read_json(app.workdir / "specs" / "tree_spec.json") or {}
                     st_app = app.load_state()
-
-                    def _parse_ratio(val: Any) -> float | None:
-                        m = re.match(r"^\s*(\d+)\s*/\s*(\d+)", str(val or ""))
-                        if not m or int(m.group(2)) == 0:
-                            return None
-                        return int(m.group(1)) / int(m.group(2))
-
-                    # Build rich deterministic CODI-expert heuristic diagnosis as baseline/fallback
-                    branches_ev = ev.get("branches") or {}
-                    branch_advice: list[dict[str, Any]] = []
-                    quick_apply: dict[str, Any] = {}
-                    cur_per_tool = int(cur_params.get("per_tool") or 30)
-                    cur_prose = int(cur_params.get("prose_count") or 120)
-                    cur_epochs = float(cur_params.get("epochs") or 4)
-                    cur_rank = int(cur_params.get("lora_r") or 16)
-                    cur_lr = str(cur_params.get("lr") or "3e-4")
-                    base_model = str(st_app.get("base_model") or "Qwen/Qwen3.5-4B")
-
-                    worst_cdnv = (cdnv.get("worst_pairs") or [])[:5]
-                    for b_name, bm in branches_ev.items():
-                        r_acc = _parse_ratio(bm.get("route"))
-                        f_acc = _parse_ratio(bm.get("fn_name"))
-                        e_acc = _parse_ratio(bm.get("fn_exact"))
-                        n_tools = len((((ts.get("branches") or {}).get(b_name) or {}).get("tools")) or [])
-                        recs: list[dict[str, Any]] = []
-                        if b_name in ("prose", "prosa"):
-                            if r_acc is not None and r_acc < 0.90:
-                                new_p = max(cur_prose + 80, 160)
-                                quick_apply["prose_count"] = new_p
-                                recs.append({"step": 3, "param": "prose_count", "from": str(cur_prose), "to": str(new_p), "why": "Más ejemplos negativos de prosa reducen falsos disparos de tools."})
-                                branch_advice.append({"branch": b_name, "bottleneck": "prose", "diagnosis": f"Prosa ruteada a {r_acc*100:.0f}% (falsos positivos hacia tools).", "recommended_changes": recs})
-                            else:
-                                branch_advice.append({"branch": b_name, "bottleneck": "ok", "diagnosis": f"Prosa saludable ({bm.get('route')}).", "recommended_changes": []})
-                            continue
-
-                        if r_acc is not None and r_acc < 0.88:
-                            bn_type = "routing"
-                            diag = f"Routing bajo ({bm.get('route')} = {r_acc*100:.0f}%): el router confunde esta rama con otra."
-                            recs.append({"step": 4, "param": "CDNV Rewrite", "from": "actual", "to": "Reescribir descripciones", "why": "Usá '⚡ Reescribir descripciones y Re-probar CDNV' en Paso 4 o agrupá las ramas que colisionan bajo un sub-router en Paso 2."})
-                            recs.append({"step": 3, "param": "per_tool", "from": str(cur_per_tool), "to": str(max(cur_per_tool + 15, 40)), "why": "Más diversidad de prompts mejora la calibración del MlpRouterTree."})
-                            quick_apply["per_tool"] = max(int(quick_apply.get("per_tool") or cur_per_tool), cur_per_tool + 15, 40)
-                        elif f_acc is not None and f_acc < 0.80:
-                            bn_type = "fn_name"
-                            diag = f"Rutea bien ({bm.get('route')}) pero falla eligiendo la tool ({bm.get('fn_name')} = {f_acc*100:.0f}%): el LoRA de esta rama está sub-entrenado o tiene demasiadas tools parecidas."
-                            new_ep = max(int(cur_epochs) + 2, 5)
-                            new_pt = max(cur_per_tool + 20, 45)
-                            quick_apply["epochs"] = max(int(quick_apply.get("epochs") or 0), new_ep)
-                            quick_apply["per_tool"] = max(int(quick_apply.get("per_tool") or 0), new_pt)
-                            recs.append({"step": 5, "param": "epochs", "from": str(cur_epochs), "to": str(new_ep), "why": "Más épocas permiten al adaptador LoRA memorizar los límites entre tools de la rama."})
-                            recs.append({"step": 3, "param": "per_tool", "from": str(cur_per_tool), "to": str(new_pt), "why": "Generar más ejemplos por tool (ideal con Teacher LLM en vez de plantilla offline)."})
-                            if cur_rank < 32:
-                                quick_apply["lora_r"] = 32
-                                recs.append({"step": 5, "param": "lora_r", "from": str(cur_rank), "to": "32", "why": "Subir rank LoRA da más capacidad a esta rama."})
-                            if n_tools > 5:
-                                recs.append({"step": 2, "param": "split_branch", "from": f"{n_tools} tools", "to": "2 ramas (<=5 tools)", "why": "Ramas con >5 tools degradan FnName; dividila bajo un sub-router."})
-                        elif e_acc is not None and f_acc is not None and e_acc < f_acc - 0.10:
-                            bn_type = "parameters"
-                            diag = f"Elige bien la función ({bm.get('fn_name')}) pero falla en los parámetros ({bm.get('fn_exact')})."
-                            quick_apply["lr"] = "2e-4"
-                            quick_apply["per_tool"] = max(int(quick_apply.get("per_tool") or 0), cur_per_tool + 15, 40)
-                            recs.append({"step": 2, "param": "param_descriptions/enum", "from": "libres", "to": "más específicos + enum", "why": "Aclarar tipos, enums y formatos esperados en el Paso 2 mejora extracción exacta."})
-                            recs.append({"step": 5, "param": "lr", "from": cur_lr, "to": "2e-4", "why": "Learning rate más suave reduce ruido en valores de argumentos."})
-                        else:
-                            bn_type = "ok"
-                            diag = f"Rama sólida (Route {bm.get('route')}, FnName {bm.get('fn_name')}, FnExact {bm.get('fn_exact')})."
-                        branch_advice.append({"branch": b_name, "bottleneck": bn_type, "diagnosis": diag, "recommended_changes": recs})
-
-                    overall = (
-                        f"Modelo base: {base_model}. Totales: Route={ev.get('totals', {}).get('route', '—')}, "
-                        f"FnName={ev.get('totals', {}).get('fn_name', '—')}, FnExact={ev.get('totals', {}).get('fn_exact', '—')}."
+                    res = diagnose_eval_report(
+                        ev,
+                        cdnv_report=app._read_json(app.workdir / "cdnv_report.json") or {},
+                        split_summary=app._read_json(app.workdir / "split" / "split_summary.json") or {},
+                        tree_spec=app._read_json(app.workdir / "specs" / "tree_spec.json") or {},
+                        base_model=str(st_app.get("base_model") or "Qwen/Qwen3.5-4B"),
+                        current_params=body.get("current_params") or {},
+                        language=str(body.get("language") or "es").strip(),
+                        api_base=str(body.get("api_base") or "").strip().rstrip("/"),
+                        model=str(body.get("model") or "").strip(),
+                        api_key=str(body.get("api_key") or "").strip(),
                     )
-                    if "0.8B" in base_model:
-                        overall += " Nota: Qwen3.5-0.8B es ultra rápido pero tiene techo bajo en argumentos complejos; para producción considerá Qwen3.5-4B en Paso 1."
-
-                    heur_out: dict[str, Any] = {
-                        "source": "heuristic",
-                        "overall_diagnosis": overall,
-                        "branch_advice": branch_advice,
-                        "quick_apply": quick_apply,
-                    }
-
-                    if api_base and model:
-                        try:
-                            sys_prompt = (
-                                "You are a principal ML engineer specialized in codi-engine (modular Tool Trees: frozen W4 .bacodi base + "
-                                "class-0 prose without LoRA + N-level W4 MlpRouterTree + per-branch LoRA .toolpacks trained with CODI latents).\n"
-                                "Analyze the user's hold-out evaluation metrics, CDNV report, split counts, and current hyperparameters. "
-                                "Map each metric failure to the EXACT codi-engine lever:\n"
-                                "- Low Route (<90%): CDNV overlap -> rewrite descriptions in Step 4, group colliding branches under a 'parent' sub-router in Step 2, or increase per_tool / router_cal_per_branch in Step 3.\n"
-                                "- Good Route (>=90%) but low FnName (<80%): LoRA underfitting or crowded branch -> increase epochs (4-6), lora_r (16->32), per_tool (40-60 with Teacher LLM instead of offline templates), or split branches with >5 tools.\n"
-                                "- Good FnName but low FnExact: argument extraction errors -> sharpen parameter descriptions/enums in Step 2, lower lr (3e-4->2e-4), increase per_tool & missing_per_tool.\n"
-                                "- Low Prose accuracy: false tool triggers -> increase prose_count (120-250) in Step 3, or use --no-prose if tool-only.\n"
-                                "- Base model 0.8B with low FnExact despite good routing -> recommend upgrading to Qwen/Qwen3.5-4B in Step 1.\n"
-                                "Respond in " + ("Spanish" if lang == "es" else "English") + " as ONLY valid JSON with exact keys:\n"
-                                '{"overall_diagnosis":"...",'
-                                '"branch_advice":[{"branch":"...","bottleneck":"routing|fn_name|parameters|prose|ok","diagnosis":"...","recommended_changes":[{"step":3,"param":"per_tool","from":"15","to":"45","why":"..."}]}],'
-                                '"quick_apply":{"per_tool":45,"prose_count":150,"epochs":4,"lora_r":16,"lr":"2e-4"}}'
-                            )
-                            user_ctx = json.dumps({
-                                "base_model": base_model,
-                                "current_params": cur_params,
-                                "eval_totals": ev.get("totals"),
-                                "eval_branches": branches_ev,
-                                "cdnv_summary": cdnv.get("summary"),
-                                "cdnv_worst_pairs": worst_cdnv,
-                                "split_counts": split.get("counts"),
-                                "tree_branches": {k: {"parent": v.get("parent", ""), "n_tools": len(v.get("tools") or [])} for k, v in (ts.get("branches") or {}).items()},
-                            }, ensure_ascii=False)
-                            payload = json.dumps({
-                                "model": model,
-                                "messages": [
-                                    {"role": "system", "content": sys_prompt},
-                                    {"role": "user", "content": user_ctx},
-                                ],
-                                "temperature": 0.15,
-                                "max_tokens": 1400,
-                            }).encode("utf-8")
-                            hdrs = {"Content-Type": "application/json"}
-                            if api_key:
-                                hdrs["Authorization"] = f"Bearer {api_key}"
-                            req = urllib.request.Request(f"{api_base}/chat/completions", data=payload, headers=hdrs, method="POST")
-                            with urllib.request.urlopen(req, timeout=45) as r:
-                                raw = json.loads(r.read().decode("utf-8", errors="replace"))
-                            txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                            txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
-                            m = re.search(r"\{[\s\S]*\}", txt)
-                            if m:
-                                parsed_ev = json.loads(m.group(0))
-                                if parsed_ev.get("overall_diagnosis"):
-                                    parsed_ev["source"] = f"teacher:{model}"
-                                    self._send_json(parsed_ev)
-                                    return
-                        except Exception as exc:
-                            heur_out["teacher_note"] = f"Teacher no disponible ({exc}); diagnóstico experto local:"
-
-                    self._send_json(heur_out)
+                    self._send_json(res)
                     return
 
                 if path == "/api/tools/assist-tree":
                     body = self._read_json_body()
-                    user_prompt = str(body.get("prompt") or "").strip()
-                    lang = str(body.get("language") or "es").strip()
-                    api_base = str(body.get("api_base") or "").strip().rstrip("/")
-                    model = str(body.get("model") or "").strip()
-                    api_key = str(body.get("api_key") or os.environ.get("CODI_TEACHER_API_KEY") or "").strip()
-                    if not user_prompt:
-                        self._send_json({"error": "Escribí una descripción de tu dominio o herramientas."}, 400)
-                        return
-
-                    result_spec: dict[str, Any] | None = None
-                    source = "heuristic"
-                    teacher_err = ""
-
-                    if api_base and model:
-                        try:
-                            sys_p = (
-                                "You are a CODI Tool Tree architect. Design a clean hierarchical N-level tool tree "
-                                "for the user's domain. Rules:\n"
-                                "- Each leaf branch has 2 to 5 focused, non-overlapping tools (snake_case).\n"
-                                "- If there are >= 4 leaf branches, group closely related branches under a shared 'parent' sub-router (snake_case, e.g. 'media', 'ops', 'home').\n"
-                                "- Always include an 'escalate' leaf branch with 1 tool 'escalate' (param: reason: string).\n"
-                                "- Write sharp, domain-distinct descriptions in " + ("Spanish" if lang == "es" else "English") + " so CDNV stays low.\n"
-                                "- Return ONLY valid JSON with exact keys: "
-                                '{"tree_spec":{"branches":{"branch_name":{"parent":"","description":"...","tools":["tool_a"]}}},'
-                                '"tools_schema":[{"type":"function","function":{"name":"tool_a","description":"...","parameters":{"type":"object","properties":{"arg":{"type":"string","description":"..."}},"required":["arg"]}}}]}.'
-                            )
-                            payload = json.dumps({
-                                "model": model,
-                                "messages": [
-                                    {"role": "system", "content": sys_p},
-                                    {"role": "user", "content": user_prompt},
-                                ],
-                                "temperature": 0.2,
-                                "max_tokens": 2000,
-                            }).encode("utf-8")
-                            hdrs = {"Content-Type": "application/json"}
-                            if api_key:
-                                hdrs["Authorization"] = f"Bearer {api_key}"
-                            req = urllib.request.Request(f"{api_base}/chat/completions", data=payload, headers=hdrs, method="POST")
-                            with urllib.request.urlopen(req, timeout=45) as r:
-                                raw = json.loads(r.read().decode("utf-8", errors="replace"))
-                            txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                            # Strip <think>...</think> if present
-                            txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
-                            m = re.search(r"\{[\s\S]*\}", txt)
-                            if m:
-                                parsed_obj = json.loads(m.group(0))
-                                if isinstance(parsed_obj.get("tree_spec"), dict) and isinstance(parsed_obj.get("tools_schema"), list):
-                                    if parsed_obj["tree_spec"].get("branches"):
-                                        result_spec = parsed_obj
-                                        source = f"teacher:{model}"
-                        except Exception as exc:
-                            teacher_err = str(exc)
-
-                    if result_spec is None:
-                        # Instant structured offline builder from user's prompt tokens
-                        chunks = [c.strip() for c in re.split(r"[,;\n]+|\s+y\s+|\s+and\s+", user_prompt) if c.strip()]
-                        raw_names: list[str] = []
-                        for ch in chunks:
-                            tok = re.sub(r"[^a-z0-9_]+", "_", ch.lower().split(":")[0].strip())
-                            tok = "_".join(w for w in tok.split("_") if len(w) > 2)[:18].strip("_")
-                            if tok and tok not in raw_names and tok != "escalate":
-                                raw_names.append(tok)
-                        if not raw_names:
-                            raw_names = ["general", "consultas", "acciones"]
-                        raw_names = raw_names[:6]
-                        branches_out: dict[str, Any] = {}
-                        schema_out: list[dict[str, Any]] = []
-                        use_parent = len(raw_names) >= 4
-                        for idx, bn in enumerate(raw_names):
-                            parent = "operaciones" if (use_parent and idx >= 2) else ""
-                            t_get = f"{bn}_consultar" if lang == "es" else f"{bn}_get"
-                            t_set = f"{bn}_actualizar" if lang == "es" else f"{bn}_set"
-                            branches_out[bn] = {
-                                "parent": parent,
-                                "description": f"Herramientas exclusivas del dominio {bn}.",
-                                "tools": [t_get, t_set],
-                            }
-                            schema_out.append({
-                                "type": "function",
-                                "function": {
-                                    "name": t_get,
-                                    "description": f"[{bn}] Consultar estado o información actual de {bn}.",
-                                    "parameters": {"type": "object", "properties": {"objetivo": {"type": "string", "description": f"Elemento de {bn} a consultar."}}, "required": ["objetivo"]},
-                                },
-                            })
-                            schema_out.append({
-                                "type": "function",
-                                "function": {
-                                    "name": t_set,
-                                    "description": f"[{bn}] Modificar o ejecutar una acción en {bn}.",
-                                    "parameters": {"type": "object", "properties": {"objetivo": {"type": "string", "description": f"Elemento de {bn}."}, "valor": {"type": "string", "description": "Nuevo valor o acción."}}, "required": ["objetivo", "valor"]},
-                                },
-                            })
-                        branches_out["escalate"] = {"parent": "", "description": "Escalar a un humano o modelo mayor.", "tools": ["escalate"]}
-                        schema_out.append({
-                            "type": "function",
-                            "function": {
-                                "name": "escalate",
-                                "description": "Escalar el pedido cuando excede las herramientas disponibles.",
-                                "parameters": {"type": "object", "properties": {"reason": {"type": "string", "description": "Motivo del escalado."}}, "required": ["reason"]},
-                            },
-                        })
-                        result_spec = {"tree_spec": {"branches": branches_out}, "tools_schema": schema_out}
-
+                    res = design_tree_from_prompt(
+                        str(body.get("prompt") or ""),
+                        language=str(body.get("language") or "es").strip(),
+                        api_base=str(body.get("api_base") or "").strip().rstrip("/"),
+                        model=str(body.get("model") or "").strip(),
+                        api_key=str(body.get("api_key") or "").strip(),
+                    )
                     specs_dir = app.workdir / "specs"
                     specs_dir.mkdir(parents=True, exist_ok=True)
-                    (specs_dir / "tree_spec.json").write_text(json.dumps(result_spec["tree_spec"], indent=2, ensure_ascii=False), encoding="utf-8")
-                    (specs_dir / "tools_schema.json").write_text(json.dumps(result_spec["tools_schema"], indent=2, ensure_ascii=False), encoding="utf-8")
-                    self._send_json({
-                        "ok": True,
-                        "source": source,
-                        "teacher_note": f"Teacher no disponible ({teacher_err}); árbol base generado localmente." if teacher_err else "",
-                        "tree_spec": result_spec["tree_spec"],
-                        "tools_schema": result_spec["tools_schema"],
-                    })
+                    (specs_dir / "tree_spec.json").write_text(json.dumps(res["tree_spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    (specs_dir / "tools_schema.json").write_text(json.dumps(res["tools_schema"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    self._send_json(res)
                     return
 
                 if path == "/api/cdnv/suggest-fix":
                     body = self._read_json_body()
-                    ba = str(body.get("branch_a") or "").strip()
-                    bb = str(body.get("branch_b") or "").strip()
-                    cdnv_val = float(body.get("cdnv") or 0.0)
-                    force_action = str(body.get("force_action") or "").strip()
-                    api_base = str(body.get("api_base") or "").strip().rstrip("/")
-                    model = str(body.get("model") or "").strip()
-                    api_key = str(body.get("api_key") or os.environ.get("CODI_TEACHER_API_KEY") or "").strip()
-                    ts = app._read_json(app.workdir / "specs" / "tree_spec.json") or {}
-                    tools_schema = app._read_json(app.workdir / "specs" / "tools_schema.json") or []
-                    branches = ts.get("branches") or {}
-                    tools_a = (branches.get(ba) or {}).get("tools") or []
-                    tools_b = (branches.get(bb) or {}).get("tools") or []
-                    desc_map = {}
-                    for item in tools_schema:
-                        fn = item.get("function") or item
-                        n = str(fn.get("name") or "")
-                        if n in tools_a or n in tools_b:
-                            desc_map[n] = str(fn.get("description") or "")
-
-                    # Heuristic fallback
-                    total_t = len(tools_a) + len(tools_b)
-                    if force_action == "rewrite_descriptions":
-                        rew_heur = {}
-                        for n in tools_a:
-                            old = desc_map.get(n, "").strip().rstrip(".")
-                            rew_heur[n] = f"[{ba}] {old} (exclusivo de {ba}; NO usar para {bb})." if old else f"Acción exclusiva de {ba}: {n}."
-                        for n in tools_b:
-                            old = desc_map.get(n, "").strip().rstrip(".")
-                            rew_heur[n] = f"[{bb}] {old} (exclusivo de {bb}; NO usar para {ba})." if old else f"Acción exclusiva de {bb}: {n}."
-                        heur = {
-                            "action": "rewrite_descriptions",
-                            "reason": f"Descripciones diferenciadas explícitamente entre '{ba}' y '{bb}' para reducir CDNV ({cdnv_val:.3f}).",
-                            "parent_name": "",
-                            "rewritten_descriptions": rew_heur,
-                            "source": "heuristic",
-                        }
-                    elif ba == "prosa" or bb == "prosa" or ba == "prose" or bb == "prose":
-                        heur = {
-                            "action": "rewrite_descriptions",
-                            "reason": f"'{ba}' colisiona con prosa: las descripciones o prompts son demasiado conversacionales; aclaralas y regenerá el corpus.",
-                            "parent_name": "",
-                            "rewritten_descriptions": {},
-                            "source": "heuristic",
-                        }
-                    elif total_t <= 6 and ba and bb and ba in branches and bb in branches:
-                        heur = {
-                            "action": "merge",
-                            "reason": f"'{ba}' ({len(tools_a)} tools) y '{bb}' ({len(tools_b)} tools) suman {total_t} tools (<=6). Fusionarlas en una sola rama elimina la colisión CDNV ({cdnv_val:.3f}).",
-                            "parent_name": "",
-                            "rewritten_descriptions": {},
-                            "source": "heuristic",
-                        }
-                    else:
-                        heur = {
-                            "action": "group_parent",
-                            "reason": f"'{ba}' y '{bb}' se solapan (CDNV={cdnv_val:.3f}) y suman {total_t} tools. Agruparlas bajo una rama padre común crea un sub-router dedicado.",
-                            "parent_name": f"{ba}_{bb}"[:24],
-                            "rewritten_descriptions": {},
-                            "source": "heuristic",
-                        }
-
-                    if api_base and model:
-                        try:
-                            if force_action == "rewrite_descriptions":
-                                prompt = (
-                                    f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
-                                    f"Branch A '{ba}': tools={tools_a}\n"
-                                    f"Branch B '{bb}': tools={tools_b}\n"
-                                    f"Current descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
-                                    "Rewrite EVERY tool description in Branch A and Branch B so their vocabulary, intent, and domain cues are maximally distinct and non-overlapping. "
-                                    "Return ONLY a JSON object with keys: "
-                                    '"action": "rewrite_descriptions", '
-                                    '"reason": short Spanish summary of what changed, '
-                                    '"parent_name": "", '
-                                    '"rewritten_descriptions": {tool_name: "new sharp description", ...}.'
-                                )
-                            else:
-                                prompt = (
-                                    f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
-                                    f"Branch A '{ba}': tools={tools_a}\n"
-                                    f"Branch B '{bb}': tools={tools_b}\n"
-                                    f"Descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
-                                    "Return ONLY a JSON object with keys: "
-                                    '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
-                                    '"reason" (short Spanish explanation), '
-                                    '"parent_name" (short snake_case if group_parent else ""), '
-                                    '"rewritten_descriptions" (dict of tool_name->sharper Spanish description if rewrite_descriptions else {}).'
-                                )
-                            payload = json.dumps({
-                                "model": model,
-                                "messages": [{"role": "user", "content": prompt}],
-                                "temperature": 0.1,
-                                "max_tokens": 450,
-                            }).encode("utf-8")
-                            hdrs = {"Content-Type": "application/json"}
-                            if api_key:
-                                hdrs["Authorization"] = f"Bearer {api_key}"
-                            req = urllib.request.Request(f"{api_base}/chat/completions", data=payload, headers=hdrs, method="POST")
-                            with urllib.request.urlopen(req, timeout=25) as r:
-                                raw = json.loads(r.read().decode("utf-8", errors="replace"))
-                            txt = (((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                            m = re.search(r"\{[\s\S]*\}", txt)
-                            if m:
-                                parsed_fix = json.loads(m.group(0))
-                                parsed_fix["source"] = f"teacher:{model}"
-                                self._send_json(parsed_fix)
-                                return
-                        except Exception as exc:
-                            heur["teacher_note"] = f"Teacher no disponible ({exc}); sugerencia heurística:"
-                    self._send_json(heur)
+                    res = suggest_cdnv_fix(
+                        str(body.get("branch_a") or ""),
+                        str(body.get("branch_b") or ""),
+                        float(body.get("cdnv") or 0.0),
+                        app._read_json(app.workdir / "specs" / "tree_spec.json") or {},
+                        app._read_json(app.workdir / "specs" / "tools_schema.json") or [],
+                        force_action=str(body.get("force_action") or "").strip(),
+                        api_base=str(body.get("api_base") or "").strip().rstrip("/"),
+                        model=str(body.get("model") or "").strip(),
+                        api_key=str(body.get("api_key") or "").strip(),
+                    )
+                    self._send_json(res)
                     return
 
                 if path == "/api/cdnv/apply-fix":
                     body = self._read_json_body()
-                    action = str(body.get("action") or "").strip()
-                    ba = str(body.get("branch_a") or "").strip()
-                    bb = str(body.get("branch_b") or "").strip()
-                    ts_path = app.workdir / "specs" / "tree_spec.json"
-                    sc_path = app.workdir / "specs" / "tools_schema.json"
-                    ts = app._read_json(ts_path) or {"branches": {}}
-                    tools_schema = app._read_json(sc_path) or []
-                    branches = ts.setdefault("branches", {})
-
-                    if action == "group_parent":
-                        pname = re.sub(r"[^a-zA-Z0-9_-]", "_", str(body.get("parent_name") or f"{ba}_{bb}").strip()) or "group"
-                        if ba in branches:
-                            branches[ba]["parent"] = pname
-                        if bb in branches:
-                            branches[bb]["parent"] = pname
-                        msg = f"Agrupadas '{ba}' y '{bb}' bajo rama padre '{pname}'."
-                    elif action == "merge":
-                        if ba not in branches or bb not in branches:
-                            self._send_json({"error": f"Ramas '{ba}' / '{bb}' no encontradas en tree_spec.json"}, 400)
-                            return
-                        merged = list(dict.fromkeys((branches[ba].get("tools") or []) + (branches[bb].get("tools") or [])))
-                        branches[ba]["tools"] = merged
-                        del branches[bb]
-                        msg = f"Fusionadas '{bb}' dentro de '{ba}' ({len(merged)} tools)."
-                    elif action == "rewrite_descriptions":
-                        rew = body.get("rewritten_descriptions") or {}
-                        cnt = 0
-                        for item in tools_schema:
-                            fn = item.get("function") or item
-                            n = str(fn.get("name") or "")
-                            if n in rew and str(rew[n]).strip():
-                                fn["description"] = str(rew[n]).strip()
-                                cnt += 1
-                        msg = f"Actualizadas {cnt} descripciones de tools. Regenerá el corpus en Paso 3."
-                    else:
-                        self._send_json({"error": f"Acción no soportada: {action}"}, 400)
-                        return
-
-                    ts_path.write_text(json.dumps(ts, indent=2, ensure_ascii=False), encoding="utf-8")
-                    sc_path.write_text(json.dumps(tools_schema, indent=2, ensure_ascii=False), encoding="utf-8")
-                    self._send_json({"ok": True, "message": msg})
+                    res = apply_cdnv_fix(
+                        str(body.get("action") or "").strip(),
+                        str(body.get("branch_a") or "").strip(),
+                        str(body.get("branch_b") or "").strip(),
+                        app.workdir / "specs" / "tree_spec.json",
+                        app.workdir / "specs" / "tools_schema.json",
+                        parent_name=str(body.get("parent_name") or "").strip(),
+                        rewritten_descriptions=body.get("rewritten_descriptions") or {},
+                    )
+                    self._send_json(res)
                     return
 
                 if path == "/api/teacher/ping":

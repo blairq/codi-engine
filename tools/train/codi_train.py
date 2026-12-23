@@ -2,9 +2,14 @@
 """Unified CLI orchestrator for codi-engine training, .bacodi export & Tool Tree packs.
 
 Subcommands:
+  hardware      Detect GPUs/CPU/RAM/compiled backends and recommended model/profile.
+  import-csv    Convert a Tool Tree CSV into specs/tools_schema.json + specs/tree_spec.json.
+  export-csv    Export specs/tools_schema.json + specs/tree_spec.json to CSV.
+  design-tree   Generate an N-level Tool Tree from a natural-language prompt (Teacher or offline).
   inspect       Analyze a JSONL corpus file or directory (counts, kinds, common prefix).
   split-tree    Partition train/eval JSONL corpora by tree_spec.json (0 data leakage).
   cdnv          Audit branch/tool latent collisions via directional CDNV before training.
+  cdnv-fix      Suggest and optionally apply fixes (merge / group_parent / rewrite_descriptions) for CDNV collisions.
   train         Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).
   export        Export one or more .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).
   mtp           Train an experimental recursive MTP prose head (opt-in).
@@ -13,6 +18,7 @@ Subcommands:
   train-tree    Incrementally train only modified/untrained .toolpacks + calibrate routers.
   toolpack      Train & export a modular .toolpack (CODITP01) LoRA branch + Trie + router.
   router        Calibrate the joint Tool Tree router across installed .toolpacks (~10s).
+  diagnose-eval Analyze eval_report.json (+ CDNV/split) and recommend concrete per-branch improvements.
   manifest      Generate/merge codi-manifest.json + HF Model Card README.md for a single HF repo.
   publish-hf    Generate/update manifest + Model Card and publish/tag to Hugging Face Hub.
   all           Run inspect -> train -> export (and -> mtp only with --with-mtp).
@@ -58,6 +64,18 @@ from tools.train.train_toolpack import (
 )
 from tools.train.trainer_codi import TrainConfig, train_lora
 from tools.train.trainer_mtp import MtpConfig, train_mtp_head
+from tools.train.assist_tools import (
+    apply_cdnv_fix,
+    design_tree_from_prompt,
+    diagnose_eval_report,
+    suggest_cdnv_fix,
+)
+from tools.train.spec_tools import (
+    detect_hardware,
+    export_specs_to_csv,
+    parse_csv_to_specs,
+    resolve_next_version,
+)
 from tools.train.tree_sync import (
     compute_branch_fingerprint,
     compute_tree_depth,
@@ -239,6 +257,61 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--config", dest="root_config", default=None, help="Path to JSON config file (may also be passed after subcommand).")
     sub = ap.add_subparsers(dest="command", required=True)
+
+    # hardware
+    p_hw = sub.add_parser("hardware", help="Detect GPUs, CPU, RAM, disk, compiled backends, and recommended model/profile.")
+    p_hw.add_argument("--workdir", default=".", help="Directory used to check free disk space.")
+    p_hw.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+
+    # import-csv
+    p_ic = sub.add_parser("import-csv", help="Convert a Tool Tree CSV into tools_schema.json and tree_spec.json.")
+    p_ic.add_argument("--csv", required=True, help="Path to input CSV file.")
+    p_ic.add_argument("--output-dir", "--output", dest="output_dir", default="specs", help="Output directory for tools_schema.json and tree_spec.json.")
+    p_ic.add_argument("--json", dest="as_json", action="store_true", help="Emit summary JSON.")
+
+    # export-csv
+    p_ec = sub.add_parser("export-csv", help="Export tools_schema.json + tree_spec.json to a CSV file.")
+    p_ec.add_argument("--tools-schema", dest="tools_schema_json", default="specs/tools_schema.json", help="Path to tools_schema.json.")
+    p_ec.add_argument("--tree-spec", dest="tree_spec_json", default="specs/tree_spec.json", help="Path to tree_spec.json.")
+    p_ec.add_argument("--output", dest="output_csv", default="", help="Output CSV file path (prints to stdout if omitted).")
+
+    # design-tree
+    p_dt = sub.add_parser("design-tree", help="Design an N-level Tool Tree from a natural-language prompt (Teacher LLM or offline).")
+    p_dt.add_argument("--prompt", required=True, help="Natural-language domain/tools description.")
+    p_dt.add_argument("--output-dir", "--output", dest="output_dir", default="specs", help="Output directory for tools_schema.json and tree_spec.json.")
+    p_dt.add_argument("--language", default="es", help="Language for descriptions (es | en).")
+    p_dt.add_argument("--api-base", default="", help="Optional Teacher OpenAI-compatible API base URL.")
+    p_dt.add_argument("--model", default="", help="Optional Teacher model ID.")
+    p_dt.add_argument("--api-key", default="", help="Optional Teacher API key.")
+    p_dt.add_argument("--json", dest="as_json", action="store_true", help="Emit full JSON result.")
+
+    # cdnv-fix
+    p_cf = sub.add_parser("cdnv-fix", help="Suggest (and optionally apply) fixes for colliding CDNV branch pairs.")
+    p_cf.add_argument("--cdnv-report", dest="cdnv_report", default="cdnv_report.json", help="Path to cdnv_report.json.")
+    p_cf.add_argument("--tree-spec", dest="tree_spec_json", default="specs/tree_spec.json", help="Path to tree_spec.json.")
+    p_cf.add_argument("--tools-schema", dest="tools_schema_json", default="specs/tools_schema.json", help="Path to tools_schema.json.")
+    p_cf.add_argument("--branch-a", default="", help="Branch A (auto-picks worst pair from cdnv_report.json if omitted).")
+    p_cf.add_argument("--branch-b", default="", help="Branch B (auto-picks worst pair from cdnv_report.json if omitted).")
+    p_cf.add_argument("--cdnv", type=float, default=None, help="Override CDNV score for the pair.")
+    p_cf.add_argument("--force-action", choices=["", "merge", "group_parent", "rewrite_descriptions"], default="", help="Force a specific fix strategy.")
+    p_cf.add_argument("--apply", action="store_true", help="Apply the suggested fix directly to tree_spec.json and tools_schema.json.")
+    p_cf.add_argument("--api-base", default="", help="Optional Teacher OpenAI-compatible API base URL.")
+    p_cf.add_argument("--model", default="", help="Optional Teacher model ID.")
+    p_cf.add_argument("--api-key", default="", help="Optional Teacher API key.")
+    p_cf.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
+
+    # diagnose-eval
+    p_de = sub.add_parser("diagnose-eval", help="Analyze eval_report.json (+ CDNV/split) and recommend concrete CODI parameter tweaks.")
+    p_de.add_argument("--eval-report", dest="eval_report", default="eval_report.json", help="Path to eval_report.json.")
+    p_de.add_argument("--cdnv-report", dest="cdnv_report", default="cdnv_report.json", help="Optional path to cdnv_report.json.")
+    p_de.add_argument("--split-summary", dest="split_summary", default="split/split_summary.json", help="Optional path to split_summary.json.")
+    p_de.add_argument("--tree-spec", dest="tree_spec_json", default="specs/tree_spec.json", help="Optional path to tree_spec.json.")
+    p_de.add_argument("--base", dest="base_model", default="Qwen/Qwen3.5-4B", help="Base model ID.")
+    p_de.add_argument("--language", default="es", help="Output language (es | en).")
+    p_de.add_argument("--api-base", default="", help="Optional Teacher OpenAI-compatible API base URL.")
+    p_de.add_argument("--model", default="", help="Optional Teacher model ID.")
+    p_de.add_argument("--api-key", default="", help="Optional Teacher API key.")
+    p_de.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
 
     # inspect
     p_ins = sub.add_parser("inspect", help="Inspect a JSONL corpus file or directory and detect common prefix.")
@@ -776,9 +849,15 @@ def _run_manifest_build(
     bacodi_list = _flatten_path_list(merged["bacodi_paths"])
     tp_list = _flatten_path_list(merged["toolpacks_paths"])
     rt_list = _flatten_path_list(merged["routers_paths"])
-    release_version = str(merged["release_version"] or "v1.0.0")
-    revision = str(merged["revision"] or default_revision or "main")
     repo_id = str(merged["repo_id"] or out_dir.name)
+    req_ver = str(merged["release_version"] or "v1.0.0").strip()
+    if req_ver.lower() == "auto":
+        release_version = resolve_next_version("auto", out_dir, repo_id=repo_id, token=str(getattr(args, "token", "") or ""))
+    else:
+        release_version = req_ver
+    revision = str(merged["revision"] or default_revision or "main")
+    if revision.lower() == "auto":
+        revision = release_version
 
     existing_path: Optional[Path] = None
     if merged["existing_manifest"]:
@@ -995,6 +1074,164 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     return 0
 
 
+def _cmd_hardware(args: argparse.Namespace) -> int:
+    hw = detect_hardware(Path(args.workdir), repo_root=ROOT)
+    if args.as_json:
+        print(json.dumps(hw, ensure_ascii=False, indent=2), flush=True)
+    else:
+        gpus = hw["gpus"]
+        gpu_s = ", ".join(f"{g['name']} ({g['vram_total_gb']} GB)" for g in gpus) if gpus else ("MPS" if hw["mps"] else "CPU-only")
+        avail = [k for k, v in hw["backends"].items() if v["available"]]
+        rec = hw["recommended"]
+        print(f"GPU:      {gpu_s}")
+        print(f"CPU/RAM:  {hw['cpu']['cores']} cores | {hw['ram']['total_gb']} GB RAM ({hw['ram']['available_gb']} GB avail)")
+        print(f"Disk:     {hw['disk']['free_gb']} GB free / {hw['disk']['total_gb']} GB")
+        print(f"Backends: {', '.join(avail) if avail else 'none compiled'}")
+        print(f"Rec:      {rec['base_model']} | profile={rec['profile']} r={rec['lora_r']} device={rec['device']} ({rec['eta_hint']})")
+    return 0
+
+
+def _cmd_import_csv(args: argparse.Namespace) -> int:
+    csv_path = Path(args.csv).expanduser()
+    if not csv_path.is_file():
+        raise SystemExit(f"import-csv: file not found: {csv_path}")
+    tools_schema, tree_spec = parse_csv_to_specs(csv_path.read_text(encoding="utf-8"))
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "tools_schema.json").write_text(json.dumps(tools_schema, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "tree_spec.json").write_text(json.dumps(tree_spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    summary = {"ok": True, "output_dir": str(out_dir), "branch_count": len(tree_spec.get("branches") or {}), "tool_count": len(tools_schema)}
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(f"[import-csv] Wrote {summary['branch_count']} branches, {summary['tool_count']} tools -> {out_dir}", flush=True)
+    return 0
+
+
+def _cmd_export_csv(args: argparse.Namespace) -> int:
+    sc_path = Path(args.tools_schema_json)
+    ts_path = Path(args.tree_spec_json)
+    tools_schema = json.loads(sc_path.read_text(encoding="utf-8")) if sc_path.is_file() else []
+    tree_spec = json.loads(ts_path.read_text(encoding="utf-8")) if ts_path.is_file() else {"branches": {}}
+    csv_text = export_specs_to_csv(tools_schema, tree_spec)
+    if args.output_csv:
+        out = Path(args.output_csv)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(csv_text, encoding="utf-8")
+        print(f"[export-csv] Wrote {out}", flush=True)
+    else:
+        sys.stdout.write(csv_text)
+    return 0
+
+
+def _cmd_design_tree(args: argparse.Namespace) -> int:
+    res = design_tree_from_prompt(
+        args.prompt,
+        language=args.language,
+        api_base=args.api_base,
+        model=args.model,
+        api_key=args.api_key,
+    )
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "tree_spec.json").write_text(json.dumps(res["tree_spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "tools_schema.json").write_text(json.dumps(res["tools_schema"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+    else:
+        n_b = len((res["tree_spec"].get("branches") or {}))
+        n_t = len(res["tools_schema"])
+        print(f"[design-tree] source={res['source']} | {n_b} branches, {n_t} tools -> {out_dir}", flush=True)
+        if res.get("teacher_note"):
+            print(f"[design-tree] {res['teacher_note']}", flush=True)
+    return 0
+
+
+def _cmd_cdnv_fix(args: argparse.Namespace) -> int:
+    ts_path = Path(args.tree_spec_json)
+    sc_path = Path(args.tools_schema_json)
+    tree_spec = json.loads(ts_path.read_text(encoding="utf-8")) if ts_path.is_file() else {"branches": {}}
+    tools_schema = json.loads(sc_path.read_text(encoding="utf-8")) if sc_path.is_file() else []
+    ba = str(args.branch_a or "").strip()
+    bb = str(args.branch_b or "").strip()
+    cdnv_val = args.cdnv
+    if (not ba or not bb) and Path(args.cdnv_report).is_file():
+        rep = json.loads(Path(args.cdnv_report).read_text(encoding="utf-8"))
+        worst = (rep.get("worst_pairs") or [])
+        if worst:
+            top = worst[0]
+            ba = ba or str(top.get("a") or top.get("class_a") or "")
+            bb = bb or str(top.get("b") or top.get("class_b") or "")
+            if cdnv_val is None:
+                cdnv_val = float(top.get("cdnv_dir") or top.get("cdnv") or 0.0)
+    if not ba or not bb:
+        raise SystemExit("cdnv-fix: specify --branch-a and --branch-b (or provide a --cdnv-report with worst_pairs)")
+    suggestion = suggest_cdnv_fix(
+        ba,
+        bb,
+        float(cdnv_val or 0.0),
+        tree_spec,
+        tools_schema,
+        force_action=args.force_action,
+        api_base=args.api_base,
+        model=args.model,
+        api_key=args.api_key,
+    )
+    out: dict[str, Any] = {"pair": [ba, bb], "suggestion": suggestion}
+    if args.apply:
+        applied = apply_cdnv_fix(
+            str(suggestion.get("action") or ""),
+            ba,
+            bb,
+            ts_path,
+            sc_path,
+            parent_name=str(suggestion.get("parent_name") or ""),
+            rewritten_descriptions=suggestion.get("rewritten_descriptions") or {},
+        )
+        out["applied"] = applied
+    if args.as_json:
+        print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(f"[cdnv-fix] pair=({ba}, {bb}) action={suggestion.get('action')} source={suggestion.get('source')}")
+        print(f"  reason: {suggestion.get('reason')}")
+        if out.get("applied"):
+            print(f"  applied: {out['applied']['message']}")
+    return 0
+
+
+def _cmd_diagnose_eval(args: argparse.Namespace) -> int:
+    ev_path = Path(args.eval_report)
+    if not ev_path.is_file():
+        raise SystemExit(f"diagnose-eval: file not found: {ev_path}")
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    cdnv = json.loads(Path(args.cdnv_report).read_text(encoding="utf-8")) if Path(args.cdnv_report).is_file() else {}
+    split = json.loads(Path(args.split_summary).read_text(encoding="utf-8")) if Path(args.split_summary).is_file() else {}
+    ts = json.loads(Path(args.tree_spec_json).read_text(encoding="utf-8")) if Path(args.tree_spec_json).is_file() else {}
+    res = diagnose_eval_report(
+        ev,
+        cdnv_report=cdnv,
+        split_summary=split,
+        tree_spec=ts,
+        base_model=args.base_model,
+        language=args.language,
+        api_base=args.api_base,
+        model=args.model,
+        api_key=args.api_key,
+    )
+    if args.as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(f"[diagnose-eval] source={res.get('source')}")
+        print(f"Overall: {res.get('overall_diagnosis')}")
+        for b in res.get("branch_advice") or []:
+            print(f"  - {b['branch']} [{b['bottleneck']}]: {b['diagnosis']}")
+            for rc in b.get("recommended_changes") or []:
+                print(f"      * Step {rc['step']} {rc['param']}: {rc['from']} -> {rc['to']} ({rc['why']})")
+        if res.get("quick_apply"):
+            print(f"Quick apply: {json.dumps(res['quick_apply'], ensure_ascii=False)}")
+    return 0
+
+
 def _cmd_manifest(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     _run_manifest_build(args, cfg_dict, default_revision="main")
     return 0
@@ -1053,6 +1290,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     cfg_path = getattr(args, "config", None) or getattr(args, "root_config", None)
     cfg_dict = load_json_config(cfg_path)
+
+    if args.command == "hardware":
+        return _cmd_hardware(args)
+
+    if args.command == "import-csv":
+        return _cmd_import_csv(args)
+
+    if args.command == "export-csv":
+        return _cmd_export_csv(args)
+
+    if args.command == "design-tree":
+        return _cmd_design_tree(args)
+
+    if args.command == "cdnv-fix":
+        return _cmd_cdnv_fix(args)
+
+    if args.command == "diagnose-eval":
+        return _cmd_diagnose_eval(args)
 
     if args.command == "inspect":
         return _cmd_inspect(args, cfg_dict)
