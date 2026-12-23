@@ -265,6 +265,10 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     "level2_batching": hw["level2_batching"],
                     "auth_enabled": bool(self.server.api_key),
                     "mock": hw["mock"],
+                    "router_format": getattr(self.server.runtime, "router_format", ""),
+                    "router_route_layer": getattr(self.server.runtime, "router_route_layer", 0),
+                    "mid_layer_routing": bool(self.server.runtime.uses_mid_layer_routing()) if hasattr(self.server.runtime, "uses_mid_layer_routing") else False,
+                    "filter_state": bool(getattr(self.server, "filter_state", False)),
                 },
             )
             return

@@ -1565,7 +1565,22 @@ class CodiRuntime:
             return found
 
     def load_router(self, router_path: str | Path | None) -> None:
-        """Carga (o descarga si router_path es None/'') un router MLP sidecar CODIRT01."""
+        """Carga (o descarga si router_path es None/'') un router sidecar CODIRT01 (MLP) o CODIRT02 (GBDT)."""
+        if not router_path:
+            self._router_route_layer = 0
+            self._router_format = ""
+        else:
+            try:
+                raw_hdr = Path(router_path).read_bytes()[:64]
+                if len(raw_hdr) >= 36:
+                    magic = raw_hdr[:8].decode("ascii", errors="ignore")
+                    rl = int.from_bytes(raw_hdr[32:36], "little", signed=False)
+                    if magic in ("CODIRT01", "CODIRT02"):
+                        self._router_format = magic
+                        if rl > 0:
+                            self._router_route_layer = rl
+            except Exception:
+                pass
         if self.mock or not self._lib or not self._handle:
             return
         if not hasattr(self._lib, "codi_engine_load_router"):
@@ -1575,6 +1590,19 @@ class CodiRuntime:
         rc = self._lib.codi_engine_load_router(self._handle, p_bytes, err, ctypes.sizeof(err))
         if rc != 0:
             raise RuntimeError(f"codi_engine_load_router falló: {err.value.decode('utf-8', errors='replace')}")
+
+    @property
+    def router_route_layer(self) -> int:
+        return int(getattr(self, "_router_route_layer", 0) or 0)
+
+    @property
+    def router_format(self) -> str:
+        return str(getattr(self, "_router_format", "") or "")
+
+    def uses_mid_layer_routing(self) -> bool:
+        rl = self.router_route_layer
+        nl = int(getattr(self.info, "num_layers", 32) or 32)
+        return (0 < rl < nl - 1) and (not self.mock) and bool(self._lib) and hasattr(self._lib, "codi_engine_step_codi_mid_route")
 
     def copy_slot_x_res(self, slot_id: int = 0):
         """Copia el vector latente residual z_{K-1} [D] del slot indicado (en espacio Q_res)."""

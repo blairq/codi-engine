@@ -361,38 +361,64 @@ class ContinuousBatchScheduler:
                 try:
                     slot_ids = [s.slot_id for s in admitted_slots]
                     if self.runtime.has_loaded_toolpacks():
-                        self.runtime.step_codi_batch(slot_ids)
                         rcfg = self.runtime.get_router_config()
-                        prose_slots: list[_ActiveSlot] = []
-                        tool_slots: list[_ActiveSlot] = []
-                        for slot in admitted_slots:
-                            dec = self.runtime.route_slot(slot.slot_id, max_k=rcfg.max_active_packs)
-                            pids = [p.pack_id for p in dec.packs]
-                            wts = [p.weight for p in dec.packs]
-                            self.runtime.set_slot_toolpacks(slot.slot_id, pids, wts)
-                            slot.routed_packs = [
-                                {"pack_id": p.pack_id, "name": p.name, "weight": p.weight}
-                                for p in dec.packs
-                            ]
-                            slot.router_confidence = dec.confidence
-                            slot.active_trie = self.runtime.get_trie_for_packs(pids, wts)
-                            self.metrics.observe_tooltree_route(dec)
-                            if dec.packs:
-                                tool_slots.append(slot)
-                            else:
-                                prose_slots.append(slot)
-                        tok_by_slot: dict[int, int] = {}
-                        if prose_slots:
-                            p_ids = [s.slot_id for s in prose_slots]
-                            p_toks = self.runtime.run_codi_batch(p_ids, num_steps=0)
-                            for sid_p, tok_p in zip(p_ids, p_toks):
-                                tok_by_slot[sid_p] = tok_p
-                        if tool_slots:
-                            t_ids = [s.slot_id for s in tool_slots]
-                            t_toks = self.runtime.run_codi_batch(t_ids, num_steps=rcfg.commit_steps)
-                            for sid_t, tok_t in zip(t_ids, t_toks):
-                                tok_by_slot[sid_t] = tok_t
-                        first_tokens = [tok_by_slot[s.slot_id] for s in admitted_slots]
+                        if self.runtime.uses_mid_layer_routing():
+                            # Upgrade #1: fused mid-network Layer 15/16 routing (eliminates extra commit forward)
+                            k_steps = int(
+                                self.runtime.codi_k_override
+                                if self.runtime.codi_k_override is not None
+                                else max(1, int(self.runtime.info.codi_k))
+                            )
+                            tp_by_id = {tp.pack_id: tp.branch_name for tp in self.runtime.list_toolpacks()}
+                            tok_by_slot: dict[int, int] = {}
+                            for slot in admitted_slots:
+                                sel = self.runtime.step_codi_mid_route(
+                                    slot.slot_id,
+                                    num_steps=k_steps,
+                                    max_k=rcfg.max_active_packs,
+                                )
+                                pids = [int(pid) for pid, _ in sel]
+                                wts = [float(w) for _, w in sel]
+                                slot.routed_packs = [
+                                    {"pack_id": pid, "name": tp_by_id.get(pid, f"pack-{pid}"), "weight": w}
+                                    for pid, w in sel
+                                ]
+                                slot.router_confidence = float(sel[0][1]) if sel else 1.0
+                                slot.active_trie = self.runtime.get_trie_for_packs(pids, wts)
+                                tok_by_slot[slot.slot_id] = self.runtime.run_codi_batch([slot.slot_id], num_steps=0)[0]
+                            first_tokens = [tok_by_slot[s.slot_id] for s in admitted_slots]
+                        else:
+                            self.runtime.step_codi_batch(slot_ids)
+                            prose_slots: list[_ActiveSlot] = []
+                            tool_slots: list[_ActiveSlot] = []
+                            for slot in admitted_slots:
+                                dec = self.runtime.route_slot(slot.slot_id, max_k=rcfg.max_active_packs)
+                                pids = [p.pack_id for p in dec.packs]
+                                wts = [p.weight for p in dec.packs]
+                                self.runtime.set_slot_toolpacks(slot.slot_id, pids, wts)
+                                slot.routed_packs = [
+                                    {"pack_id": p.pack_id, "name": p.name, "weight": p.weight}
+                                    for p in dec.packs
+                                ]
+                                slot.router_confidence = dec.confidence
+                                slot.active_trie = self.runtime.get_trie_for_packs(pids, wts)
+                                self.metrics.observe_tooltree_route(dec)
+                                if dec.packs:
+                                    tool_slots.append(slot)
+                                else:
+                                    prose_slots.append(slot)
+                            tok_by_slot = {}
+                            if prose_slots:
+                                p_ids = [s.slot_id for s in prose_slots]
+                                p_toks = self.runtime.run_codi_batch(p_ids, num_steps=0)
+                                for sid_p, tok_p in zip(p_ids, p_toks):
+                                    tok_by_slot[sid_p] = tok_p
+                            if tool_slots:
+                                t_ids = [s.slot_id for s in tool_slots]
+                                t_toks = self.runtime.run_codi_batch(t_ids, num_steps=rcfg.commit_steps)
+                                for sid_t, tok_t in zip(t_ids, t_toks):
+                                    tok_by_slot[sid_t] = tok_t
+                            first_tokens = [tok_by_slot[s.slot_id] for s in admitted_slots]
                     else:
                         first_tokens = self.runtime.run_codi_batch(slot_ids)
                     now = time.perf_counter()
