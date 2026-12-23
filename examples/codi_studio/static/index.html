@@ -1187,8 +1187,8 @@
         <div class="panel-box section-block">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:16px;">
             <div class="mode-tabs">
-              <button type="button" id="c-mode-offline" class="active" onclick="setCorpusMode('offline')" data-i18n="s3_offline">Offline Template (0 API, &lt; 3s)</button>
-              <button type="button" id="c-mode-llm" onclick="setCorpusMode('llm')" data-i18n="s3_llm">Teacher LLM / codi-server</button>
+              <button type="button" id="c-mode-llm" class="active" onclick="setCorpusMode('llm')" data-i18n="s3_llm">Teacher LLM / codi-server</button>
+              <button type="button" id="c-mode-offline" onclick="setCorpusMode('offline')" data-i18n="s3_offline">Offline Template (0 API, &lt; 3s)</button>
             </div>
             <button type="button" class="btn btn-primary" onclick="runGenCorpus()">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -1196,7 +1196,7 @@
             </button>
           </div>
 
-          <div id="c-llm-fields" style="display:none;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border);">
+          <div id="c-llm-fields" style="display:block;margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--border);">
             <div class="field-grid" style="margin-bottom:10px;">
               <div class="field">
                 <label>Teacher Preset (Local GPU / API)</label>
@@ -1867,7 +1867,7 @@ let state = {
   ws: null,
   projects: null,
   selectedModel: "Qwen/Qwen3.5-4B",
-  corpusMode: "offline",
+  corpusMode: "llm",
   toolsSchema: [],
   treeSpec: { branches: {} },
   selBranch: null,
@@ -3690,7 +3690,7 @@ function runGenCorpus() {
   const apiBase = document.getElementById("c-api-base").value.trim();
   const model = document.getElementById("c-model").value.trim();
   const apiKey = document.getElementById("c-api-key").value;
-  if (state.corpusMode === "teacher") {
+  if (state.corpusMode !== "offline") {
     if (!apiBase || !model) {
       showToast(es ? "Completá API Base URL y Model para usar Teacher LLM (o cambiá a Plantilla Offline)." : "Fill in API Base URL and Model for Teacher LLM (or switch to Offline Template).", "err");
       return;

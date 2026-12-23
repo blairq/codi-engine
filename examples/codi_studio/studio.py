@@ -1216,7 +1216,7 @@ class StudioApp:
             job.finish(1, {"error": "Missing tools_schema.json or tree_spec.json"})
             return
 
-        mode = str(params.get("mode") or "offline").strip()
+        mode = str(params.get("mode") or "llm").strip()
         language = str(params.get("language") or "es").strip()
         self.save_state({"language": language})
         per_tool = int(params.get("per_tool") or 30)
