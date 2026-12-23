@@ -174,6 +174,10 @@ class ToolpackTrainConfig:
     cdnv_loss_weight: float = 0.0
     lora_plus_ratio: float = 4.0
     exact_w4_quant: bool = False
+    minority_balance: bool = True
+    ema_decay: float = 0.0
+    use_rslora: bool = False
+    skip_router_latents: bool = False
     commit_steps: int = 1
     codi_k_override: Optional[int] = None
     tree_depth: int = 1
@@ -1093,27 +1097,36 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             flush=True,
         )
 
-    z_pos = extract_post_codi_latents(
-        model, tokenizer, [ex.prompt for ex in pos_train], codi_k=codi_k, device=cfg.device, progress_prefix="pos"
-    )
-    z_neg = (
-        extract_post_codi_latents(
-            model, tokenizer, [ex.prompt for ex in neg_examples], codi_k=codi_k, device=cfg.device, progress_prefix="neg"
+    if bool(getattr(cfg, "skip_router_latents", False)):
+        z_pos = np.zeros((1, hidden_size), dtype=np.float32)
+        z_pos[0, 0] = 1.0
+        z_neg = None
+        _tp('hecho=1 total=1 unidad=ejemplos detalle="Skipped legacy binary router latent extraction"')
+    else:
+        z_pos = extract_post_codi_latents(
+            model, tokenizer, [ex.prompt for ex in pos_train], codi_k=codi_k, device=cfg.device, progress_prefix="pos"
         )
-        if neg_examples
-        else None
-    )
+        z_neg = (
+            extract_post_codi_latents(
+                model, tokenizer, [ex.prompt for ex in neg_examples], codi_k=codi_k, device=cfg.device, progress_prefix="neg"
+            )
+            if neg_examples
+            else None
+        )
     _tp(f'resultado="ok extraer_latentes: pos={len(z_pos)}, neg={0 if z_neg is None else len(z_neg)}"')
 
     # ------------------------------------------------------------------
     # Phase 3: entrenar_lora (disable_adapter on prefill+K CODI, grad on commit+completion)
     # ------------------------------------------------------------------
+    use_rslora = bool(getattr(cfg, "use_rslora", False))
+    eff_lora_alpha = float(cfg.lora_alpha) * math.sqrt(float(cfg.lora_r)) if use_rslora else float(cfg.lora_alpha)
     lora_cfg = LoraConfig(
         r=int(cfg.lora_r),
         lora_alpha=float(cfg.lora_alpha),
         lora_dropout=float(cfg.lora_dropout),
         target_modules=peft_leaf_names,
         layers_to_transform=layers_to_transform,
+        use_rslora=use_rslora,
         bias="none",
         task_type="CAUSAL_LM",
     )
@@ -1302,25 +1315,32 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     pool_idx = 0
     rng_shuf = random.Random(cfg.seed)
     # Track per-example weights & losses for round-1 minority balancing (#14) + round-2 Hard-Example Boosting (#3)
-    fn_counts: dict[str, int] = {}
-    ex_fn_tags: list[str] = []
-    for ex_item in train_pool:
-        m_t = re.search(r"<function=([^>\s]+)>", ex_item.completion or "")
-        tag = m_t.group(1) if m_t else ("__prose__" if ex_item.kind == "prose" else "__other__")
-        ex_fn_tags.append(tag)
-        fn_counts[tag] = fn_counts.get(tag, 0) + 1
-    mean_cnt = float(len(train_pool)) / max(1.0, float(len(fn_counts)))
-    raw_init_w = [
-        min(2.0, max(0.75, (mean_cnt / max(1.0, float(fn_counts[tag]))) ** 0.35))
-        for tag in ex_fn_tags
-    ]
-    mean_init_w = sum(raw_init_w) / max(1.0, float(len(raw_init_w)))
-    ex_weights: list[float] = [w / max(mean_init_w, 1e-6) for w in raw_init_w]
+    if bool(getattr(cfg, "minority_balance", True)):
+        fn_counts: dict[str, int] = {}
+        ex_fn_tags: list[str] = []
+        for ex_item in train_pool:
+            m_t = re.search(r"<function=([^>\s]+)>", ex_item.completion or "")
+            tag = m_t.group(1) if m_t else ("__prose__" if ex_item.kind == "prose" else "__other__")
+            ex_fn_tags.append(tag)
+            fn_counts[tag] = fn_counts.get(tag, 0) + 1
+        mean_cnt = float(len(train_pool)) / max(1.0, float(len(fn_counts)))
+        raw_init_w = [
+            min(2.0, max(0.75, (mean_cnt / max(1.0, float(fn_counts[tag]))) ** 0.35))
+            for tag in ex_fn_tags
+        ]
+        mean_init_w = sum(raw_init_w) / max(1.0, float(len(raw_init_w)))
+        ex_weights: list[float] = [w / max(mean_init_w, 1e-6) for w in raw_init_w]
+    else:
+        ex_weights = [1.0] * len(train_pool)
+    ema_decay = float(getattr(cfg, "ema_decay", 0.0) or 0.0)
+    ema_start = int(total_steps * 0.65)
+    ema_shadow: dict[str, torch.Tensor] = {}
     ex_last_loss: list[float] = [0.0] * len(train_pool)
     pool_order: list[int] = list(range(len(train_pool)))
     rng_shuf.shuffle(pool_order)
     boost_triggered = False
-    boost_step = max(1, total_steps // 2)
+    # Never trigger hard-example boosting before at least 1 full epoch has been seen!
+    boost_step = max(steps_per_epoch, total_steps // 2)
 
     def _differentiable_cdnv_loss(zs: list[torch.Tensor], lbls: list[str]) -> Optional[torch.Tensor]:
         """Differentiable pairwise directional CDNV loss (F_link) over commit latents."""
@@ -1361,7 +1381,11 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             k_hard = max(1, int(round(len(train_pool) * float(cfg.hard_boost_fraction))))
             ranked = sorted(range(len(train_pool)), key=lambda idx_e: ex_last_loss[idx_e], reverse=True)
             hard_set = set(ranked[:k_hard])
-            raw_w = [float(cfg.hard_boost_weight) if i in hard_set else 1.0 for i in range(len(train_pool))]
+            # Multiply (do not overwrite!) round-1 minority weights so rare tools stay protected
+            raw_w = [
+                ex_weights[i] * (float(cfg.hard_boost_weight) if i in hard_set else 1.0)
+                for i in range(len(train_pool))
+            ]
             mean_w = sum(raw_w) / float(len(raw_w))
             ex_weights = [w / max(mean_w, 1e-6) for w in raw_w]
             thr_loss = ex_last_loss[ranked[min(k_hard - 1, len(ranked) - 1)]]
@@ -1464,7 +1488,23 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
         optimizer.step()
         step += 1
+        if 0.0 < ema_decay < 1.0 and step >= ema_start:
+            with torch.no_grad():
+                for n_p, p in peft_model.named_parameters():
+                    if not p.requires_grad:
+                        continue
+                    if n_p not in ema_shadow:
+                        ema_shadow[n_p] = p.detach().float().clone()
+                    else:
+                        ema_shadow[n_p].mul_(ema_decay).add_(p.detach().float(), alpha=(1.0 - ema_decay))
         _tp(f'hecho={step} total={total_steps} unidad=pasos detalle="loss={step_loss:.4f} lr={lr_cur:.2e}"')
+
+    if ema_shadow:
+        with torch.no_grad():
+            for n_p, p in peft_model.named_parameters():
+                if n_p in ema_shadow:
+                    p.data.copy_(ema_shadow[n_p].to(p.dtype))
+        print(f"[train_toolpack] Applied Trajectory-EMA (decay={ema_decay:.2f}, start={ema_start}/{total_steps}) to {len(ema_shadow)} LoRA tensors", flush=True)
 
     _tp(f'resultado="ok entrenar_lora: {total_steps} steps, final_loss={step_loss:.4f}"')
 
@@ -1540,7 +1580,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         num_layers=num_layers,
-        lora_alpha=cfg.lora_alpha,
+        lora_alpha=eff_lora_alpha,
         hadamard_rotated=is_rotated,
         sign_seed=sign_seed,
         had_down_block=had_down_block,
@@ -1578,7 +1618,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             tid,
             a_w,
             b_w,
-            lora_alpha=cfg.lora_alpha,
+            lora_alpha=eff_lora_alpha,
             rotate_hadamard=is_rotated,
             signs=signs_np,
             h_outer=h_outer_np,
@@ -1600,7 +1640,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                     base_w,
                     a_w,
                     b_w,
-                    lora_alpha=cfg.lora_alpha,
+                    lora_alpha=eff_lora_alpha,
                     signs=signs_np,
                     h_outer=h_outer_np,
                     rmsnorm_scale=g_scale,
