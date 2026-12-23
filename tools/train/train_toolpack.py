@@ -83,6 +83,18 @@ TOOLPACK_PROFILES: dict[str, dict[str, Any]] = {
             LoraTargetId.MLP_DOWN,
         ],
     },
+    "toolpack_std_k": {
+        "layer_range": "upper_half",
+        "targets": [
+            LoraTargetId.GDN_IN_QKV,
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_Q_PROJ,
+            LoraTargetId.ATTN_K_PROJ,
+            LoraTargetId.ATTN_V_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
     "toolpack_rich": {
         "layer_range": "upper_half",
         "targets": [
@@ -178,6 +190,20 @@ class ToolpackTrainConfig:
     ema_decay: float = 0.0
     use_rslora: bool = False
     skip_router_latents: bool = False
+    lora_prefill: bool = False
+    intent_first: bool = False
+    asvd_energy: float = 0.0
+    asvd_dual_output: str = ""
+    value_focus_loss: bool = False
+    param_loss_cap: float = 0.0
+    codi_distill_weight: float = 0.0
+    simpo_steps: int = 0
+    simpo_beta: float = 2.0
+    simpo_gamma: float = 0.5
+    save_lora_ckpt: str = ""
+    init_lora_ckpt: str = ""
+    skip_sft: bool = False
+    label_smoothing: float = 0.0
     commit_steps: int = 1
     codi_k_override: Optional[int] = None
     tree_depth: int = 1
@@ -1258,6 +1284,136 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     _tp(f'fase=entrenar_lora detalle="Training branch LoRA ({cfg.profile}, r={cfg.lora_r}, {total_steps} steps, commit={cfg.commit_steps})"')
     _tp(f'hecho=0 total={total_steps} unidad=pasos detalle="Starting LoRA training"')
 
+    def _encode_active_vocab(text: str) -> list[int]:
+        """Encode text using only tokens in `.bacodi` active_vocab (generic BPE subword fallback
+        so pruned OOV tokens never degrade to UNK in C++ runtime)."""
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        if active_vocab_set is None or not bool(getattr(cfg, "exact_w4_quant", False)):
+            return ids
+        out_ids: list[int] = []
+        for tid in ids:
+            if tid in active_vocab_set:
+                out_ids.append(tid)
+                continue
+            piece = tokenizer.decode([tid], skip_special_tokens=False)
+            if piece.startswith(" ") and len(piece) > 1:
+                cand = tokenizer.encode(" ", add_special_tokens=False) + tokenizer.encode(piece[1:], add_special_tokens=False)
+                if all(x in active_vocab_set for x in cand):
+                    out_ids.extend(cand)
+                    continue
+            for ch in piece:
+                out_ids.extend(tokenizer.encode(ch, add_special_tokens=False))
+        return out_ids
+
+    def _compute_decomposed_loss(loss_tok: torch.Tensor, c_ids_list: list[int], is_tool: bool) -> torch.Tensor:
+        """100% domain-agnostic Orthogonal Decomposed Loss for `<tool_call>` grammar:
+          L = 0.50 * mean(L_fn) + 0.40 * wmean(L_param) + 0.10 * mean(L_syntax)
+        Eliminates length/parameter-count skew in function-selection gradients across 0..N-param tools.
+        """
+        if not is_tool or not c_ids_list:
+            return loss_tok.mean()
+        n_tok = len(c_ids_list)
+        fn_w = [0.0] * n_tok
+        param_w = [0.0] * n_tok
+        syn_w = [0.0] * n_tok
+        state = "syntax"  # syntax | fn | pname | pval
+        buf = ""
+        for ti, tid in enumerate(c_ids_list):
+            piece = tokenizer.decode([tid], skip_special_tokens=False)
+            buf += piece
+            if state == "syntax":
+                if "<function=" in buf:
+                    state = "fn"
+                    buf = buf.split("<function=", 1)[-1]
+                    if buf and not buf.startswith(">"):
+                        fn_w[ti] = 1.0
+                    else:
+                        syn_w[ti] = 1.0
+                elif "<parameter=" in buf:
+                    state = "pname"
+                    buf = buf.split("<parameter=", 1)[-1]
+                    if buf and not buf.startswith(">"):
+                        param_w[ti] = 1.0
+                    else:
+                        syn_w[ti] = 1.0
+                else:
+                    syn_w[ti] = 1.0
+            elif state == "fn":
+                if ">" in piece:
+                    if piece.strip() == ">":
+                        syn_w[ti] = 1.0
+                    else:
+                        fn_w[ti] = 1.0
+                    state = "syntax"
+                    buf = ""
+                else:
+                    fn_w[ti] = 1.0
+            elif state == "pname":
+                if ">" in piece:
+                    if piece.strip() == ">":
+                        syn_w[ti] = 1.0
+                    else:
+                        param_w[ti] = 1.0
+                    state = "pval"
+                    buf = ""
+                else:
+                    param_w[ti] = 1.0
+            elif state == "pval":
+                if "</parameter>" in buf or "</" in piece:
+                    syn_w[ti] = 1.0
+                    if "</parameter>" in buf:
+                        state = "syntax"
+                        buf = ""
+                elif piece.strip() == "":
+                    syn_w[ti] = 1.0
+                else:
+                    param_w[ti] = 2.0  # 2x weight on parameter value vs parameter key inside param block
+
+        fn_t = torch.tensor(fn_w, dtype=loss_tok.dtype, device=loss_tok.device)
+        pr_t = torch.tensor(param_w, dtype=loss_tok.dtype, device=loss_tok.device)
+        sy_t = torch.tensor(syn_w, dtype=loss_tok.dtype, device=loss_tok.device)
+
+        total = torch.zeros((), dtype=loss_tok.dtype, device=loss_tok.device)
+        fn_sum = fn_t.sum()
+        pr_sum = pr_t.sum()
+        sy_sum = sy_t.sum()
+        cap_c = float(getattr(cfg, "param_loss_cap", 0.0) or 0.0)
+        if cap_c > 0.0:
+            # Generic M-estimator (Huber/log-capped parameter loss): full linear gradient on
+            # structured values (L < c), logarithmic damping on irreducible high-entropy free text.
+            fn_coef, pr_coef, sy_coef = 0.55, 0.35, 0.10
+            loss_param_eff = cap_c * torch.log1p(loss_tok / cap_c)
+        else:
+            fn_coef, pr_coef, sy_coef = 0.50, 0.40, 0.10
+            loss_param_eff = loss_tok
+        if fn_sum > 0:
+            total = total + fn_coef * ((loss_tok * fn_t).sum() / fn_sum)
+        if pr_sum > 0:
+            total = total + pr_coef * ((loss_param_eff * pr_t).sum() / pr_sum)
+        if sy_sum > 0:
+            total = total + sy_coef * ((loss_tok * sy_t).sum() / sy_sum)
+        if fn_sum == 0 and pr_sum == 0:
+            return loss_tok.mean()
+        return total
+
+    def _build_generic_symbolic_cot(completion_str: str, is_tool: bool) -> str:
+        """100% domain-agnostic compact symbolic plan extracted from XML `<tool_call>` grammar
+        for intra-branch CODI latent self-distillation (never emitted at inference time)."""
+        if not is_tool or not completion_str:
+            return "Plan: direct_response\n"
+        m_f = re.search(r"<function=([^>\s]+)>", completion_str)
+        if not m_f:
+            return "Plan: direct_response\n"
+        fn_n = m_f.group(1).strip()
+        p_pairs = [
+            (k.strip(), v.strip())
+            for k, v in re.findall(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", completion_str, flags=re.S)
+        ]
+        if p_pairs:
+            body = ", ".join(f"{k}={v}" for k, v in p_pairs[:6])
+            return f"Plan: fn={fn_n} | {body}\n"
+        return f"Plan: fn={fn_n}\n"
+
     def _compute_token_weights(c_ids_list: list[int], is_tool: bool) -> list[float]:
         if not is_tool or not c_ids_list:
             return [1.0] * len(c_ids_list)
@@ -1288,6 +1444,23 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 weights[ti] = 1.5
         return weights
 
+    def _split_intent_first_prompt(prompt_str: str) -> tuple[str, str]:
+        """Split `<|im_start|>user\nEstado: ...\nPedido: ...\n<|im_end|>...` into
+        Causal Fork `(prefix_intent, suffix_state)` so Branch B computes
+        `[prefix_intent (LoRA OFF)] -> [suffix_state (LoRA ON)]`."""
+        m_u = re.search(r"(<\|im_start\|>user\n)(.*?)(<\|im_end\|>.*)", prompt_str, flags=re.S)
+        if not m_u:
+            return "", prompt_str
+        from codi_runtime.state_filter import split_state_and_intent
+
+        pre, ut, suf = m_u.group(1), m_u.group(2), m_u.group(3)
+        st, lbl, intent = split_state_and_intent(ut)
+        if not st:
+            return "", prompt_str
+        lbl_c = (lbl or "Estado").strip()
+        st_s = json.dumps(st, ensure_ascii=False, separators=(",", ":")) if isinstance(st, dict) else str(st).strip()
+        return f"{pre}{intent.strip()}", f"\n{lbl_c}: {st_s}{suf}"
+
     # LoRA+ differential LR (Hayou et al., 2024): lr(lora_B) = lora_plus_ratio * lr(lora_A)
     lora_a_params, lora_b_params, other_params = [], [], []
     for n_p, p in peft_model.named_parameters():
@@ -1311,7 +1484,22 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     backbone = _get_backbone(peft_model)
     lm_head = peft_model.get_base_model().lm_head
 
+    # Optional LoRA checkpoint initialization (for chaining SimPO / stage-2 refinement cleanly)
+    init_ckpt_s = str(getattr(cfg, "init_lora_ckpt", "") or "").strip()
+    if init_ckpt_s:
+        ckpt_state = torch.load(init_ckpt_s, map_location=cfg.device, weights_only=True)
+        loaded_n = 0
+        with torch.no_grad():
+            for n_p, p in peft_model.named_parameters():
+                if n_p in ckpt_state:
+                    p.data.copy_(ckpt_state[n_p].to(device=p.device, dtype=p.dtype))
+                    loaded_n += 1
+        print(f"[train_toolpack] Loaded {loaded_n} LoRA tensors from {init_ckpt_s}", flush=True)
+
     step = 0
+    step_loss = 0.0
+    if bool(getattr(cfg, "skip_sft", False)):
+        total_steps = 0
     pool_idx = 0
     rng_shuf = random.Random(cfg.seed)
     # Track per-example weights & losses for round-1 minority balancing (#14) + round-2 Hard-Example Boosting (#3)
@@ -1418,61 +1606,172 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             ex = train_pool[ex_idx]
             pool_idx += 1
 
-            p_ids = tokenizer.encode(ex.prompt, add_special_tokens=False)
-            c_ids = tokenizer.encode(ex.completion, add_special_tokens=False)
+            p_ids = _encode_active_vocab(ex.prompt)
+            c_ids = _encode_active_vocab(ex.completion)
             if not p_ids or not c_ids:
                 continue
 
-            # 1) Prefill + K CODI steps on FROZEN base (adapter disabled, no_grad)
-            with peft_model.disable_adapter(), torch.no_grad():
-                inp = torch.tensor([p_ids], dtype=torch.long, device=cfg.device)
-                out, z_cur = _extract_last_layer_pre_norm(backbone, input_ids=inp, use_cache=True)
-                pkv = out.past_key_values
-                for _ in range(codi_k):
-                    z_normed = backbone.norm(z_cur.unsqueeze(1))
-                    out, z_cur = _extract_last_layer_pre_norm(
-                        backbone, inputs_embeds=z_normed, past_key_values=pkv, use_cache=True
+            if bool(getattr(cfg, "lora_prefill", False)):
+                # Test 2 / Test 3 / Micro-CODI: LoRA-Active Prefill (K_exec_frozen=0, optional m* Micro-CODI steps with LoRA ON)
+                m_micro = max(0, int(cfg.commit_steps))
+                if bool(getattr(cfg, "intent_first", False)):
+                    pref_s, suff_s = _split_intent_first_prompt(ex.prompt)
+                else:
+                    pref_s, suff_s = "", ex.prompt
+
+                if pref_s:
+                    # Exact Causal Fork parity: frozen prefix [intent] (LoRA OFF) -> [state] (LoRA ON) -> optional m_micro CODI -> completion
+                    pref_ids = tokenizer.encode(pref_s, add_special_tokens=False)
+                    suff_ids = tokenizer.encode(suff_s, add_special_tokens=False)
+                    with peft_model.disable_adapter(), torch.no_grad():
+                        out_pre = backbone(
+                            input_ids=torch.tensor([pref_ids], dtype=torch.long, device=cfg.device),
+                            use_cache=True,
+                        )
+                        pkv_0 = out_pre.past_key_values
+                    pkv_grad = _clone_past_key_values(pkv_0)
+                    if m_micro == 0:
+                        tail_ids = suff_ids + c_ids[:-1]
+                        out_tail = backbone(
+                            input_ids=torch.tensor([tail_ids], dtype=torch.long, device=cfg.device),
+                            past_key_values=pkv_grad,
+                            use_cache=True,
+                        )
+                        h_comp = out_tail.last_hidden_state[:, len(suff_ids) - 1 :, :]
+                        logits_all = lm_head(h_comp)
+                    else:
+                        out_s, z_cur = _extract_last_layer_pre_norm(
+                            backbone,
+                            input_ids=torch.tensor([suff_ids], dtype=torch.long, device=cfg.device),
+                            past_key_values=pkv_grad,
+                            use_cache=True,
+                        )
+                        pkv_grad = out_s.past_key_values
+                        out_c = None
+                        for _ in range(m_micro):
+                            z_normed = backbone.norm(z_cur.unsqueeze(1))
+                            out_c, z_cur = _extract_last_layer_pre_norm(
+                                backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
+                            )
+                            pkv_grad = out_c.past_key_values
+                        logits_first = lm_head(out_c.last_hidden_state)
+                        if len(c_ids) > 1:
+                            out_comp = backbone(
+                                input_ids=torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device),
+                                past_key_values=pkv_grad,
+                                use_cache=True,
+                            )
+                            logits_all = torch.cat([logits_first, lm_head(out_comp.last_hidden_state)], dim=1)
+                        else:
+                            logits_all = logits_first
+                elif m_micro == 0:
+                    # Single causal forward pass with LoRA ON across full [Estado + intent + completion]
+                    full_ids = p_ids + c_ids[:-1]
+                    out_full = backbone(
+                        input_ids=torch.tensor([full_ids], dtype=torch.long, device=cfg.device),
+                        use_cache=False,
                     )
-                    pkv = out.past_key_values
-
-            # 2) Detach KV/GDN state and run commit_steps + completion WITH LoRA enabled
-            #    Use _extract_last_layer_pre_norm so backbone.norm is never applied twice!
-            pkv_grad = _clone_past_key_values(pkv)
-            z_in = z_cur.detach()
-            out_c = None
-            for _ in range(max(1, cfg.commit_steps)):
-                z_normed = backbone.norm(z_in.unsqueeze(1))
-                out_c, z_in = _extract_last_layer_pre_norm(
-                    backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
-                )
-                pkv_grad = out_c.past_key_values
-
-            if cfg.cdnv_loss_weight > 0.0:
-                batch_z_cdnv.append(z_in.squeeze(0))
-                m_fn = re.search(r"<function=([^>\s]+)>", ex.completion or "")
-                batch_lbl_cdnv.append(m_fn.group(1) if m_fn else ("prose" if ex.kind == "prose" else "other"))
-
-            # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
-            logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
-            if len(c_ids) > 1:
-                comp_in = torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device)
-                out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=True)
-                logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
-                logits_all = torch.cat([logits_first, logits_rest], dim=1)
+                    h_comp = out_full.last_hidden_state[:, len(p_ids) - 1 :, :]
+                    logits_all = lm_head(h_comp)
+                else:
+                    # Fiber-Bundle Micro-CODI: LoRA-Active Prefill + m_micro continuous latent reasoning steps (LoRA ON!)
+                    out_p, z_cur = _extract_last_layer_pre_norm(
+                        backbone,
+                        input_ids=torch.tensor([p_ids], dtype=torch.long, device=cfg.device),
+                        use_cache=True,
+                    )
+                    pkv_grad = out_p.past_key_values
+                    out_c = None
+                    for _ in range(m_micro):
+                        z_normed = backbone.norm(z_cur.unsqueeze(1))
+                        out_c, z_cur = _extract_last_layer_pre_norm(
+                            backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
+                        )
+                        pkv_grad = out_c.past_key_values
+                    logits_first = lm_head(out_c.last_hidden_state)
+                    if len(c_ids) > 1:
+                        out_comp = backbone(
+                            input_ids=torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device),
+                            past_key_values=pkv_grad,
+                            use_cache=True,
+                        )
+                        logits_all = torch.cat([logits_first, lm_head(out_comp.last_hidden_state)], dim=1)
+                    else:
+                        logits_all = logits_first
             else:
-                logits_all = logits_first
+                # 1) Prefill + K CODI steps on FROZEN base (adapter disabled, no_grad)
+                with peft_model.disable_adapter(), torch.no_grad():
+                    inp = torch.tensor([p_ids], dtype=torch.long, device=cfg.device)
+                    out, z_cur = _extract_last_layer_pre_norm(backbone, input_ids=inp, use_cache=True)
+                    pkv = out.past_key_values
+                    for _ in range(codi_k):
+                        z_normed = backbone.norm(z_cur.unsqueeze(1))
+                        out, z_cur = _extract_last_layer_pre_norm(
+                            backbone, inputs_embeds=z_normed, past_key_values=pkv, use_cache=True
+                        )
+                        pkv = out.past_key_values
+
+                # 2) Detach KV/GDN state and run commit_steps + completion WITH LoRA enabled
+                #    Use _extract_last_layer_pre_norm so backbone.norm is never applied twice!
+                pkv_grad = _clone_past_key_values(pkv)
+                z_in = z_cur.detach()
+                out_c = None
+                for _ in range(max(1, cfg.commit_steps)):
+                    z_normed = backbone.norm(z_in.unsqueeze(1))
+                    out_c, z_in = _extract_last_layer_pre_norm(
+                        backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
+                    )
+                    pkv_grad = out_c.past_key_values
+
+                if cfg.cdnv_loss_weight > 0.0:
+                    batch_z_cdnv.append(z_in.squeeze(0))
+                    m_fn = re.search(r"<function=([^>\s]+)>", ex.completion or "")
+                    batch_lbl_cdnv.append(m_fn.group(1) if m_fn else ("prose" if ex.kind == "prose" else "other"))
+
+                # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
+                logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
+                if len(c_ids) > 1:
+                    comp_in = torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device)
+                    out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=True)
+                    logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
+                    logits_all = torch.cat([logits_first, logits_rest], dim=1)
+                else:
+                    logits_all = logits_first
 
             targets_t = torch.tensor([c_ids], dtype=torch.long, device=cfg.device)
-            loss_tok = F.cross_entropy(logits_all.reshape(-1, logits_all.shape[-1]), targets_t.reshape(-1), reduction="none")
-            tok_w = torch.tensor(
-                _compute_token_weights(c_ids, ex.kind != "prose"),
-                dtype=loss_tok.dtype,
-                device=loss_tok.device,
+            ls_val = max(0.0, min(0.25, float(getattr(cfg, "label_smoothing", 0.0) or 0.0)))
+            loss_tok = F.cross_entropy(
+                logits_all.reshape(-1, logits_all.shape[-1]),
+                targets_t.reshape(-1),
+                reduction="none",
+                label_smoothing=ls_val,
             )
-            if cfg.per_example_norm:
-                loss_ex = (loss_tok * tok_w).sum() / tok_w.sum().clamp_min(1e-6)
+            if bool(getattr(cfg, "value_focus_loss", False)):
+                loss_ex = _compute_decomposed_loss(loss_tok, c_ids, ex.kind != "prose")
             else:
-                loss_ex = (loss_tok * tok_w).sum() / float(max(1, len(c_ids)))
+                tok_w = torch.tensor(
+                    _compute_token_weights(c_ids, ex.kind != "prose"),
+                    dtype=loss_tok.dtype,
+                    device=loss_tok.device,
+                )
+                if cfg.per_example_norm:
+                    loss_ex = (loss_tok * tok_w).sum() / tok_w.sum().clamp_min(1e-6)
+                else:
+                    loss_ex = (loss_tok * tok_w).sum() / float(max(1, len(c_ids)))
+
+            # Optional intra-branch CODI latent CoT self-distillation on S^{D-1}
+            codi_w = float(getattr(cfg, "codi_distill_weight", 0.0) or 0.0)
+            if codi_w > 0.0 and not bool(getattr(cfg, "lora_prefill", False)):
+                cot_str = _build_generic_symbolic_cot(ex.completion, ex.kind != "prose")
+                cot_ids = _encode_active_vocab(cot_str)
+                if cot_ids:
+                    with torch.no_grad():
+                        tea_inp = torch.tensor([p_ids + cot_ids], dtype=torch.long, device=cfg.device)
+                        _, h_tea = _extract_last_layer_pre_norm(backbone, input_ids=tea_inp, use_cache=False)
+                    u_stu = F.normalize(z_in.float(), dim=-1)
+                    u_tea = F.normalize(h_tea.detach().float(), dim=-1)
+                    loss_codi_align = (1.0 - (u_stu * u_tea).sum(dim=-1)).mean()
+                    loss_ex = loss_ex + codi_w * loss_codi_align
             raw_val = float(loss_ex.detach().item())
             ex_last_loss[ex_idx] = raw_val
             weighted_loss = loss_ex * float(ex_weights[ex_idx])
@@ -1506,7 +1805,186 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                     p.data.copy_(ema_shadow[n_p].to(p.dtype))
         print(f"[train_toolpack] Applied Trajectory-EMA (decay={ema_decay:.2f}, start={ema_start}/{total_steps}) to {len(ema_shadow)} LoRA tensors", flush=True)
 
-    _tp(f'resultado="ok entrenar_lora: {total_steps} steps, final_loss={step_loss:.4f}"')
+    # Optional Reference-Free Intra-Branch Mini-SimPO refinement (100% domain-agnostic)
+    simpo_steps = int(getattr(cfg, "simpo_steps", 0) or 0)
+    if simpo_steps > 0 and pos_train:
+        beta_sp = float(getattr(cfg, "simpo_beta", 2.0) or 2.0)
+        gamma_sp = float(getattr(cfg, "simpo_gamma", 0.5) or 0.5)
+        t_sp0 = time.perf_counter()
+
+        # 1) Build stratified index by function name + mine on-policy greedy errors & hard counterfactuals
+        by_fn_ex: dict[str, list[Any]] = {}
+        for ex_it in pos_train:
+            m_f = re.search(r"<function=([^>\s]+)>", ex_it.completion or "")
+            by_fn_ex.setdefault(m_f.group(1) if m_f else "__other__", []).append(ex_it)
+
+        rng_sp = random.Random(cfg.seed + 99)
+        mine_candidates: list[Any] = []
+        fn_keys = sorted(by_fn_ex.keys())
+        per_fn_cap = max(2, 48 // max(1, len(fn_keys)))
+        for fk in fn_keys:
+            pool_fk = list(by_fn_ex[fk])
+            rng_sp.shuffle(pool_fk)
+            mine_candidates.extend(pool_fk[:per_fn_cap])
+        mine_candidates = mine_candidates[:48]
+
+        simpo_pairs: list[tuple[Any, str]] = []  # (chosen_ex, rejected_completion)
+        peft_model.eval()
+        eos_id_sp = tokenizer.eos_token_id
+        im_end_id_sp = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        stop_ids_sp = {x for x in (eos_id_sp, im_end_id_sp) if isinstance(x, int) and x >= 0}
+
+        with torch.no_grad():
+            for ex_m in mine_candidates:
+                mp_ids = _encode_active_vocab(ex_m.prompt)
+                if not mp_ids:
+                    continue
+                with peft_model.disable_adapter():
+                    out_m, z_m = _extract_last_layer_pre_norm(
+                        backbone, input_ids=torch.tensor([mp_ids], dtype=torch.long, device=cfg.device), use_cache=True
+                    )
+                    pkv_m = out_m.past_key_values
+                    for _ in range(codi_k):
+                        zn = backbone.norm(z_m.unsqueeze(1))
+                        out_m, z_m = _extract_last_layer_pre_norm(
+                            backbone, inputs_embeds=zn, past_key_values=pkv_m, use_cache=True
+                        )
+                        pkv_m = out_m.past_key_values
+                out_cm = None
+                for _ in range(max(1, cfg.commit_steps)):
+                    zn = backbone.norm(z_m.unsqueeze(1))
+                    out_cm, z_m = _extract_last_layer_pre_norm(
+                        backbone, inputs_embeds=zn, past_key_values=pkv_m, use_cache=True
+                    )
+                    pkv_m = out_cm.past_key_values
+                tok_cur = int(lm_head(out_cm.last_hidden_state)[:, -1, :].argmax(dim=-1).item())
+                gen_m = [tok_cur]
+                for _ in range(44):
+                    if tok_cur in stop_ids_sp:
+                        break
+                    out_g = backbone(
+                        input_ids=torch.tensor([[tok_cur]], dtype=torch.long, device=cfg.device),
+                        past_key_values=pkv_m,
+                        use_cache=True,
+                    )
+                    pkv_m = out_g.past_key_values
+                    tok_cur = int(lm_head(out_g.last_hidden_state)[:, -1, :].argmax(dim=-1).item())
+                    gen_m.append(tok_cur)
+                got_str = tokenizer.decode(gen_m, skip_special_tokens=False)
+                if got_str.strip() != (ex_m.completion or "").strip() and "<function=" in got_str:
+                    simpo_pairs.append((ex_m, got_str))
+
+        n_onpolicy = len(simpo_pairs)
+        # Top up with domain-agnostic intra-branch counterfactual pairs (cross-tool + same-tool value swap)
+        target_pairs = max(64, simpo_steps * 4)
+        all_pos_shuf = list(pos_train)
+        rng_sp.shuffle(all_pos_shuf)
+        for ex_c in all_pos_shuf:
+            if len(simpo_pairs) >= target_pairs:
+                break
+            m_f = re.search(r"<function=([^>\s]+)>", ex_c.completion or "")
+            fn_c = m_f.group(1) if m_f else ""
+            # 50% same-tool different-params negative, 50% cross-tool negative
+            same_cands = [x.completion for x in by_fn_ex.get(fn_c, []) if x.completion != ex_c.completion]
+            other_fns = [fk for fk in fn_keys if fk != fn_c]
+            if same_cands and (not other_fns or rng_sp.random() < 0.50):
+                simpo_pairs.append((ex_c, rng_sp.choice(same_cands)))
+            elif other_fns:
+                alt_fn = rng_sp.choice(other_fns)
+                simpo_pairs.append((ex_c, rng_sp.choice(by_fn_ex[alt_fn]).completion))
+
+        print(
+            f"[train_toolpack] Mini-SimPO starting ({simpo_steps} steps, beta={beta_sp}, gamma={gamma_sp}): "
+            f"{n_onpolicy} on-policy hard errors + {len(simpo_pairs) - n_onpolicy} counterfactual pairs "
+            f"(mined in {time.perf_counter() - t_sp0:.1f}s)",
+            flush=True,
+        )
+
+        peft_model.train()
+        sp_lr = cfg.lr * 0.20
+        sp_opt = torch.optim.AdamW(
+            [
+                {"params": lora_a_params + other_params, "lr": sp_lr},
+                {"params": lora_b_params, "lr": sp_lr * min(4.0, lp_ratio)},
+            ],
+            weight_decay=0.01,
+        )
+
+        def _score_seq(pkv_base: Any, z_base: torch.Tensor, seq_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+            pkv_s = _clone_past_key_values(pkv_base)
+            z_s = z_base.detach()
+            out_cs = None
+            for _ in range(max(1, cfg.commit_steps)):
+                zn = backbone.norm(z_s.unsqueeze(1))
+                out_cs, z_s = _extract_last_layer_pre_norm(
+                    backbone, inputs_embeds=zn, past_key_values=pkv_s, use_cache=True
+                )
+                pkv_s = out_cs.past_key_values
+            lg_first = lm_head(out_cs.last_hidden_state)
+            if len(seq_ids) > 1:
+                out_r = backbone(
+                    input_ids=torch.tensor([seq_ids[:-1]], dtype=torch.long, device=cfg.device),
+                    past_key_values=pkv_s,
+                    use_cache=True,
+                )
+                lg_all = torch.cat([lg_first, lm_head(out_r.last_hidden_state)], dim=1)
+            else:
+                lg_all = lg_first
+            tgt = torch.tensor([seq_ids], dtype=torch.long, device=cfg.device)
+            nll = F.cross_entropy(lg_all.reshape(-1, lg_all.shape[-1]), tgt.reshape(-1), reduction="none")
+            return -nll.mean(), nll
+
+        sp_accum = 4
+        sp_idx = 0
+        rng_sp.shuffle(simpo_pairs)
+        for sp_step in range(1, simpo_steps + 1):
+            sp_opt.zero_grad(set_to_none=True)
+            sp_loss_val = 0.0
+            for _ in range(sp_accum):
+                if sp_idx >= len(simpo_pairs):
+                    rng_sp.shuffle(simpo_pairs)
+                    sp_idx = 0
+                ex_p, rej_s = simpo_pairs[sp_idx]
+                sp_idx += 1
+                pp_ids = _encode_active_vocab(ex_p.prompt)
+                cw_ids = _encode_active_vocab(ex_p.completion)
+                rl_ids = _encode_active_vocab(rej_s)
+                if not pp_ids or not cw_ids or not rl_ids:
+                    continue
+                with peft_model.disable_adapter(), torch.no_grad():
+                    out_sp, z_sp = _extract_last_layer_pre_norm(
+                        backbone, input_ids=torch.tensor([pp_ids], dtype=torch.long, device=cfg.device), use_cache=True
+                    )
+                    pkv_sp = out_sp.past_key_values
+                    for _ in range(codi_k):
+                        zn = backbone.norm(z_sp.unsqueeze(1))
+                        out_sp, z_sp = _extract_last_layer_pre_norm(
+                            backbone, inputs_embeds=zn, past_key_values=pkv_sp, use_cache=True
+                        )
+                        pkv_sp = out_sp.past_key_values
+                lp_w, nll_w = _score_seq(pkv_sp, z_sp, cw_ids)
+                lp_l, _ = _score_seq(pkv_sp, z_sp, rl_ids)
+                margin_sp = beta_sp * (lp_w - lp_l) - gamma_sp
+                sft_anchor = _compute_decomposed_loss(nll_w, cw_ids, ex_p.kind != "prose") if bool(getattr(cfg, "value_focus_loss", False)) else nll_w.mean()
+                loss_pair = -F.logsigmoid(margin_sp) + 0.30 * sft_anchor
+                (loss_pair / float(sp_accum)).backward()
+                sp_loss_val += float(loss_pair.detach().item()) / float(sp_accum)
+            if cfg.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)
+            sp_opt.step()
+            if sp_step % 5 == 0 or sp_step == simpo_steps:
+                print(f"[train_toolpack] Mini-SimPO step {sp_step}/{simpo_steps}: loss={sp_loss_val:.4f}", flush=True)
+        print(f"[train_toolpack] Mini-SimPO finished in {time.perf_counter() - t_sp0:.1f}s", flush=True)
+
+    # Optional LoRA checkpoint save (for fast stage-2 SimPO chaining without re-running SFT)
+    save_ckpt_s = str(getattr(cfg, "save_lora_ckpt", "") or "").strip()
+    if save_ckpt_s:
+        Path(save_ckpt_s).parent.mkdir(parents=True, exist_ok=True)
+        lora_sd = {n_p: p.detach().cpu() for n_p, p in peft_model.named_parameters() if p.requires_grad}
+        torch.save(lora_sd, save_ckpt_s)
+        print(f"[train_toolpack] Saved {len(lora_sd)} LoRA tensors -> {save_ckpt_s}", flush=True)
+
+    _tp(f'resultado="ok entrenar_lora: {total_steps} steps + {simpo_steps} simpo, final_loss={step_loss:.4f}"')
 
     # ------------------------------------------------------------------
     # Phase 4: calibrar_router
@@ -1576,84 +2054,214 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
-    writer = ToolpackWriter(
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        num_layers=num_layers,
-        lora_alpha=eff_lora_alpha,
-        hadamard_rotated=is_rotated,
-        sign_seed=sign_seed,
-        had_down_block=had_down_block,
-        had_o_block=had_o_block,
-        had_out_block=had_out_block,
-        base_fingerprint_sha256=base_fp,
-        metadata=meta_dict,
-    )
-    writer.set_router(
-        branch_name=cfg.branch_name,
-        prototype=proto,
-        parent_branch=cfg.parent_branch,
-        router_mode=r_res["router_mode"],
-        threshold_tau=r_res["threshold_tau"],
-        router_w=router_w,
-        router_bias=r_res["router_bias"],
-        router_temperature=r_res["router_temperature"],
-        neg_prototype=neg_proto,
-        neg_weight=0.0,
-        tree_depth=cfg.tree_depth,
-        priority=cfg.priority,
-    )
-    writer.set_trie(trie_json)
-
-    verified_kinds: set[str] = set()
-    for idx, (layer_idx, tid, lin, a_w, b_w) in enumerate(lora_pairs, start=1):
-        layer_mod = text_layers[layer_idx]
-        g_scale: Optional[np.ndarray] = None
-        if tid in (LoraTargetId.MLP_GATE, LoraTargetId.MLP_UP):
-            g_scale = _rmsnorm_scale_np(layer_mod.post_attention_layernorm)
-        elif tid in INPUT_RESIDUAL_TARGETS:
-            g_scale = _rmsnorm_scale_np(layer_mod.input_layernorm)
-
-        a_rot_fp16, b_rot_fp16 = rotate_lora_pair_fp64(
-            tid,
-            a_w,
-            b_w,
+    def _write_pack(target_out: Path, pairs_to_write: list[tuple[int, LoraTargetId, Any, np.ndarray, np.ndarray, float]], do_verify: bool = True) -> Any:
+        w = ToolpackWriter(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_layers=num_layers,
             lora_alpha=eff_lora_alpha,
-            rotate_hadamard=is_rotated,
-            signs=signs_np,
-            h_outer=h_outer_np,
-            rmsnorm_scale=g_scale,
+            hadamard_rotated=is_rotated,
+            sign_seed=sign_seed,
             had_down_block=had_down_block,
             had_o_block=had_o_block,
             had_out_block=had_out_block,
-            balance_fp16=True,
+            base_fingerprint_sha256=base_fp,
+            metadata=meta_dict,
         )
-        writer.add_lora_pair(layer_idx, tid, a_rot_fp16, b_rot_fp16)
+        w.set_router(
+            branch_name=cfg.branch_name,
+            prototype=proto,
+            parent_branch=cfg.parent_branch,
+            router_mode=r_res["router_mode"],
+            threshold_tau=r_res["threshold_tau"],
+            router_w=router_w,
+            router_bias=r_res["router_bias"],
+            router_temperature=r_res["router_temperature"],
+            neg_prototype=neg_proto,
+            neg_weight=0.0,
+            tree_depth=cfg.tree_depth,
+            priority=cfg.priority,
+        )
+        w.set_trie(trie_json)
+        verified_kinds_local: set[str] = set()
+        for idx_p, (layer_idx, tid, lin, a_w, b_w, entry_alpha) in enumerate(pairs_to_write, start=1):
+            layer_mod = text_layers[layer_idx]
+            g_scale: Optional[np.ndarray] = None
+            if tid in (LoraTargetId.MLP_GATE, LoraTargetId.MLP_UP):
+                g_scale = _rmsnorm_scale_np(layer_mod.post_attention_layernorm)
+            elif tid in INPUT_RESIDUAL_TARGETS:
+                g_scale = _rmsnorm_scale_np(layer_mod.input_layernorm)
 
-        # Automatic parity check on 1 GDN + 1 Full-Attn + 1 MLP projection
-        if is_rotated and signs_np is not None:
-            kind_key = TARGET_ID_TO_HF_SUFFIX[tid].split(".")[0]
-            if kind_key not in verified_kinds:
-                base_w = lin.base_layer.weight.detach().cpu().to(torch.float64).numpy()
-                verify_lora_rotation_parity(
-                    tid,
-                    base_w,
-                    a_w,
-                    b_w,
-                    lora_alpha=eff_lora_alpha,
-                    signs=signs_np,
-                    h_outer=h_outer_np,
-                    rmsnorm_scale=g_scale,
-                    had_down_block=had_down_block,
-                    had_o_block=had_o_block,
-                    had_out_block=had_out_block,
-                )
-                verified_kinds.add(kind_key)
+            a_rot_fp16, b_rot_fp16 = rotate_lora_pair_fp64(
+                tid,
+                a_w,
+                b_w,
+                lora_alpha=entry_alpha,
+                rotate_hadamard=is_rotated,
+                signs=signs_np,
+                h_outer=h_outer_np,
+                rmsnorm_scale=g_scale,
+                had_down_block=had_down_block,
+                had_o_block=had_o_block,
+                had_out_block=had_out_block,
+                balance_fp16=True,
+            )
+            w.add_lora_pair(layer_idx, tid, a_rot_fp16, b_rot_fp16)
 
-        _tp(f'hecho={idx} total={max(1, len(lora_pairs))} unidad=tensores detalle="L{layer_idx} {tid.name}"')
+            if do_verify and is_rotated and signs_np is not None:
+                kind_key = TARGET_ID_TO_HF_SUFFIX[tid].split(".")[0]
+                if kind_key not in verified_kinds_local:
+                    base_w = lin.base_layer.weight.detach().cpu().to(torch.float64).numpy()
+                    verify_lora_rotation_parity(
+                        tid,
+                        base_w,
+                        a_w,
+                        b_w,
+                        lora_alpha=entry_alpha,
+                        signs=signs_np,
+                        h_outer=h_outer_np,
+                        rmsnorm_scale=g_scale,
+                        had_down_block=had_down_block,
+                        had_o_block=had_o_block,
+                        had_out_block=had_out_block,
+                    )
+                    verified_kinds_local.add(kind_key)
+            if do_verify:
+                _tp(f'hecho={idx_p} total={max(1, len(pairs_to_write))} unidad=tensores detalle="L{layer_idx} {tid.name}"')
+        return w.write(target_out)
+
+    raw_export_pairs = [(l_i, tid, lin, aw, bw, eff_lora_alpha) for (l_i, tid, lin, aw, bw) in lora_pairs]
+    asvd_energy = float(getattr(cfg, "asvd_energy", 0.0) or 0.0)
+    dual_out_s = str(getattr(cfg, "asvd_dual_output", "") or "").strip()
+    compressed_pairs: Optional[list[tuple[int, LoraTargetId, Any, np.ndarray, np.ndarray, float]]] = None
+    if 0.0 < asvd_energy < 1.0 and lora_pairs:
+        asvd_grams: dict[tuple[int, LoraTargetId], np.ndarray] = {}
+        peft_model.eval()
+        hooks = []
+        gram_acc: dict[tuple[int, LoraTargetId], torch.Tensor] = {}
+        hook_active = [False]
+
+        def _make_ga_hook(key: tuple[int, LoraTargetId]):
+            def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+                if not hook_active[0]:
+                    return
+                t = out[0] if isinstance(out, tuple) else out
+                xa = t.detach().reshape(-1, t.shape[-1]).to(torch.float64)
+                g_cur = xa.T @ xa
+                if key not in gram_acc:
+                    gram_acc[key] = g_cur
+                else:
+                    gram_acc[key].add_(g_cur)
+            return _hook
+
+        for layer_idx, tid, lin, _aw, _bw in lora_pairs:
+            hooks.append(lin.lora_A["default"].register_forward_hook(_make_ga_hook((layer_idx, tid))))
+        try:
+            calib_ex = pos_train[: min(48, len(pos_train))]
+            with torch.no_grad():
+                for cex in calib_ex:
+                    if bool(getattr(cfg, "lora_prefill", False)):
+                        if bool(getattr(cfg, "intent_first", False)):
+                            ps, ss = _split_intent_first_prompt(cex.prompt)
+                            c_prompt = (ps + ss) if ps else cex.prompt
+                        else:
+                            c_prompt = cex.prompt
+                        c_full = _encode_active_vocab(c_prompt + cex.completion)
+                        if not c_full:
+                            continue
+                        hook_active[0] = True
+                        backbone(input_ids=torch.tensor([c_full], dtype=torch.long, device=cfg.device), use_cache=False)
+                        hook_active[0] = False
+                    else:
+                        # Runtime-exact ASVD calibration: LoRA only executes on commit + completion tokens!
+                        cp_ids = _encode_active_vocab(cex.prompt)
+                        cc_ids = _encode_active_vocab(cex.completion)
+                        if not cp_ids or not cc_ids:
+                            continue
+                        hook_active[0] = False
+                        with peft_model.disable_adapter():
+                            out_p, z_c = _extract_last_layer_pre_norm(
+                                backbone,
+                                input_ids=torch.tensor([cp_ids], dtype=torch.long, device=cfg.device),
+                                use_cache=True,
+                            )
+                            pkv_c = out_p.past_key_values
+                            for _ in range(codi_k):
+                                zn = backbone.norm(z_c.unsqueeze(1))
+                                out_p, z_c = _extract_last_layer_pre_norm(
+                                    backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
+                                )
+                                pkv_c = out_p.past_key_values
+                        hook_active[0] = True
+                        for _ in range(max(1, cfg.commit_steps)):
+                            zn = backbone.norm(z_c.unsqueeze(1))
+                            out_cm, z_c = _extract_last_layer_pre_norm(
+                                backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
+                            )
+                            pkv_c = out_cm.past_key_values
+                        if len(cc_ids) > 1:
+                            backbone(
+                                input_ids=torch.tensor([cc_ids[:-1]], dtype=torch.long, device=cfg.device),
+                                past_key_values=pkv_c,
+                                use_cache=True,
+                            )
+                        hook_active[0] = False
+        finally:
+            for hk in hooks:
+                hk.remove()
+        for k_g, v_g in gram_acc.items():
+            asvd_grams[k_g] = v_g.cpu().numpy()
+
+        compressed_pairs = []
+        r_before_sum = 0
+        r_after_sum = 0
+        for layer_idx, tid, lin, a_w, b_w in lora_pairs:
+            r_orig = a_w.shape[0]
+            r_before_sum += r_orig
+            s_orig = eff_lora_alpha / float(r_orig)
+            b_eff = s_orig * b_w
+            q_b, r_b = np.linalg.qr(b_eff, mode="reduced")
+            ga = asvd_grams.get((layer_idx, tid))
+            if ga is None or ga.shape != (r_orig, r_orig):
+                ga = np.eye(r_orig, dtype=np.float64)
+            gram_y = r_b @ ga @ r_b.T
+            gram_y = 0.5 * (gram_y + gram_y.T)
+            evals, evecs = np.linalg.eigh(gram_y)
+            order = np.argsort(evals)[::-1]
+            evals = np.maximum(evals[order], 0.0)
+            evecs = evecs[:, order]
+            tot_e = float(evals.sum())
+            if tot_e <= 1e-18:
+                r_new = min(4, r_orig)
+            else:
+                cum = np.cumsum(evals) / tot_e
+                k_raw = int(np.searchsorted(cum, asvd_energy)) + 1
+                r_new = min(r_orig, max(4, ((k_raw + 3) // 4) * 4))
+            v_k = evecs[:, :r_new]
+            b_hat = q_b @ v_k
+            a_hat = (v_k.T @ r_b) @ a_w
+            r_after_sum += r_new
+            compressed_pairs.append((layer_idx, tid, lin, a_hat, b_hat, float(r_new)))
+        avg_b = r_before_sum / max(1, len(lora_pairs))
+        avg_a = r_after_sum / max(1, len(lora_pairs))
+        print(
+            f"[train_toolpack] Exact ASVD (energy>={asvd_energy:.2f}): "
+            f"avg rank {avg_b:.1f} -> {avg_a:.1f} ({100.0 * (1.0 - avg_a / max(avg_b, 1e-6)):.1f}% weight reduction)",
+            flush=True,
+        )
 
     out_path = Path(cfg.output_path).expanduser()
-    hdr = writer.write(out_path)
+    if dual_out_s and compressed_pairs is not None:
+        hdr = _write_pack(out_path, raw_export_pairs, do_verify=True)
+        dual_path = Path(dual_out_s).expanduser()
+        hdr_dual = _write_pack(dual_path, compressed_pairs, do_verify=False)
+        mb_d = hdr_dual.total_file_bytes / (1024 * 1024)
+        print(f"[train_toolpack] Dual ASVD export written: {dual_path.name} ({mb_d:.2f} MiB)", flush=True)
+    elif compressed_pairs is not None:
+        hdr = _write_pack(out_path, compressed_pairs, do_verify=True)
+    else:
+        hdr = _write_pack(out_path, raw_export_pairs, do_verify=True)
+
     mb = hdr.total_file_bytes / (1024 * 1024)
     _tp(f'resultado="ok rotar_exportar: {out_path.name} ({mb:.2f} MiB, {hdr.num_lora_entries} LoRA pairs)"')
     return out_path
