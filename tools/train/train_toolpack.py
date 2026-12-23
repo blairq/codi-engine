@@ -195,6 +195,7 @@ class ToolpackTrainConfig:
     asvd_energy: float = 0.0
     asvd_dual_output: str = ""
     value_focus_loss: bool = False
+    soft_value_focus: bool = False
     param_loss_cap: float = 0.0
     codi_distill_weight: float = 0.0
     simpo_steps: int = 0
@@ -1396,6 +1397,75 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             return loss_tok.mean()
         return total
 
+    def _classify_soft_value_tokens(c_ids_list: list[int], is_tool: bool) -> tuple[list[float], list[bool], list[int]]:
+        """100% domain-agnostic safe 4:1 token weighting:
+          syntax = 1.0 (preserves autoregressive manifold), fn = 4.0, param_key = 2.0, param_val = 4.0.
+        Returns (weights, is_val_mask, decision_indices)."""
+        n_tok = len(c_ids_list)
+        if not is_tool or n_tok == 0:
+            return [1.0] * n_tok, [False] * n_tok, list(range(min(8, n_tok)))
+        weights = [1.0] * n_tok
+        is_val = [False] * n_tok
+        dec_idx: list[int] = []
+        state = "syntax"
+        buf = ""
+        for ti, tid in enumerate(c_ids_list):
+            piece = tokenizer.decode([tid], skip_special_tokens=False)
+            buf += piece
+            if state == "syntax":
+                if "<function=" in buf:
+                    state = "fn"
+                    buf = buf.split("<function=", 1)[-1]
+                    if buf and not buf.startswith(">"):
+                        weights[ti] = 4.0
+                        dec_idx.append(ti)
+                elif "<parameter=" in buf:
+                    state = "pname"
+                    buf = buf.split("<parameter=", 1)[-1]
+                    if buf and not buf.startswith(">"):
+                        weights[ti] = 2.0
+            elif state == "fn":
+                if ">" in piece:
+                    if piece.strip() != ">":
+                        weights[ti] = 4.0
+                        dec_idx.append(ti)
+                    state = "syntax"
+                    buf = ""
+                else:
+                    weights[ti] = 4.0
+                    dec_idx.append(ti)
+            elif state == "pname":
+                if ">" in piece:
+                    if piece.strip() != ">":
+                        weights[ti] = 2.0
+                    state = "pval"
+                    buf = ""
+                else:
+                    weights[ti] = 2.0
+            elif state == "pval":
+                if "</parameter>" in buf or "</" in piece:
+                    if "</parameter>" in buf:
+                        state = "syntax"
+                        buf = ""
+                elif piece.strip() != "":
+                    weights[ti] = 4.0
+                    is_val[ti] = True
+                    dec_idx.append(ti)
+        return weights, is_val, dec_idx
+
+    def _compute_soft_value_loss(loss_tok: torch.Tensor, c_ids_list: list[int], is_tool: bool) -> tuple[torch.Tensor, list[int]]:
+        """Safe 4:1 Soft-Ratio Value Focus + C^1 Huber-log cap (default c=2.0) on parameter values."""
+        w_list, is_val, dec_idx = _classify_soft_value_tokens(c_ids_list, is_tool)
+        tok_w = torch.tensor(w_list, dtype=loss_tok.dtype, device=loss_tok.device)
+        cap_c = float(getattr(cfg, "param_loss_cap", 0.0) or 0.0)
+        if cap_c > 0.0 and any(is_val):
+            val_m = torch.tensor(is_val, dtype=torch.bool, device=loss_tok.device)
+            capped = torch.where(loss_tok <= cap_c, loss_tok, cap_c + torch.log1p((loss_tok - cap_c).clamp_min(0.0)))
+            loss_eff = torch.where(val_m, capped, loss_tok)
+        else:
+            loss_eff = loss_tok
+        return (loss_eff * tok_w).sum() / tok_w.sum().clamp_min(1e-6), dec_idx
+
     def _build_generic_symbolic_cot(completion_str: str, is_tool: bool) -> str:
         """100% domain-agnostic compact symbolic plan extracted from XML `<tool_call>` grammar
         for intra-branch CODI latent self-distillation (never emitted at inference time)."""
@@ -1746,7 +1816,10 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 reduction="none",
                 label_smoothing=ls_val,
             )
-            if bool(getattr(cfg, "value_focus_loss", False)):
+            dec_idx_kl: list[int] = []
+            if bool(getattr(cfg, "soft_value_focus", False)):
+                loss_ex, dec_idx_kl = _compute_soft_value_loss(loss_tok, c_ids, ex.kind != "prose")
+            elif bool(getattr(cfg, "value_focus_loss", False)):
                 loss_ex = _compute_decomposed_loss(loss_tok, c_ids, ex.kind != "prose")
             else:
                 tok_w = torch.tensor(
@@ -1759,19 +1832,31 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 else:
                     loss_ex = (loss_tok * tok_w).sum() / float(max(1, len(c_ids)))
 
-            # Optional intra-branch CODI latent CoT self-distillation on S^{D-1}
+            # Optional intra-branch Logit-KL CODI self-distillation (subspace-invariant on lm_head simplex!)
             codi_w = float(getattr(cfg, "codi_distill_weight", 0.0) or 0.0)
             if codi_w > 0.0 and not bool(getattr(cfg, "lora_prefill", False)):
                 cot_str = _build_generic_symbolic_cot(ex.completion, ex.kind != "prose")
                 cot_ids = _encode_active_vocab(cot_str)
                 if cot_ids:
-                    with torch.no_grad():
-                        tea_inp = torch.tensor([p_ids + cot_ids], dtype=torch.long, device=cfg.device)
-                        _, h_tea = _extract_last_layer_pre_norm(backbone, input_ids=tea_inp, use_cache=False)
-                    u_stu = F.normalize(z_in.float(), dim=-1)
-                    u_tea = F.normalize(h_tea.detach().float(), dim=-1)
-                    loss_codi_align = (1.0 - (u_stu * u_tea).sum(dim=-1)).mean()
-                    loss_ex = loss_ex + codi_w * loss_codi_align
+                    if not dec_idx_kl:
+                        _, _, dec_idx_kl = _classify_soft_value_tokens(c_ids, ex.kind != "prose")
+                    if dec_idx_kl:
+                        with torch.no_grad():
+                            tea_seq = p_ids + cot_ids + c_ids[:-1]
+                            tea_out = backbone(
+                                input_ids=torch.tensor([tea_seq], dtype=torch.long, device=cfg.device),
+                                use_cache=False,
+                            )
+                            h_tea_comp = tea_out.last_hidden_state[:, len(p_ids) + len(cot_ids) - 1 :, :]
+                            idx_t = torch.tensor(dec_idx_kl, dtype=torch.long, device=cfg.device)
+                            lg_tea = lm_head(h_tea_comp[:, idx_t, :]).float()
+                        idx_t = torch.tensor(dec_idx_kl, dtype=torch.long, device=cfg.device)
+                        lg_stu = logits_all[:, idx_t, :].float()
+                        temp_kl = 2.0
+                        p_tea = F.softmax(lg_tea / temp_kl, dim=-1)
+                        log_p_stu = F.log_softmax(lg_stu / temp_kl, dim=-1)
+                        loss_kl = F.kl_div(log_p_stu, p_tea, reduction="none").sum(dim=-1).mean() * (temp_kl * temp_kl)
+                        loss_ex = loss_ex + codi_w * loss_kl
             raw_val = float(loss_ex.detach().item())
             ex_last_loss[ex_idx] = raw_val
             weighted_loss = loss_ex * float(ex_weights[ex_idx])
@@ -1901,7 +1986,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         )
 
         peft_model.train()
-        sp_lr = cfg.lr * 0.20
+        sp_lr = cfg.lr * 0.15
         sp_opt = torch.optim.AdamW(
             [
                 {"params": lora_a_params + other_params, "lr": sp_lr},
@@ -1962,11 +2047,31 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                             backbone, inputs_embeds=zn, past_key_values=pkv_sp, use_cache=True
                         )
                         pkv_sp = out_sp.past_key_values
-                lp_w, nll_w = _score_seq(pkv_sp, z_sp, cw_ids)
-                lp_l, _ = _score_seq(pkv_sp, z_sp, rl_ids)
-                margin_sp = beta_sp * (lp_w - lp_l) - gamma_sp
-                sft_anchor = _compute_decomposed_loss(nll_w, cw_ids, ex_p.kind != "prose") if bool(getattr(cfg, "value_focus_loss", False)) else nll_w.mean()
-                loss_pair = -F.logsigmoid(margin_sp) + 0.30 * sft_anchor
+                _, nll_w = _score_seq(pkv_sp, z_sp, cw_ids)
+                _, nll_l = _score_seq(pkv_sp, z_sp, rl_ids)
+
+                # Divergent-Span SimPO: mask contrastive margin strictly to tokens that DIFFER
+                # between y_w and y_l so shared XML tags and EOS (<|im_end|>) are NEVER displaced!
+                pref_len = 0
+                min_len = min(len(cw_ids), len(rl_ids))
+                while pref_len < min_len and cw_ids[pref_len] == rl_ids[pref_len]:
+                    pref_len += 1
+                suff_len = 0
+                while suff_len < (min_len - pref_len) and cw_ids[len(cw_ids) - 1 - suff_len] == rl_ids[len(rl_ids) - 1 - suff_len]:
+                    suff_len += 1
+                w_end = max(pref_len + 1, len(cw_ids) - suff_len)
+                l_end = max(pref_len + 1, len(rl_ids) - suff_len)
+                lp_w_div = -nll_w[pref_len:w_end].mean()
+                lp_l_div = -nll_l[pref_len:l_end].mean()
+
+                margin_sp = beta_sp * (lp_w_div - lp_l_div) - gamma_sp
+                if bool(getattr(cfg, "soft_value_focus", False)):
+                    sft_anchor, _ = _compute_soft_value_loss(nll_w, cw_ids, ex_p.kind != "prose")
+                elif bool(getattr(cfg, "value_focus_loss", False)):
+                    sft_anchor = _compute_decomposed_loss(nll_w, cw_ids, ex_p.kind != "prose")
+                else:
+                    sft_anchor = nll_w.mean()
+                loss_pair = -F.logsigmoid(margin_sp) + 0.50 * sft_anchor
                 (loss_pair / float(sp_accum)).backward()
                 sp_loss_val += float(loss_pair.detach().item()) / float(sp_accum)
             if cfg.grad_clip > 0:
