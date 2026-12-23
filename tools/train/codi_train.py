@@ -463,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--hard-boost-weight", type=float, default=3.0, help="Multiplier for hard examples during round 2 (default: 3.0).")
     p_tt.add_argument("--cdnv-loss-weight", type=float, default=0.0, help="Auxiliary differentiable CDNV loss weight lambda (default: 0.0; try 0.05).")
     p_tt.add_argument("--lora-plus-ratio", type=float, default=4.0, help="LoRA+ LR multiplier for lora_B vs lora_A (Hayou et al., 2024; default: 4.0).")
-    p_tt.add_argument("--exact-w4-quant", action=argparse.BooleanOptionalAction, default=True, help="Exact-W4 QLoRA: train LoRA over simulated W4-g32 frozen weights to cancel quantization drift (default: True).")
+    p_tt.add_argument("--exact-w4-quant", action=argparse.BooleanOptionalAction, default=True, help="Exact-.bacodi QLoRA: unpack & unrotate exact quantized .bacodi tensors during LoRA training to cancel quantization drift (default: True).")
     p_tt.add_argument("--router-type", choices=["mlp", "gbdt"], default="mlp", help="Router architecture: 'mlp' (CODIRT01 + Fisher-LDA) or 'gbdt' (CODIRT02 compact trees; default: mlp).")
     p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
     p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")

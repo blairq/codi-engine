@@ -1451,6 +1451,10 @@ class StudioApp:
         cdnv_lw = float(params.get("cdnv_loss_weight") or 0.0)
         if cdnv_lw > 0.0:
             cmd.extend(["--cdnv-loss-weight", str(cdnv_lw)])
+        lora_plus_ratio = float(params.get("lora_plus_ratio") or 4.0)
+        cmd.extend(["--lora-plus-ratio", str(lora_plus_ratio)])
+        cmd.append("--exact-w4-quant" if bool(params.get("exact_w4_quant", True)) else "--no-exact-w4-quant")
+        cmd.append("--clean-intent" if bool(params.get("clean_intent", True)) else "--no-clean-intent")
         router_type = str(params.get("router_type") or "mlp").strip()
         if router_type in ("mlp", "gbdt"):
             cmd.extend(["--router-type", router_type])

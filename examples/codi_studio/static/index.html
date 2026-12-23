@@ -1487,7 +1487,11 @@
             </div>
             <div class="field">
               <label>CDNV aux loss (λ)</label>
-              <input type="number" id="t-cdnv-loss" class="mono" value="0.0" min="0" max="1" step="0.01" />
+              <input type="number" id="t-cdnv-loss" class="mono" value="0.05" min="0" max="1" step="0.01" />
+            </div>
+            <div class="field">
+              <label>LoRA+ Ratio (η_B / η_A)</label>
+              <input type="number" id="t-lora-plus" class="mono" value="4.0" min="1" max="16" step="0.5" />
             </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
@@ -1497,8 +1501,16 @@
                 <span data-i18n="s5_cal_router">Calibrar router conjunto al finalizar</span>
               </label>
               <label class="checkbox-row">
+                <input type="checkbox" id="t-exact-w4" checked />
+                <span>Exact-.bacodi QLoRA (cancela ΔW cuantización)</span>
+              </label>
+              <label class="checkbox-row">
                 <input type="checkbox" id="t-boost-hard" checked />
                 <span>Hard-Example Boosting (2 rondas · 3× errores)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-clean-intent" checked />
+                <span>Clean-Intent Router (separa Estado JSON)</span>
               </label>
               <label class="checkbox-row">
                 <input type="checkbox" id="t-fisher-lda" checked />
@@ -2126,10 +2138,13 @@ const FIELD_HELP = {
   "t-device": { es: "GPU o dispositivo usado para entrenar los adaptadores LoRA y calibrar el router.", en: "Device used to train LoRA adapters and calibrate the router.", def: "cuda:0" },
   "t-router-type": { es: "Formato del router: CODIRT01 (MLP FP32 + Fisher-LDA, ~2.5 MiB) o CODIRT02 (árboles boosteados GBDT INT8, ~60 KB, <0.01 ms en caché L1/L2).", en: "Router format: CODIRT01 (MLP + Fisher-LDA) or CODIRT02 (compact INT8 GBDT ~60 KB).", def: "CODIRT01 (o CODIRT02 para edge/CPU)" },
   "t-route-layer": { es: "Capa residual donde evalúa el router: Capa 31 (estándar) o Capa 15/16 a mitad de red (activa el .toolpack en el mismo forward, ahorrando 50% del commit).", en: "Residual layer for routing: 31 (standard) or 15 (mid-network, -50% commit cost).", def: "31 (15 para mínima latencia)" },
-  "t-cdnv-loss": { es: "Peso λ de la pérdida auxiliar CDNV diferenciable (F_link) sobre latentes de commit para separar tools entre sí (0.00 ms en runtime).", en: "Weight λ for auxiliary differentiable CDNV loss during commit (0.00 ms runtime).", def: "0.0 (probar 0.05 si FnName es bajo)" },
+  "t-cdnv-loss": { es: "Peso λ de la pérdida auxiliar CDNV diferenciable (F_link) sobre latentes de commit para separar tools entre sí (0.00 ms en runtime).", en: "Weight λ for auxiliary differentiable CDNV loss during commit (0.00 ms runtime).", def: "0.05 (0.0 para desactivar)" },
+  "t-lora-plus": { es: "Multiplicador LoRA+ (Hayou et al., 2024): entrena lora_B con ratio× el LR de lora_A para converger ~2× más rápido sin costo en runtime.", en: "LoRA+ LR multiplier for lora_B vs lora_A (~2x faster convergence, 0.00 ms runtime).", def: "4.0 (1.0 = LoRA estándar)" },
   "t-router": { es: "Recalibra el router conjunto y el árbol W4 (.codirouter) al finalizar. Necesario siempre que cambie una rama o el árbol.", en: "Recalibrates the joint router and W4 MlpRouterTree (.codirouter) after training.", def: "Activado (checked)" },
+  "t-exact-w4": { es: "Desempaqueta y des-rota los pesos cuantizados exactos del .bacodi durante el entrenamiento para que cada LoRA absorba y cancele ΔW de cuantización (cos=0.9997 vs CUDA W4).", en: "Unpacks & unrotates exact .bacodi quantized weights during LoRA training to cancel quantization drift (cos=0.9997 vs CUDA W4).", def: "Activado (checked)" },
   "t-boost-hard": { es: "Entrenamiento boosteado en 2 rondas: en la 2ª mitad multiplica por 3× el peso del top 30% de ejemplos más difíciles para mejorar FnExact.", en: "2-round hard-example boosting: multiplies weight by 3x on top-30% hardest examples in round 2.", def: "Activado (checked)" },
-  "t-fisher-lda": { es: "Aplica blanqueo intra-clase Fisher-LDA offline y lo absorbe dentro de W1 del router CODIRT01 con 0.00 ms de costo extra en runtime.", en: "Absorbs offline Fisher-LDA intra-class whitening into W1 with 0.00 ms runtime overhead.", def: "Activado (checked)" },
+  "t-clean-intent": { es: "Quita bloques Estado/State JSON al extraer latentes del router para que no contamine la señal de intención (+10 a +15 pts en prompts con estado grande).", en: "Strips leading Estado/State JSON blocks when training the router to avoid state-noise contamination.", def: "Activado (checked)" },
+  "t-fisher-lda": { es: "Aplica blanqueo intra-clase Fisher-LDA offline y lo absorbe dentro de W1 del router CODIRT01 con 0.00 ms de costo extra en runtime (auto-off con Clean-Intent o N < 1.2 D).", en: "Absorbs offline Fisher-LDA intra-class whitening into W1 with 0.00 ms runtime overhead (auto-off when Clean-Intent or N < 1.2 D).", def: "Activado (checked)" },
   // Step 6: Eval & Server
   "e-backend": { es: "Backend de codi-engine usado durante la evaluación hold-out sobre eval_holdout.jsonl.", en: "codi-engine backend used for hold-out evaluation.", def: "auto" },
   "e-device": { es: "Índice de GPU CUDA para la evaluación (0 = primera GPU).", en: "CUDA GPU device index for evaluation (0 = first GPU).", def: "0" },
@@ -4180,7 +4195,10 @@ function runTrainTree() {
     router_type: document.getElementById("t-router-type").value,
     route_layer: Number(document.getElementById("t-route-layer").value),
     cdnv_loss_weight: Number(document.getElementById("t-cdnv-loss").value || 0),
+    lora_plus_ratio: Number(document.getElementById("t-lora-plus").value || 4.0),
+    exact_w4_quant: document.getElementById("t-exact-w4").checked,
     boost_hard_examples: document.getElementById("t-boost-hard").checked,
+    clean_intent: document.getElementById("t-clean-intent").checked,
     fisher_lda: document.getElementById("t-fisher-lda").checked
   });
 }
