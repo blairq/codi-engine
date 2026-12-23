@@ -65,7 +65,7 @@ def _call_teacher_json(
         except Exception:
             pass
         if exc.code == 400 and any(k in detail.lower() for k in ("tokenizer_mode", "chat_template", "native chat encoding")):
-            cmpl_prompt = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages) + "<|im_start|>assistant\n"
+            cmpl_prompt = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages) + "<|im_start|>assistant\n<think>\n</think>\n{"
             cmpl_payload = json.dumps({
                 "model": effective_model,
                 "prompt": cmpl_prompt,
@@ -76,7 +76,7 @@ def _call_teacher_json(
             creq = urllib.request.Request(f"{api_base.rstrip('/')}/completions", data=cmpl_payload, headers=hdrs, method="POST")
             with urllib.request.urlopen(creq, timeout=timeout) as cr:
                 craw = json.loads(cr.read().decode("utf-8", errors="replace"))
-            txt = (((craw.get("choices") or [{}])[0]).get("text") or "").strip()
+            txt = "{" + (((craw.get("choices") or [{}])[0]).get("text") or "").strip()
         else:
             raise
     txt = re.sub(r"<think>[\s\S]*?</think>", "", txt).strip()
