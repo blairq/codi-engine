@@ -110,3 +110,18 @@ En vez de mantener dos APIs o túneles de terceros (`ngrok` / `cloudflared`), **
 - **Cero subidas pesadas desde tu casa:** el `.bacodi` (`2,16 GiB`), los `.toolpack`s y la publicación en Hugging Face (`~500 MB/s` desde el datacenter de Google) ocurren directo al lado de la GPU (T4 / L4 / A100 / Blackwell).
 - **Futuro launcher 100 % CLI (`make studio-cloud`):** despliegue *headless* opcional para nubes con API oficial (RunPod, Vast.ai o GCP Colab Enterprise).
 
+---
+
+## 6. Próxima Ola de Optimizaciones (Pendientes — Descubiertas en Benchmark de 100+ Tools)
+
+Hallazgos concretos detectados al escalar a **100+ herramientas (10 ramas + prosa, ~10k ejemplos)** en 2× RTX 3090:
+
+| # | Mejora Pendiente | Componente | Impacto Esperado | Prioridad |
+|---|---|---|---|---|
+| **9** | **`state_keys` declarativos por rama en `tree_spec.json`** | `state_filter.py`, `codi_server`, `codi-studio` | Recorta el prefill del `.toolpack` **`8×–10×`** (`~940 → ~100` tokens) y acelera el entrenamiento de cada rama de ~30 min a ~4 min | **P0** |
+| **10** | **Proyecciones supervisadas (MLP-distilled / pairwise) para `CODIRT02` GBDT** | `train_mlp_router_tree.py` | Sube `CODIRT02` (`~120–150 KB`, `42×` menor que el MLP) para igualar o superar el techo del MLP FP32 en 10+ ramas | **P0** |
+| **11** | **Paralelismo Multi-GPU nativo (`--devices 0,1,...`)** | `codi_train.py train-tree`, `train_mlp_router_tree.py`, `codi-studio` | Escala linealmente la extracción de latentes y el entrenamiento de ramas en máquinas con 2+ GPUs (`2×` más rápido out-of-the-box) | **P1** |
+| **12** | **Auto-selección de Fisher-LDA según régimen ($N$ vs $D$ y `--clean-intent`)** | `train_mlp_router_tree.py` | Desactiva o atenúa automáticamente Fisher-LDA cuando `--clean-intent` ya eliminó el ruido de estado o cuando $N < D$ | **P1** |
+| **13** | **Backward conjunto sin `retain_graph=True` en `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Acumula el grafo de latentes por micro-batch y hace un único `backward()`, ahorrando ~20% de VRAM y tiempo de GPU | **P1** |
+| **14** | **Ponderación automática de clases minoritarias / aclaración + estado multi-turno** | `train_toolpack.py`, `state_filter.py` | Balancea automáticamente tools minoritarias (p. ej. solicitudes de dato faltante) desde la ronda 1 y soporta historial multi-turno con bloques de estado | **P2** |
+

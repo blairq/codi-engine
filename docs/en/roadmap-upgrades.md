@@ -110,3 +110,18 @@ Instead of maintaining a separate remote worker API or third-party tunnels (`ngr
 - **Zero giant uploads from home:** Base `.bacodi` (`2.16 GiB`), `.toolpack`s, and HF Hub publishing (`~500 MB/s` datacenter uplink) all happen right next to the Colab GPU (T4 / L4 / A100 / Blackwell).
 - **Future CLI-only cloud runner (`make studio-cloud`):** Optional headless launcher for API-driven GPU clouds (RunPod, Vast.ai, or GCP Colab Enterprise).
 
+---
+
+## 6. Next Wave of Optimizations (Pending — Discovered in 100+ Tools Benchmark)
+
+Concrete engineering opportunities surfaced while scaling to **100+ tools (10 branches + prose, ~10k examples)** on 2× RTX 3090:
+
+| # | Pending Upgrade | Target Component | Expected Impact | Priority |
+|---|---|---|---|---|
+| **9** | **Declarative per-branch `state_keys` in `tree_spec.json`** | `state_filter.py`, `codi_server`, `codi-studio` | Cuts `.toolpack` prefill by **`8×–10×`** (`~940 → ~100` tokens) and speeds up per-branch LoRA training from ~30 min to ~4 min | **P0** |
+| **10** | **Supervised (MLP-distilled / pairwise) projections for `CODIRT02` GBDT** | `train_mlp_router_tree.py` | Lifts compact `CODIRT02` (`~120–150 KB`, `42×` smaller than MLP) to match or beat FP32 MLP accuracy on 10+ branches | **P0** |
+| **11** | **Native Multi-GPU parallelism (`--devices 0,1,...`)** | `codi_train.py train-tree`, `train_mlp_router_tree.py`, `codi-studio` | Linearly scales latent extraction and branch training across 2+ GPUs out of the box (`2×` speedup) | **P1** |
+| **12** | **Regime-aware Fisher-LDA auto-gating ($N$ vs $D$ & `--clean-intent`)** | `train_mlp_router_tree.py` | Automatically disables or shrinks Fisher-LDA when `--clean-intent` already removed state noise or when $N < D$ | **P1** |
+| **13** | **Joint backward without `retain_graph=True` for `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Accumulates latent representations per micro-batch for a single joint backward pass, saving ~20% VRAM and training time | **P1** |
+| **14** | **Automatic minority/clarification tool weighting + multi-turn state slicing** | `train_toolpack.py`, `state_filter.py` | Balances rare clarification/fallback tools from round 1 and handles multi-turn conversation histories carrying state blocks | **P2** |
+
