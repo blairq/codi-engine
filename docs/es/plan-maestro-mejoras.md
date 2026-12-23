@@ -23,7 +23,8 @@
 | **1A. Grilla obligatoria de bordes, rangos, booleanos y parámetros opcionales** del `tools_schema.json` | 📋 Bloque 3 | Ataca el **`40 %`** de los errores totales (valores con `0` ejemplos en train) |
 | **1B. Pares contrastivos de *grounding* contra `Estado`** (clonar ejemplo válido y borrar la entidad pedida del `Estado` → abstención) | 📋 Bloque 3 | Enseña a verificar que la entidad exista en `Estado` en vez de alucinar |
 | **1C. Variación de orden y cantidad de distractores en listas de `Estado`** desde la generación | 📋 Bloque 3 | Elimina el sesgo posicional `Estado[0]` de raíz |
-| **1D. Mini-Encoder acoplado ($T_M, \mathbb{R}^{D_M}$) para filtro online y cobertura activa** mientras el teacher genera | 🔮 Bloque 4 | Rechaza colisiones en tiempo real y evita paráfrasis redundantes (`~50×` más rápido que el modelo grande) |
+| **1D. Alerta temprana de saturación de grupo escalada por espacio latente $D$** (antes de generar corpus!) | 📋 Bloque 3 | Lee $D$ del modelo elegido (`2B/4B/9B`), cuenta tools + complejidad de parámetros por grupo y **avisa en CLI y Studio antes de gastar API** si querés meter demasiadas tools en una sola capa (ej. `>14–16` en `4B` $D=2560$, `>24–28` en `9B` $D=4096$), sugiriendo dividir el grupo |
+| **1E. Mini-Encoder acoplado ($T_M, \mathbb{R}^{D_M}$) para filtro online y cobertura activa** mientras el teacher genera | 🔮 Bloque 4 | Rechaza colisiones en tiempo real y evita paráfrasis redundantes (`~50×` más rápido que el modelo grande) |
 
 ### Etapa 2 — Auditoría y Diseño del Árbol (`CDNV` en `corpus_tools.py` + `assist_tools.py` + `CODI Studio`)
 | Ítem | Estado | Qué resuelve / Impacto |
