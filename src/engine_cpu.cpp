@@ -2690,6 +2690,8 @@ struct CpuEngine {
     std::vector<SlotLoraDescCpu> slot_lora;
     std::vector<float> slot_last_top_conf;
     std::vector<float> slot_last_prose_score;
+    std::vector<std::vector<float>> slot_x_mid;
+    uint32_t slot_x_mid_layer = 0;
     codi::tp::RouterConfigInternal router_cfg{};
     codi::tp::MlpRouterTree mlp_router{};
 
@@ -2972,6 +2974,8 @@ struct CpuEngine {
         slot_lora.resize(n_slots);
         slot_last_top_conf.resize(n_slots, 0.0f);
         slot_last_prose_score.resize(n_slots, 1.0f);
+        slot_x_mid.assign(n_slots, std::vector<float>(m.hidden_size, 0.0f));
+        slot_x_mid_layer = (m.num_layers >= 2) ? (m.num_layers / 2 - 1) : 0;
         for (uint32_t s = 0; s < n_slots; ++s) {
             if (slot_x_res[s].size() != m.hidden_size) {
                 slot_x_res[s].assign(m.hidden_size, 0.0f);
@@ -4673,8 +4677,9 @@ struct CpuEngine {
         }
     }
 
-    void run_all_layers(uint32_t slot_id = 0) {
+    void run_all_layers(uint32_t slot_id = 0, uint32_t start_layer = 0, uint32_t end_layer = 0) {
         const auto& m = file.manifest();
+        const uint32_t stop_layer = (end_layer > 0 && end_layer < m.num_layers) ? end_layer : m.num_layers;
         const uint32_t D = m.hidden_size;
         const uint32_t conv_dim = 2 * m.linear_num_key_heads * m.linear_key_head_dim +
                                   m.linear_num_value_heads * m.linear_value_head_dim;
@@ -4688,7 +4693,7 @@ struct CpuEngine {
         const bool has_lora = (slot_id < slot_lora.size() && slot_lora[slot_id].n_packs > 0);
         float* xr = slot_x_res[slot_id].data();
 
-        for (uint32_t l = 0; l < m.num_layers; ++l) {
+        for (uint32_t l = start_layer; l < stop_layer; ++l) {
             auto& lg = layers[l];
             rmsnorm_f32(xr, lg.in_norm_w, x_norm.data(), D, m.rms_norm_eps);
 
@@ -4742,7 +4747,9 @@ struct CpuEngine {
                 apply_slot_lora(slot_id, l, codi::tp::LoraTargetId::MLP_DOWN, mlp_act.data(), xr, D, lg.mlp.w_down.in_f, 0, 0);
             }
         }
-        slot_cur_pos[slot_id] += 1;
+        if (stop_layer == m.num_layers) {
+            slot_cur_pos[slot_id] += 1;
+        }
     }
 
     uint32_t argmax_logits(const float* lg_ptr) const noexcept {
@@ -5062,7 +5069,13 @@ struct CpuEngine {
                 uint32_t sid = sids[0];
                 for (uint32_t s = 0; s < num_steps; ++s) {
                     run_codi_bridge(sid);
-                    run_all_layers(sid);
+                    if (s + 1 == num_steps && slot_x_mid_layer > 0 && slot_x_mid_layer + 1 < m.num_layers && sid < slot_x_mid.size()) {
+                        run_all_layers(sid, 0, slot_x_mid_layer + 1);
+                        std::memcpy(slot_x_mid[sid].data(), slot_x_res[sid].data(), D * sizeof(float));
+                        run_all_layers(sid, slot_x_mid_layer + 1, m.num_layers);
+                    } else {
+                        run_all_layers(sid);
+                    }
                 }
                 off += 1;
                 continue;
@@ -5235,9 +5248,13 @@ struct CpuEngine {
             cands.push_back(std::move(c));
         }
 
+        const uint32_t rl = mlp_router.route_layer();
+        const float* x_for_route = (rl > 0 && rl < file.manifest().num_layers - 1 && slot_id < slot_x_mid.size())
+            ? slot_x_mid[slot_id].data()
+            : slot_x_res[slot_id].data();
         auto res = mlp_router.has_root()
-            ? mlp_router.evaluate(slot_x_res[slot_id].data(), D, cands, router_cfg, max_k)
-            : codi::tp::evaluate_tool_tree_router(slot_x_res[slot_id].data(), D, cands, router_cfg, max_k);
+            ? mlp_router.evaluate(x_for_route, D, cands, router_cfg, max_k)
+            : codi::tp::evaluate_tool_tree_router(x_for_route, D, cands, router_cfg, max_k);
         slot_last_top_conf[slot_id] = res.top_confidence;
         slot_last_prose_score[slot_id] = res.prose_score;
         *out_n_selected = res.n_selected;
@@ -5305,6 +5322,42 @@ struct CpuEngine {
         const size_t n = std::min<size_t>(max_n, slot_x_res[slot_id].size());
         std::memcpy(out_buf, slot_x_res[slot_id].data(), n * sizeof(float));
         return n;
+    }
+
+    size_t copy_slot_x_res_layer(uint32_t slot_id, uint32_t layer_idx, float* out_buf, size_t max_n) const {
+        if (slot_id >= max_slots || !out_buf || max_n == 0) return 0;
+        if (layer_idx + 1 >= file.manifest().num_layers) return copy_slot_x_res(slot_id, out_buf, max_n);
+        if (slot_id >= slot_x_mid.size()) return 0;
+        const size_t n = std::min<size_t>(max_n, slot_x_mid[slot_id].size());
+        std::memcpy(out_buf, slot_x_mid[slot_id].data(), n * sizeof(float));
+        return n;
+    }
+
+    bool step_codi_mid_route(uint32_t slot_id, uint32_t num_steps,
+                             uint32_t* out_pack_ids, float* out_weights,
+                             size_t max_k, size_t* out_n_selected) {
+        if (hibernated || slot_id >= max_slots || !out_n_selected) return false;
+        const auto& m = file.manifest();
+        const uint32_t rl = mlp_router.route_layer();
+        if (rl == 0 || rl + 1 >= m.num_layers || num_steps == 0) {
+            if (num_steps > 0 && !step_codi_batch(&slot_id, 1, num_steps)) return false;
+            if (!route_slot(slot_id, out_pack_ids, out_weights, max_k, out_n_selected)) return false;
+            if (*out_n_selected > 0) {
+                if (!set_slot_toolpacks(slot_id, out_pack_ids, out_weights, *out_n_selected)) return false;
+                if (!step_codi_batch(&slot_id, 1, 1)) return false;
+            }
+            return true;
+        }
+        if (num_steps > 1 && !step_codi_batch(&slot_id, 1, num_steps - 1)) return false;
+        run_codi_bridge(slot_id);
+        run_all_layers(slot_id, 0, rl + 1);
+        std::memcpy(slot_x_mid[slot_id].data(), slot_x_res[slot_id].data(), m.hidden_size * sizeof(float));
+        if (!route_slot(slot_id, out_pack_ids, out_weights, max_k, out_n_selected)) return false;
+        if (*out_n_selected > 0) {
+            if (!set_slot_toolpacks(slot_id, out_pack_ids, out_weights, *out_n_selected)) return false;
+        }
+        run_all_layers(slot_id, rl + 1, m.num_layers);
+        return true;
     }
 
     bool load_router(const char* path, std::string* err_out = nullptr) {
@@ -6251,6 +6304,26 @@ size_t codi_engine_copy_slot_x_res(codi_engine_t* eng,
                                    size_t max_n) {
     if (!eng || !out_buf || max_n == 0) return 0;
     return eng->eng->copy_slot_x_res(slot_id, out_buf, max_n);
+}
+
+size_t codi_engine_copy_slot_x_res_layer(codi_engine_t* eng,
+                                         uint32_t slot_id,
+                                         uint32_t layer_idx,
+                                         float* out_buf,
+                                         size_t max_n) {
+    if (!eng || !out_buf || max_n == 0) return 0;
+    return eng->eng->copy_slot_x_res_layer(slot_id, layer_idx, out_buf, max_n);
+}
+
+int codi_engine_step_codi_mid_route(codi_engine_t* eng,
+                                    uint32_t slot_id,
+                                    uint32_t num_steps,
+                                    uint32_t* out_pack_ids,
+                                    float* out_weights,
+                                    size_t max_k,
+                                    size_t* out_n_selected) {
+    if (!eng || !out_n_selected) return -1;
+    return eng->eng->step_codi_mid_route(slot_id, num_steps, out_pack_ids, out_weights, max_k, out_n_selected) ? 0 : -1;
 }
 
 int codi_cpu_set_threads(codi_engine_t* eng, int32_t num_threads) {

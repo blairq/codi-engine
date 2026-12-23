@@ -1221,13 +1221,13 @@ def write_codirouter(
     signs: Optional[np.ndarray] = None,
     h_outer: Optional[np.ndarray] = None,
     sign_seed: int = 0,
+    route_layer: int = 0,
 ) -> Path:
     """Exporta un router MLP de 2 capas en formato binario CODIRT01 (~2.5 MiB).
 
     `parent_branch=""` es el router raíz (Nivel 1); cualquier otro nombre (ej. `"camaras"`)
     registra un mini-router de sub-rama (Niveles 2..4) independiente del resto del árbol.
-    Si `already_rotated=True`, `w1` ya está entrenado en el espacio rotado `Q_res` del `.bacodi`
-    y se escribe sin volver a rotar pero marcando `is_rotated=1` y `sign_seed`.
+    `route_layer=0` usa la última capa (default); `route_layer=15` habilita ruteo a mitad de red.
     """
     w1_arr = np.asarray(w1, dtype=np.float64)
     b1_arr = np.asarray(b1, dtype=np.float32).reshape(-1)
@@ -1255,7 +1255,7 @@ def write_codirouter(
     meta_obj = {"parent": str(parent_branch), "classes": list(classes)}
     meta_bytes = json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     hdr = struct.pack(
-        "<8sIIIIIQfI20s",
+        "<8sIIIIIQfIIHH12s",
         b"CODIRT01",
         1,
         int(d_dim),
@@ -1265,7 +1265,10 @@ def write_codirouter(
         int(sign_seed) if is_rot_flag else 0,
         float(temperature),
         len(meta_bytes),
-        b"\x00" * 20,
+        int(route_layer),
+        0,
+        0,
+        b"\x00" * 12,
     )
     assert len(hdr) == 64
 
@@ -1278,4 +1281,84 @@ def write_codirouter(
         fh.write(np.ascontiguousarray(b1_arr, dtype=np.float32).tobytes())
         fh.write(np.ascontiguousarray(w2_arr, dtype=np.float32).tobytes())
         fh.write(np.ascontiguousarray(b2_arr, dtype=np.float32).tobytes())
+    return dst
+
+
+def write_codirouter_gbdt(
+    out_path: str | Path,
+    *,
+    classes: Sequence[str],
+    hidden_size: int,
+    proj_matrix: Optional[np.ndarray],
+    trees_nodes: np.ndarray,
+    bias: np.ndarray,
+    parent_branch: str = "",
+    temperature: float = 1.0,
+    already_rotated: bool = True,
+    sign_seed: int = 0,
+    route_layer: int = 0,
+) -> Path:
+    """Exporta un router GBDT compacto INT8 en formato binario CODIRT02 (~30-100 KB, <0.01 ms).
+
+    `proj_matrix`: optional FP32 [K, D] quantized per-row to INT8 + FP32 scale.
+    `trees_nodes`: int16/structured array of shape [C, T, N_nodes, 4] = (feat, left, right, val_q).
+    `bias`: FP32 [C].
+    """
+    c_dim = len(classes)
+    nodes_arr = np.asarray(trees_nodes)
+    if nodes_arr.ndim != 4 or nodes_arr.shape[0] != c_dim or nodes_arr.shape[3] != 4:
+        raise ValueError(f"trees_nodes must have shape [C, T, N_nodes, 4], got {nodes_arr.shape}")
+    _, n_trees, n_nodes, _ = nodes_arr.shape
+    bias_arr = np.asarray(bias, dtype=np.float32).reshape(c_dim)
+
+    if proj_matrix is not None and proj_matrix.size > 0:
+        pm = np.asarray(proj_matrix, dtype=np.float32)
+        n_proj, d_dim = pm.shape
+        if d_dim != int(hidden_size):
+            raise ValueError(f"proj_matrix dim {d_dim} != hidden_size {hidden_size}")
+        max_abs = np.max(np.abs(pm), axis=1)
+        scales = np.where(max_abs > 1e-8, max_abs / 127.0, 1.0).astype(np.float32)
+        proj_q = np.clip(np.round(pm / scales[:, None]), -127, 127).astype(np.int8)
+    else:
+        n_proj = 0
+        proj_q = np.zeros((0, int(hidden_size)), dtype=np.int8)
+        scales = np.zeros((0,), dtype=np.float32)
+
+    is_rot_flag = 1 if already_rotated else 0
+    meta_obj = {"parent": str(parent_branch), "classes": list(classes), "format": "CODIRT02_GBDT"}
+    meta_bytes = json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    hdr = struct.pack(
+        "<8sIIIIIQfIIHH12s",
+        b"CODIRT02",
+        1,
+        int(hidden_size),
+        int(n_trees),
+        int(c_dim),
+        is_rot_flag,
+        int(sign_seed) if is_rot_flag else 0,
+        float(temperature),
+        len(meta_bytes),
+        int(route_layer),
+        int(n_nodes),
+        int(n_proj),
+        b"\x00" * 12,
+    )
+    assert len(hdr) == 64
+
+    # Pack GbdtNode { uint16 feat; int16 left; int16 right; int16 val_q; } (8 bytes)
+    flat_nodes = nodes_arr.reshape(-1, 4)
+    node_bytes = bytearray(len(flat_nodes) * 8)
+    for i, (ft, lf, rg, vq) in enumerate(flat_nodes):
+        struct.pack_into("<Hhhh", node_bytes, i * 8, int(ft), int(lf), int(rg), int(vq))
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(dst, "wb") as fh:
+        fh.write(hdr)
+        fh.write(meta_bytes)
+        if n_proj > 0:
+            fh.write(np.ascontiguousarray(proj_q, dtype=np.int8).tobytes())
+            fh.write(np.ascontiguousarray(scales, dtype=np.float32).tobytes())
+        fh.write(node_bytes)
+        fh.write(np.ascontiguousarray(bias_arr, dtype=np.float32).tobytes())
     return dst

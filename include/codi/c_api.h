@@ -236,6 +236,24 @@ size_t codi_engine_copy_slot_x_res(codi_engine_t* eng,
                                    float* out_buf,
                                    size_t max_n);
 
+// Copia el estado latente residual tras la capa `layer_idx` (p. ej. 15 para ruteo a mitad de red).
+size_t codi_engine_copy_slot_x_res_layer(codi_engine_t* eng,
+                                         uint32_t slot_id,
+                                         uint32_t layer_idx,
+                                         float* out_buf,
+                                         size_t max_n);
+
+// Ejecuta K pasos CODI con ruteo fusionado a mitad de red (capa 15/16) cuando el router tiene route_layer > 0:
+// en el último paso corre capas 0..route_layer sin LoRA, evalúa el router, activa el .toolpack y continúa
+// capas (route_layer+1)..31 en el MISMO forward (-50% costo de commit).
+int codi_engine_step_codi_mid_route(codi_engine_t* eng,
+                                    uint32_t slot_id,
+                                    uint32_t num_steps,
+                                    uint32_t* out_pack_ids,
+                                    float* out_weights,
+                                    size_t max_k,
+                                    size_t* out_n_selected);
+
 #ifdef __cplusplus
 }
 #endif

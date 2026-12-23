@@ -287,6 +287,8 @@ struct Engine::Impl {
     std::vector<cuda_kernels::SlotLoraDescGpu> host_slot_lora;
     std::vector<float> slot_last_top_conf;
     std::vector<float> slot_last_prose_score;
+    std::vector<std::vector<float>> slot_x_mid;
+    uint32_t slot_x_mid_layer = 0;
     codi::tp::RouterConfigInternal router_cfg{};
     codi::tp::MlpRouterTree mlp_router{};
     std::vector<HibernatedToolpack> hibernated_toolpacks;
@@ -701,6 +703,8 @@ struct Engine::Impl {
         host_slot_lora.assign(kMaxSupportedSlots, cuda_kernels::SlotLoraDescGpu{});
         slot_last_top_conf.assign(kMaxSupportedSlots, 0.0f);
         slot_last_prose_score.assign(kMaxSupportedSlots, 1.0f);
+        slot_x_mid.assign(kMaxSupportedSlots, std::vector<float>(m.hidden_size, 0.0f));
+        slot_x_mid_layer = (m.num_layers >= 2) ? (m.num_layers / 2 - 1) : 0;
 
         hibernated = false;
         return allocate_slot_states(max_slots, err_out);
@@ -1189,8 +1193,9 @@ struct Engine::Impl {
 
     // Forward multi-slot sobre B <= kPrefillTile slots independientes (1 sola lectura de pesos por capa!).
     // Requiere ws.d_slot_ids_b[0..B-1] y ws.x_res_b[0..B-1] ya poblados. 100% capturable en CUDA Graph!
-    void enqueue_all_layers_multislot(int B, bool apply_lora = false) {
+    void enqueue_all_layers_multislot(int B, bool apply_lora = false, uint32_t start_layer = 0, uint32_t end_layer = 0) {
         const auto& m = file.manifest();
+        const uint32_t stop_layer = (end_layer > 0 && end_layer < m.num_layers) ? end_layer : m.num_layers;
         const int D = static_cast<int>(m.hidden_size);
         const int conv_dim = static_cast<int>(2 * m.linear_num_key_heads * m.linear_key_head_dim +
                                               m.linear_num_value_heads * m.linear_value_head_dim);
@@ -1203,7 +1208,7 @@ struct Engine::Impl {
         const int inter = static_cast<int>(m.intermediate_size);
         const int mlp_blk = mlp_interleave_block();
 
-        for (uint32_t l = 0; l < m.num_layers; ++l) {
+        for (uint32_t l = start_layer; l < stop_layer; ++l) {
             auto& lg = layers[l];
             cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, lg.in_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
 
@@ -1305,7 +1310,9 @@ struct Engine::Impl {
                               ws.mlp_act_b, static_cast<int>(lg.mlp.w_down.in_f), ws.x_res_b, D,
                               ws.d_slot_ids_b, 0, D, static_cast<int>(lg.mlp.w_down.in_f), 0, 0, B);
         }
-        cuda_kernels::launch_increment_pos_multislot(ws.d_cur_pos, ws.d_slot_ids_b, B, stream);
+        if (stop_layer == m.num_layers) {
+            cuda_kernels::launch_increment_pos_multislot(ws.d_cur_pos, ws.d_slot_ids_b, B, stream);
+        }
     }
 
     bool ensure_decode_batch_graph(int B, bool apply_lora = false) {
@@ -1407,7 +1414,17 @@ struct Engine::Impl {
                 cuda_kernels::launch_codi_bridge_batch(
                     ws.x_res_b, d_h_outer, is_rotated ? d_gamma_final : d_norm_w,
                     D, static_cast<int>(h_outer_dim), m.rms_norm_eps, is_rotated, B, stream);
-                enqueue_all_layers_multislot(B, use_lora);
+                if (B == 1 && step + 1 == num_steps && slot_x_mid_layer > 0 && slot_x_mid_layer + 1 < m.num_layers) {
+                    enqueue_all_layers_multislot(1, use_lora, 0, slot_x_mid_layer + 1);
+                    uint32_t sid0 = slot_ids[off];
+                    if (sid0 < slot_x_mid.size()) {
+                        cudaMemcpyAsync(slot_x_mid[sid0].data(), ws.x_res_b, static_cast<size_t>(D) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream);
+                    }
+                    enqueue_all_layers_multislot(1, use_lora, slot_x_mid_layer + 1, m.num_layers);
+                } else {
+                    enqueue_all_layers_multislot(B, use_lora);
+                }
             }
             cuda_kernels::launch_scatter_x_res_slots(ws.x_res_b, ws.d_slot_ids_b, ws.x_res, D, B, stream);
             if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
@@ -1440,7 +1457,17 @@ struct Engine::Impl {
                 cuda_kernels::launch_codi_bridge_batch(
                     ws.x_res_b, d_h_outer, is_rotated ? d_gamma_final : d_norm_w,
                     D, static_cast<int>(h_outer_dim), m.rms_norm_eps, is_rotated, B, stream);
-                enqueue_all_layers_multislot(B, use_lora);
+                if (B == 1 && step + 1 == num_steps && slot_x_mid_layer > 0 && slot_x_mid_layer + 1 < m.num_layers) {
+                    enqueue_all_layers_multislot(1, use_lora, 0, slot_x_mid_layer + 1);
+                    uint32_t sid0 = slot_ids[off];
+                    if (sid0 < slot_x_mid.size()) {
+                        cudaMemcpyAsync(slot_x_mid[sid0].data(), ws.x_res_b, static_cast<size_t>(D) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream);
+                    }
+                    enqueue_all_layers_multislot(1, use_lora, slot_x_mid_layer + 1, m.num_layers);
+                } else {
+                    enqueue_all_layers_multislot(B, use_lora);
+                }
             }
             cuda_kernels::launch_scatter_x_res_slots(ws.x_res_b, ws.d_slot_ids_b, ws.x_res, D, B, stream);
             cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, d_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
@@ -2011,12 +2038,17 @@ struct Engine::Impl {
         if (hibernated || slot_id >= max_slots || !out_n_selected) return false;
         cudaSetDevice(device_index);
         const uint32_t D = file.manifest().hidden_size;
+        const uint32_t rl = mlp_router.route_layer();
         std::vector<float> h_x(D);
-        if (cudaMemcpyAsync(h_x.data(), ws.x_res + static_cast<size_t>(slot_id) * D,
-                            static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-            return false;
+        if (rl > 0 && rl < file.manifest().num_layers - 1 && slot_id < slot_x_mid.size()) {
+            std::memcpy(h_x.data(), slot_x_mid[slot_id].data(), static_cast<size_t>(D) * sizeof(float));
+        } else {
+            if (cudaMemcpyAsync(h_x.data(), ws.x_res + static_cast<size_t>(slot_id) * D,
+                                static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                return false;
+            }
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
         }
-        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
 
         std::vector<codi::tp::RouterCandidate> cands;
         for (const auto& tp : toolpacks) {
@@ -2122,6 +2154,52 @@ struct Engine::Impl {
         }
         if (cudaStreamSynchronize(stream) != cudaSuccess) return 0;
         return n;
+    }
+
+    size_t copy_slot_x_res_layer(uint32_t slot_id, uint32_t layer_idx, float* out_buf, size_t max_n) {
+        if (hibernated || slot_id >= max_slots || !out_buf || max_n == 0) return 0;
+        const auto& m = file.manifest();
+        if (layer_idx + 1 >= m.num_layers) return copy_slot_x_res(slot_id, out_buf, max_n);
+        if (slot_id >= slot_x_mid.size()) return 0;
+        const size_t n = std::min<size_t>(max_n, slot_x_mid[slot_id].size());
+        std::memcpy(out_buf, slot_x_mid[slot_id].data(), n * sizeof(float));
+        return n;
+    }
+
+    bool step_codi_mid_route(uint32_t slot_id, uint32_t num_steps,
+                             uint32_t* out_pack_ids, float* out_weights,
+                             size_t max_k, size_t* out_n_selected) {
+        if (hibernated || slot_id >= max_slots || !out_n_selected) return false;
+        const auto& m = file.manifest();
+        const uint32_t rl = mlp_router.route_layer();
+        if (rl == 0 || rl + 1 >= m.num_layers || num_steps == 0) {
+            if (num_steps > 0 && !step_codi_batch(&slot_id, 1, num_steps)) return false;
+            if (!route_slot(slot_id, out_pack_ids, out_weights, max_k, out_n_selected)) return false;
+            if (*out_n_selected > 0) {
+                if (!set_slot_toolpacks(slot_id, out_pack_ids, out_weights, *out_n_selected)) return false;
+                if (!step_codi_batch(&slot_id, 1, 1)) return false;
+            }
+            return true;
+        }
+        if (num_steps > 1 && !step_codi_batch(&slot_id, 1, num_steps - 1)) return false;
+        cudaSetDevice(device_index);
+        const int D = static_cast<int>(m.hidden_size);
+        if (cudaMemcpyAsync(ws.d_slot_ids_b, &slot_id, sizeof(uint32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+        cuda_kernels::launch_gather_x_res_slots(ws.x_res, ws.d_slot_ids_b, ws.x_res_b, D, 1, stream);
+        cuda_kernels::launch_codi_bridge_batch(
+            ws.x_res_b, d_h_outer, is_rotated ? d_gamma_final : d_norm_w,
+            D, static_cast<int>(h_outer_dim), m.rms_norm_eps, is_rotated, 1, stream);
+        enqueue_all_layers_multislot(1, false, 0, rl + 1);
+        if (cudaMemcpyAsync(slot_x_mid[slot_id].data(), ws.x_res_b, static_cast<size_t>(D) * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        if (!route_slot(slot_id, out_pack_ids, out_weights, max_k, out_n_selected)) return false;
+        if (*out_n_selected > 0) {
+            if (!set_slot_toolpacks(slot_id, out_pack_ids, out_weights, *out_n_selected)) return false;
+        }
+        enqueue_all_layers_multislot(1, (*out_n_selected > 0), rl + 1, m.num_layers);
+        cuda_kernels::launch_scatter_x_res_slots(ws.x_res_b, ws.d_slot_ids_b, ws.x_res, D, 1, stream);
+        return cudaStreamSynchronize(stream) == cudaSuccess;
     }
 
     bool load_router(const char* path, std::string* err_out = nullptr) {
@@ -2423,6 +2501,9 @@ struct CapiBridge {
     static size_t get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out_buf, size_t buf_cap);
     static bool load_router(Engine& e, const char* path, std::string* err_out);
     static size_t copy_slot_x_res(Engine& e, uint32_t slot_id, float* out_buf, size_t max_n);
+    static size_t copy_slot_x_res_layer(Engine& e, uint32_t slot_id, uint32_t layer_idx, float* out_buf, size_t max_n);
+    static bool step_codi_mid_route(Engine& e, uint32_t slot_id, uint32_t num_steps,
+                                    uint32_t* out_pack_ids, float* out_weights, size_t max_k, size_t* out_n_selected);
 };
 
 bool CapiBridge::run_codi_graph(Engine& e, uint32_t k, uint32_t* out_tok) {
@@ -2537,5 +2618,12 @@ bool CapiBridge::load_router(Engine& e, const char* path, std::string* err_out) 
 }
 size_t CapiBridge::copy_slot_x_res(Engine& e, uint32_t slot_id, float* out_buf, size_t max_n) {
     return e.impl_->copy_slot_x_res(slot_id, out_buf, max_n);
+}
+size_t CapiBridge::copy_slot_x_res_layer(Engine& e, uint32_t slot_id, uint32_t layer_idx, float* out_buf, size_t max_n) {
+    return e.impl_->copy_slot_x_res_layer(slot_id, layer_idx, out_buf, max_n);
+}
+bool CapiBridge::step_codi_mid_route(Engine& e, uint32_t slot_id, uint32_t num_steps,
+                                     uint32_t* out_pack_ids, float* out_weights, size_t max_k, size_t* out_n_selected) {
+    return e.impl_->step_codi_mid_route(slot_id, num_steps, out_pack_ids, out_weights, max_k, out_n_selected);
 }
 } // namespace codi

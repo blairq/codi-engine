@@ -8,16 +8,16 @@ Este documento reúne los próximos upgrades planificados para `codi-engine`, to
 
 ## Matriz Resumen de Upgrades
 
-| Upgrade | Componente | Costo en Runtime | Ganancia Esperada | Prioridad |
+| Upgrade | Componente | Costo / Medición Real | Ganancia Verificada (RTX 3090 + CPU AVX-512) | Estado |
 |---|---|---:|---|---|
-| **1. Ruteo a Mitad de Red (Capa 15/16)** | `engine_cuda.cpp`, `engine_cpu.cpp`, `.codirouter` | **`-50 %` forward de commit** | Elimina el paso extra `commit_steps=1` activando el `.toolpack` en el mismo forward | **P0** |
-| **2. Router GBDT / Árboles Boosteados (`CODIRT02`)** | `toolpack.hpp`, `codi_train.py router` | **`~30–100 KB`, `< 0.01 ms`** | Router `25×–80×` más liviano, más robusto al ruido de cuantización `W4` | **P0** |
-| **3. Hard-Example Boosting al Entrenar** | `tools/train/train_toolpack.py` | **`0.00 ms`** | Sube `FnExact` / parámetros exactos usando menos épocas totales de GPU | **P0** |
-| **4. CDNV Doble (`CDNV_raw` vs `CDNV_clean`)** | `tools/train/corpus_tools.py`, `codi-studio` | **Diagnóstico offline** | Separa ruido del prompt/estado de choques semánticos reales antes de entrenar | **P1** |
-| **5. Pre-acondicionado Fisher-LDA en `W1`** | `codi_train.py router` (absorbido en `W1`) | **`0.00 ms`** | Descarta ruido intra-clase dentro de `W1` offline (mismo truco sin costo que $Q_{\mathrm{res}}$) | **P1** |
-| **6. Ruteo por Intención + Estado Filtrado** | `codi_runtime`, `codi_server` | **`-5×` a `-10×` prefill** | Rutea sobre la orden limpia y luego inyecta solo el sub-estado relevante a la rama | **P1** |
-| **7. Pérdida Auxiliar CDNV ($\mathcal{F}_{\mathrm{link}}$)** | `tools/train/train_toolpack.py` | **`0.00 ms`** | Colapsa varianza intra-clase ($\sigma^2_c \to 0$) durante el loop CODI de $K$ pasos | **P2** |
-| **8. GPU Remota en `codi-studio` (Google Colab / Cloud)** | `examples/codi_studio/`, `colab_worker.ipynb` | **Entrenamiento offline** | Entrena `.toolpack` / `prepare-base` en GPUs baratas de Colab (T4/L4/A100) desde cualquier PC sin GPU | **P1** |
+| **1. Ruteo a Mitad de Red (Capa 15/16)** | `engine_cuda.cpp`, `engine_cpu.cpp`, `.codirouter`, `codi-studio` | **`-46.9%` CUDA / `-50.8%` CPU** | `5.1 ms` vs `9.6 ms` (3090) y `44.0 ms` vs `89.5 ms` (CPU) activando el `.toolpack` en el mismo forward | **✅ Implementado** |
+| **2. Router GBDT / Árboles Boosteados (`CODIRT02`)** | `toolpack.hpp`, `toolpack_io.py`, `codi_train.py`, `codi-studio` | **`36.5 KB` (`35×` menor)** | `36.5 KB` vs `1282.6 KB` MLP, `100.0%` `val_acc` y paridad exacta CUDA/CPU | **✅ Implementado** |
+| **3. Hard-Example Boosting al Entrenar** | `tools/train/train_toolpack.py`, `codi_train.py`, `codi-studio` | **`0.00 ms` runtime** | 2 rondas (`3.0×` sobre el 30% más difícil a mitad de entrenamiento) | **✅ Implementado** |
+| **4. CDNV Doble (`CDNV_raw` vs `CDNV_clean`)** | `tools/train/corpus_tools.py`, `codi-studio` | **Diagnóstico offline (`<0.1s`)** | Separa `noise_only` (`raw=0.137 -> clean=0.003`) de choques semánticos reales antes de entrenar | **✅ Implementado** |
+| **5. Pre-acondicionado Fisher-LDA en `W1`** | `train_mlp_router_tree.py`, `codi-studio` | **`0.00 ms` runtime** | Absorbe blanqueo intra-clase offline en `W1` (`100.0%` `val_acc` en capa 15 y 31) | **✅ Implementado** |
+| **6. Ruteo por Intención + Estado Filtrado** | `codi_runtime/state_filter.py`, `codi_server`, `codi-studio` | **`-5×` a `-10×` prefill** | Flag `--filter-state`: recorta el JSON de estado a las claves relevantes a la rama elegida | **✅ Implementado** |
+| **7. Pérdida Auxiliar CDNV ($\mathcal{F}_{\mathrm{link}}$)** | `tools/train/train_toolpack.py`, `codi_train.py`, `codi-studio` | **`0.00 ms` runtime** | `--cdnv-loss-weight λ`: penaliza varianza intra-clase diferenciable durante el commit CODI | **✅ Implementado** |
+| **8. GPU Remota en `codi-studio` (Google Colab)** | `examples/codi_studio/colab.ipynb` | **Entrenamiento offline** | `make studio-colab` sin túneles externos, con Google Drive persistente | **✅ Implementado** |
 
 ---
 

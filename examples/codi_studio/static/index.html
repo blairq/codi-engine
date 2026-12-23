@@ -1471,12 +1471,40 @@
                 <option value="cpu">cpu</option>
               </select>
             </div>
+            <div class="field">
+              <label>Arquitectura Router</label>
+              <select id="t-router-type" class="mono">
+                <option value="mlp" selected>CODIRT01 · MLP + Fisher-LDA (~2.5 MiB)</option>
+                <option value="gbdt">CODIRT02 · GBDT INT8 (~60 KB, &lt;0.01 ms)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Capa de Ruteo</label>
+              <select id="t-route-layer" class="mono">
+                <option value="31" selected>Capa 31 (post-CODI completo · estándar)</option>
+                <option value="15">Capa 15/16 (mitad de red · -50% commit)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>CDNV aux loss (λ)</label>
+              <input type="number" id="t-cdnv-loss" class="mono" value="0.0" min="0" max="1" step="0.01" />
+            </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
-            <label class="checkbox-row">
-              <input type="checkbox" id="t-router" checked />
-              <span data-i18n="s5_cal_router">Calibrar router conjunto al finalizar (codi_train.py router)</span>
-            </label>
+            <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;">
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-router" checked />
+                <span data-i18n="s5_cal_router">Calibrar router conjunto al finalizar</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-boost-hard" checked />
+                <span>Hard-Example Boosting (2 rondas · 3× errores)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-fisher-lda" checked />
+                <span>Fisher-LDA en W1 (0.00 ms runtime)</span>
+              </label>
+            </div>
             <span class="chip info" id="s5-eta-hint">ETA: —</span>
           </div>
         </div>
@@ -1542,6 +1570,10 @@
               <label class="checkbox-row">
                 <input type="checkbox" id="srv-no-prose" />
                 <span data-i18n="s6_no_prose">Modo solo tools (--no-prose: bloquea prosa en clase 0)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="srv-filter-state" />
+                <span>Filtrar Estado grande por rama (--filter-state · -5× prefill)</span>
               </label>
               <label class="checkbox-row">
                 <input type="checkbox" id="srv-mock" />
@@ -2092,13 +2124,19 @@ const FIELD_HELP = {
   "t-epochs": { es: "Épocas de entrenamiento por cada rama .toolpack. Subir a 5-6 si una rama rutea bien pero confunde funciones.", en: "Training epochs per .toolpack branch.", def: "4" },
   "t-lr": { es: "Learning rate pico (con warmup + coseno). Bajar a 2e-4 si los valores de parámetros salen con ruido.", en: "Peak learning rate (warmup + cosine). Lower to 2e-4 for noisy arguments.", def: "3e-4" },
   "t-device": { es: "GPU o dispositivo usado para entrenar los adaptadores LoRA y calibrar el router.", en: "Device used to train LoRA adapters and calibrate the router.", def: "cuda:0" },
+  "t-router-type": { es: "Formato del router: CODIRT01 (MLP FP32 + Fisher-LDA, ~2.5 MiB) o CODIRT02 (árboles boosteados GBDT INT8, ~60 KB, <0.01 ms en caché L1/L2).", en: "Router format: CODIRT01 (MLP + Fisher-LDA) or CODIRT02 (compact INT8 GBDT ~60 KB).", def: "CODIRT01 (o CODIRT02 para edge/CPU)" },
+  "t-route-layer": { es: "Capa residual donde evalúa el router: Capa 31 (estándar) o Capa 15/16 a mitad de red (activa el .toolpack en el mismo forward, ahorrando 50% del commit).", en: "Residual layer for routing: 31 (standard) or 15 (mid-network, -50% commit cost).", def: "31 (15 para mínima latencia)" },
+  "t-cdnv-loss": { es: "Peso λ de la pérdida auxiliar CDNV diferenciable (F_link) sobre latentes de commit para separar tools entre sí (0.00 ms en runtime).", en: "Weight λ for auxiliary differentiable CDNV loss during commit (0.00 ms runtime).", def: "0.0 (probar 0.05 si FnName es bajo)" },
   "t-router": { es: "Recalibra el router conjunto y el árbol W4 (.codirouter) al finalizar. Necesario siempre que cambie una rama o el árbol.", en: "Recalibrates the joint router and W4 MlpRouterTree (.codirouter) after training.", def: "Activado (checked)" },
+  "t-boost-hard": { es: "Entrenamiento boosteado en 2 rondas: en la 2ª mitad multiplica por 3× el peso del top 30% de ejemplos más difíciles para mejorar FnExact.", en: "2-round hard-example boosting: multiplies weight by 3x on top-30% hardest examples in round 2.", def: "Activado (checked)" },
+  "t-fisher-lda": { es: "Aplica blanqueo intra-clase Fisher-LDA offline y lo absorbe dentro de W1 del router CODIRT01 con 0.00 ms de costo extra en runtime.", en: "Absorbs offline Fisher-LDA intra-class whitening into W1 with 0.00 ms runtime overhead.", def: "Activado (checked)" },
   // Step 6: Eval & Server
   "e-backend": { es: "Backend de codi-engine usado durante la evaluación hold-out sobre eval_holdout.jsonl.", en: "codi-engine backend used for hold-out evaluation.", def: "auto" },
   "e-device": { es: "Índice de GPU CUDA para la evaluación (0 = primera GPU).", en: "CUDA GPU device index for evaluation (0 = first GPU).", def: "0" },
   "srv-port": { es: "Puerto TCP donde escuchará codi-server. En Colab evitá 8080 (reservado por Colab); 8091 es seguro.", en: "TCP port for codi-server (avoid 8080 on Colab; 8091 is safe).", def: "8091" },
   "srv-key": { es: "Clave Bearer / X-API-Key requerida por los endpoints /v1/* del servidor de prueba.", en: "Bearer / X-API-Key required by codi-server /v1/* endpoints.", def: "codi-dev-key" },
   "srv-no-prose": { es: "Bloquea la clase 0 (prosa) y fuerza a que todas las consultas se ruteen a alguna rama de herramientas.", en: "Disables class-0 prose and forces routing to a tool branch.", def: "Desactivado (false)" },
+  "srv-filter-state": { es: "Recorta bloques grandes de Estado/State JSON dejando solo las claves relevantes a las ramas activas antes del prefill (-5× a -10× tokens).", en: "Filters large Estado/State JSON blocks to active branch-relevant keys before prefill.", def: "Desactivado (activar si Estado > 300 tok)" },
   "srv-mock": { es: "Levanta codi-server en modo simulado sin cargar pesos .bacodi en GPU (útil solo para probar UI/API).", en: "Runs codi-server in mock mode without loading .bacodi weights.", def: "Desactivado (false)" },
   "s6-test-prompt": { es: "Escribí una consulta de usuario o tocá cualquier chip de tool arriba para probar el routing y parámetros en vivo.", en: "Enter a user prompt or click any tool chip above to test routing live.", def: "Cualquier frase en tus idiomas entrenados" },
   // Step 7: Publish HF
@@ -3354,24 +3392,28 @@ function renderCdnv(report) {
   const pairs = (report.worst_pairs || []).slice(0, 20);
   el.innerHTML = `
     <div class="kpi-strip" style="margin-bottom:16px;">
-      <div class="kpi-cell"><div class="kpi-label">Mean CDNV_dir</div><div class="kpi-val">${s.mean_cdnv_dir}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">Max CDNV_dir</div><div class="kpi-val ${maxCls}">${s.max_cdnv_dir}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Mean CDNV (raw / clean)</div><div class="kpi-val">${s.mean_cdnv_dir}${s.mean_cdnv_clean !== undefined ? ` / <span style="color:#34d399;">${s.mean_cdnv_clean}</span>` : ""}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Max CDNV (raw / clean)</div><div class="kpi-val ${maxCls}">${s.max_cdnv_dir}${s.max_cdnv_clean !== undefined ? ` / ${s.max_cdnv_clean}` : ""}</div></div>
       <div class="kpi-cell"><div class="kpi-label">Nearest-Centroid Acc</div><div class="kpi-val ok">${(100 * (s.nearest_centroid_accuracy || 0)).toFixed(1)}%</div></div>
       <div class="kpi-cell"><div class="kpi-label">High Collisions (&gt;0.15)</div><div class="kpi-val ${s.num_high_pairs > 0 ? "err" : "ok"}">${s.num_high_pairs}</div></div>
     </div>
     <div class="panel-box">
       <table class="data-table">
-        <thead><tr><th>Pair</th><th>CDNV_dir</th><th>Status</th><th>Action</th></tr></thead>
+        <thead><tr><th>Pair</th><th>CDNV_raw</th><th>CDNV_clean</th><th>Diagnóstico</th><th>Action</th></tr></thead>
         <tbody>
           ${pairs.map(p => {
             const v = Number(p.cdnv_dir || 0);
+            const vc = p.cdnv_clean !== undefined ? Number(p.cdnv_clean) : v;
             const cls = v > 0.15 ? "err" : (v >= 0.08 ? "warn" : "ok");
-            const lbl = v > 0.15 ? "HIGH (>0.15)" : (v >= 0.08 ? "WARN (0.08–0.15)" : "OK (<0.08)");
+            const dg = p.diagnosis || (v > 0.15 ? "semantic_collision" : (v >= 0.08 ? "noise_only" : "ok"));
+            const dgLbl = dg === "noise_only" ? "Ruido (Fisher-LDA OK)" : (dg === "semantic_collision" ? "Choque semántico" : "OK");
+            const dgCls = dg === "semantic_collision" ? "err" : (dg === "noise_only" ? "warn" : "ok");
             const showFix = v >= 0.08;
             return `<tr>
               <td class="mono">${esc(p.class_a)} ↔ ${esc(p.class_b)}</td>
               <td class="mono">${v.toFixed(4)}</td>
-              <td><span class="chip ${cls}">${lbl}</span></td>
+              <td class="mono" style="color:${vc < 0.10 ? "#34d399" : "#fbbf24"};">${vc.toFixed(4)}</td>
+              <td><span class="chip ${dgCls}">${dgLbl}</span></td>
               <td>${showFix ? `<button type="button" class="btn btn-sm" onclick="openCdnvFix('${esc(p.class_a)}','${esc(p.class_b)}',${v.toFixed(4)})">Arreglar →</button>` : `<span style="color:var(--muted);font-size:11px;">—</span>`}</td>
             </tr>`;
           }).join("")}
@@ -3386,7 +3428,7 @@ async function openCdnvFix(ba, bb, cdnv) {
   const box = document.getElementById("cdnv-fix-box");
   if (!box) return;
   const es = state.lang === "es";
-  const isProse = ["prosa", "prose"].includes(ba) || ["prosa", "prose"].includes(bb);
+  const isProse = ["prosa", "prose", "escalate"].includes(ba) || ["prosa", "prose", "escalate"].includes(bb);
   const defParent = `${ba}_${bb}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
   box.style.display = "block";
   box.innerHTML = `
@@ -4074,7 +4116,12 @@ function runTrainTree() {
     epochs: Number(document.getElementById("t-epochs").value),
     lr: document.getElementById("t-lr").value.trim(),
     device: document.getElementById("t-device").value,
-    train_router: trainRouter
+    train_router: trainRouter,
+    router_type: document.getElementById("t-router-type").value,
+    route_layer: Number(document.getElementById("t-route-layer").value),
+    cdnv_loss_weight: Number(document.getElementById("t-cdnv-loss").value || 0),
+    boost_hard_examples: document.getElementById("t-boost-hard").checked,
+    fisher_lda: document.getElementById("t-fisher-lda").checked
   });
 }
 
@@ -4105,6 +4152,7 @@ async function startTestServer() {
         port: Number(document.getElementById("srv-port").value),
         api_key: document.getElementById("srv-key").value.trim() || "codi-dev-key",
         no_prose: document.getElementById("srv-no-prose").checked,
+        filter_state: document.getElementById("srv-filter-state").checked,
         mock: document.getElementById("srv-mock").checked
       })
     });

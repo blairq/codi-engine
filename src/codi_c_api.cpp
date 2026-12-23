@@ -43,6 +43,9 @@ struct CapiBridge {
     static size_t get_toolpack_trie_json(Engine& e, uint32_t pack_id, char* out_buf, size_t buf_cap);
     static bool load_router(Engine& e, const char* path, std::string* err_out);
     static size_t copy_slot_x_res(Engine& e, uint32_t slot_id, float* out_buf, size_t max_n);
+    static size_t copy_slot_x_res_layer(Engine& e, uint32_t slot_id, uint32_t layer_idx, float* out_buf, size_t max_n);
+    static bool step_codi_mid_route(Engine& e, uint32_t slot_id, uint32_t num_steps,
+                                    uint32_t* out_pack_ids, float* out_weights, size_t max_k, size_t* out_n_selected);
 };
 } // namespace codi
 
@@ -341,6 +344,27 @@ size_t codi_engine_copy_slot_x_res(codi_engine_t* eng,
                                    size_t max_n) {
     if (!eng || !out_buf || max_n == 0) return 0;
     return codi::CapiBridge::copy_slot_x_res(*eng->engine, slot_id, out_buf, max_n);
+}
+
+size_t codi_engine_copy_slot_x_res_layer(codi_engine_t* eng,
+                                         uint32_t slot_id,
+                                         uint32_t layer_idx,
+                                         float* out_buf,
+                                         size_t max_n) {
+    if (!eng || !out_buf || max_n == 0) return 0;
+    return codi::CapiBridge::copy_slot_x_res_layer(*eng->engine, slot_id, layer_idx, out_buf, max_n);
+}
+
+int codi_engine_step_codi_mid_route(codi_engine_t* eng,
+                                    uint32_t slot_id,
+                                    uint32_t num_steps,
+                                    uint32_t* out_pack_ids,
+                                    float* out_weights,
+                                    size_t max_k,
+                                    size_t* out_n_selected) {
+    if (!eng || !out_n_selected) return -1;
+    return codi::CapiBridge::step_codi_mid_route(*eng->engine, slot_id, num_steps,
+                                                 out_pack_ids, out_weights, max_k, out_n_selected) ? 0 : -1;
 }
 
 } // extern "C"
