@@ -392,13 +392,20 @@ class ContinuousBatchScheduler:
                             prose_slots: list[_ActiveSlot] = []
                             tool_slots: list[_ActiveSlot] = []
                             for slot in admitted_slots:
-                                dec = self.runtime.route_slot(slot.slot_id, max_k=rcfg.max_active_packs)
-                                pids = [p.pack_id for p in dec.packs]
-                                wts = [p.weight for p in dec.packs]
+                                want_k = max(2, rcfg.max_active_packs) if float(getattr(self, "route_margin", 0.0)) > 0.0 else rcfg.max_active_packs
+                                dec = self.runtime.route_slot(slot.slot_id, max_k=want_k)
+                                margin_thr = float(getattr(self, "route_margin", 0.0))
+                                chosen = list(dec.packs)
+                                if margin_thr > 0.0 and len(chosen) >= 2:
+                                    # Upgrade #15: keep top-2 only when top-1 vs top-2 margin < route_margin
+                                    if (float(chosen[0].weight) - float(chosen[1].weight)) >= margin_thr:
+                                        chosen = chosen[:1]
+                                pids = [p.pack_id for p in chosen]
+                                wts = [p.weight for p in chosen]
                                 self.runtime.set_slot_toolpacks(slot.slot_id, pids, wts)
                                 slot.routed_packs = [
                                     {"pack_id": p.pack_id, "name": p.name, "weight": p.weight}
-                                    for p in dec.packs
+                                    for p in chosen
                                 ]
                                 slot.router_confidence = dec.confidence
                                 slot.active_trie = self.runtime.get_trie_for_packs(pids, wts)

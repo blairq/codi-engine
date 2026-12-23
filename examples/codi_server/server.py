@@ -921,6 +921,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Filter large Estado/State JSON blocks to active branch-relevant keys before prefill (-5x..-10x prefill)",
     )
+    ap.add_argument(
+        "--route-margin",
+        type=float,
+        default=0.0,
+        help="Margin-adaptive top-2 routing threshold (e.g. 0.25): activates 2nd pack only when p1 - p2 < margin (default: 0.0).",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -956,6 +962,7 @@ def main(argv: list[str] | None = None) -> int:
         runtime.set_router_config(rcfg)
     metrics = PrometheusMetrics()
     scheduler = ContinuousBatchScheduler(runtime, metrics)
+    scheduler.route_margin = float(getattr(args, "route_margin", 0.0) or 0.0)
     scheduler.start()
 
     api_key = None if args.no_auth else args.api_key

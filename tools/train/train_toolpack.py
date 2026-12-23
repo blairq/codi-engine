@@ -1195,8 +1195,21 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     step = 0
     pool_idx = 0
     rng_shuf = random.Random(cfg.seed)
-    # Track per-example weights & losses for 2-round Hard-Example Boosting
-    ex_weights: list[float] = [1.0] * len(train_pool)
+    # Track per-example weights & losses for round-1 minority balancing (#14) + round-2 Hard-Example Boosting (#3)
+    fn_counts: dict[str, int] = {}
+    ex_fn_tags: list[str] = []
+    for ex_item in train_pool:
+        m_t = re.search(r"<function=([^>\s]+)>", ex_item.completion or "")
+        tag = m_t.group(1) if m_t else ("__prose__" if ex_item.kind == "prose" else "__other__")
+        ex_fn_tags.append(tag)
+        fn_counts[tag] = fn_counts.get(tag, 0) + 1
+    mean_cnt = float(len(train_pool)) / max(1.0, float(len(fn_counts)))
+    raw_init_w = [
+        min(2.0, max(0.75, (mean_cnt / max(1.0, float(fn_counts[tag]))) ** 0.35))
+        for tag in ex_fn_tags
+    ]
+    mean_init_w = sum(raw_init_w) / max(1.0, float(len(raw_init_w)))
+    ex_weights: list[float] = [w / max(mean_init_w, 1e-6) for w in raw_init_w]
     ex_last_loss: list[float] = [0.0] * len(train_pool)
     pool_order: list[int] = list(range(len(train_pool)))
     rng_shuf.shuffle(pool_order)

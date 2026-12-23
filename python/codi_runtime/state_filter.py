@@ -72,6 +72,27 @@ def filter_state_for_branch(
     return filtered if filtered else dict(state)
 
 
+def load_branch_state_keys(tree_spec_path: str | Any) -> dict[str, list[str]]:
+    """Load optional declarative `state_keys` per branch from `tree_spec.json` (Upgrade #9)."""
+    from pathlib import Path
+    p = Path(str(tree_spec_path)) if tree_spec_path else None
+    if not p or not p.is_file():
+        return {}
+    try:
+        spec = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, list[str]] = {}
+    branches = spec.get("branches") or {}
+    if isinstance(branches, dict):
+        for bname, cfg in branches.items():
+            if isinstance(cfg, dict) and isinstance(cfg.get("state_keys"), list):
+                keys = [str(k).strip() for k in cfg["state_keys"] if str(k).strip()]
+                if keys:
+                    out[str(bname)] = keys
+    return out
+
+
 def rebuild_user_turn(state: dict[str, Any] | None, label: str, intent: str) -> str:
     if not state:
         return intent
