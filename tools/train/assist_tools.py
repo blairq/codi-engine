@@ -255,10 +255,16 @@ def suggest_cdnv_fix(
             "rewritten_descriptions": rew_heur,
             "source": "heuristic",
         }
-    elif ba in ("prosa", "prose") or bb in ("prosa", "prose"):
+    elif ba in ("prosa", "prose", "escalate") or bb in ("prosa", "prose", "escalate"):
+        other = bb if ba in ("prosa", "prose", "escalate") else ba
+        special = ba if ba in ("prosa", "prose", "escalate") else bb
         heur = {
             "action": "rewrite_descriptions",
-            "reason": f"'{ba}' colisiona con prosa: las descripciones o prompts son demasiado conversacionales; aclaralas y regenerá el corpus.",
+            "reason": (
+                f"'{other}' tiene solape moderado con '{special}' (CDNV={cdnv_val:.3f}). "
+                f"Nunca conviene fusionar ni agrupar '{special}' dentro de una rama de dominio; "
+                f"si CDNV < 0.15 suele ser aceptable, o reescribí las descripciones de '{other}' para diferenciarla mejor."
+            ),
             "parent_name": "",
             "rewritten_descriptions": {},
             "source": "heuristic",
@@ -296,11 +302,18 @@ def suggest_cdnv_fix(
                     '"rewritten_descriptions": {tool_name: "new sharp description", ...}.'
                 )
             else:
+                special_guard = (
+                    "CRITICAL: NEVER choose 'merge' or 'group_parent' if either branch is 'escalate' or 'prose'/'prosa' "
+                    "(those are global cross-domain branches; only choose 'rewrite_descriptions').\n"
+                    if (ba in ("escalate", "prose", "prosa") or bb in ("escalate", "prose", "prosa"))
+                    else ""
+                )
                 prompt = (
                     f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
                     f"Branch A '{ba}': tools={tools_a}\n"
                     f"Branch B '{bb}': tools={tools_b}\n"
                     f"Descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
+                    f"{special_guard}"
                     "Return ONLY a JSON object with keys: "
                     '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
                     '"reason" (short Spanish explanation), '
@@ -316,6 +329,10 @@ def suggest_cdnv_fix(
                 max_tokens=450,
                 timeout=25,
             )
+            # Hard guard even if Teacher ignores prompt rule
+            if (ba in ("escalate", "prose", "prosa") or bb in ("escalate", "prose", "prosa")) and parsed_fix.get("action") in ("merge", "group_parent"):
+                parsed_fix["action"] = "rewrite_descriptions"
+                parsed_fix["parent_name"] = ""
             parsed_fix["source"] = f"teacher:{model}"
             return parsed_fix
         except Exception as exc:
@@ -343,13 +360,17 @@ def apply_cdnv_fix(
     bb = branch_b.strip()
 
     if action == "group_parent":
+        if ba in ("escalate", "prose", "prosa") or bb in ("escalate", "prose", "prosa"):
+            raise ValueError("No se puede agrupar 'escalate' ni 'prose' bajo un sub-router de dominio; usá rewrite_descriptions.")
+        if ba not in branches or bb not in branches:
+            raise ValueError(f"Ambas ramas ('{ba}' y '{bb}') deben existir en tree_spec.json para agruparlas.")
         pname = re.sub(r"[^a-zA-Z0-9_-]", "_", (parent_name or f"{ba}_{bb}").strip()) or "group"
-        if ba in branches:
-            branches[ba]["parent"] = pname
-        if bb in branches:
-            branches[bb]["parent"] = pname
+        branches[ba]["parent"] = pname
+        branches[bb]["parent"] = pname
         msg = f"Agrupadas '{ba}' y '{bb}' bajo rama padre '{pname}'."
     elif action == "merge":
+        if ba in ("escalate", "prose", "prosa") or bb in ("escalate", "prose", "prosa"):
+            raise ValueError("No se puede fusionar 'escalate' ni 'prose' con una rama de dominio; usá rewrite_descriptions.")
         if ba not in branches or bb not in branches:
             raise ValueError(f"Ramas '{ba}' / '{bb}' no encontradas en tree_spec.json")
         merged = list(dict.fromkeys((branches[ba].get("tools") or []) + (branches[bb].get("tools") or [])))

@@ -3552,6 +3552,16 @@ async function applyCdnvFix(action, ba, bb, parentName = "", rewrittenDescriptio
     });
     showToast(res.message || "Fix aplicado", "ok");
     await refreshWorkspace();
+    const box = document.getElementById("cdnv-ai-fix");
+    if (box) {
+      const extra = action === "group_parent"
+        ? "Agrupar bajo un sub-router crea un router dedicado en Paso 5 (el CDNV plano entre hojas no cambia hasta que entrenes el árbol). "
+        : "La tabla CDNV de arriba corresponde a la corrida anterior. ";
+      box.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span><strong style="color:#34d399;">✓ ${esc(res.message || "Fix aplicado")}</strong> — ${extra}</span>
+        <button type="button" class="btn btn-primary btn-sm" onclick="runCdnv()">▶ Re-ejecutar CDNV</button>
+      </div>`;
+    }
   } catch (e) {
     showToast(e.message, "err");
   }
