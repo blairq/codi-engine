@@ -182,14 +182,34 @@ def audit_group_capacity(
     grouped: dict[str, list[dict[str, Any]]] = {}
 
     if tree_spec_path:
-        branches_meta, tool_to_branch = load_tree_spec(tree_spec_path)
-        for bname in branches_meta:
-            grouped[bname] = []
-        for t in norm_tools:
-            b = tool_to_branch.get(t["name"], "ungrouped")
-            grouped.setdefault(b, []).append(t)
-        if "ungrouped" in grouped and not grouped["ungrouped"]:
-            del grouped["ungrouped"]
+        spec_raw = json.loads(Path(tree_spec_path).expanduser().read_text(encoding="utf-8"))
+        by_name = {t["name"]: t for t in norm_tools if t.get("name")}
+        assigned: set[str] = set()
+        raw_branches = spec_raw.get("branches") if isinstance(spec_raw, dict) else None
+        branch_items: list[tuple[str, list[str]]] = []
+        if isinstance(raw_branches, dict):
+            for bname, bobj in raw_branches.items():
+                if isinstance(bobj, dict):
+                    branch_items.append((str(bname), [str(x) for x in (bobj.get("tools") or [])]))
+                elif isinstance(bobj, list):
+                    branch_items.append((str(bname), [str(x) for x in bobj]))
+        elif isinstance(raw_branches, list):
+            for bobj in raw_branches:
+                if isinstance(bobj, dict) and bobj.get("name"):
+                    branch_items.append((str(bobj["name"]), [str(x) for x in (bobj.get("tools") or [])]))
+        for bname, tnames in branch_items:
+            seen_in_b: set[str] = set()
+            blist: list[dict[str, Any]] = []
+            for tn in tnames:
+                if tn in seen_in_b:
+                    continue
+                seen_in_b.add(tn)
+                assigned.add(tn)
+                blist.append(by_name.get(tn, {"name": tn, "properties": {}, "required": []}))
+            grouped[bname] = blist
+        leftovers = [t for t in norm_tools if t.get("name") not in assigned]
+        if leftovers:
+            grouped["ungrouped"] = leftovers
     else:
         if any(t.get("branch") for t in norm_tools):
             for t in norm_tools:
