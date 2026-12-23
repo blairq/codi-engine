@@ -25,6 +25,7 @@ import os
 import random
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -899,7 +900,7 @@ def _call_openai_chat(
     user_prompt: str,
     temperature: float = 0.7,
     max_tokens: int = 2048,
-    timeout: float = 60.0,
+    timeout: float = 180.0,
     retries: int = 2,
 ) -> str:
     url = api_base.rstrip("/") + "/chat/completions"
@@ -931,12 +932,12 @@ def _call_openai_chat(
             except Exception:
                 pass
             if exc.code == 400 and any(k in detail.lower() for k in ("tokenizer_mode", "chat_template", "native chat encoding")):
-                # Automatic fallback to /v1/completions with ChatML for checkpoints without chat_template / trust_remote_code
+                # Automatic fallback to /v1/completions with ChatML (skip empty thinking block so JSON starts immediately)
                 cmpl_url = api_base.rstrip("/") + "/completions"
                 cmpl_prompt = (
                     f"{CHATML_IM_START}system\n{system_prompt}{CHATML_IM_END}\n"
                     f"{CHATML_IM_START}user\n{user_prompt}{CHATML_IM_END}\n"
-                    f"{CHATML_IM_START}assistant\n"
+                    f"{CHATML_IM_START}assistant\n<think>\n</think>\n["
                 )
                 cmpl_data = json.dumps({
                     "model": model,
@@ -949,7 +950,7 @@ def _call_openai_chat(
                     creq = urllib.request.Request(cmpl_url, data=cmpl_data, headers=headers, method="POST")
                     with urllib.request.urlopen(creq, timeout=timeout) as cresp:
                         cbody = json.loads(cresp.read().decode("utf-8"))
-                        return str(cbody["choices"][0]["text"] or "")
+                        return "[" + str(cbody["choices"][0]["text"] or "")
                 except Exception as cexc:
                     last_err = f"HTTP 400 chat ({detail}); /completions fallback also failed: {cexc}"
                     continue
@@ -962,12 +963,28 @@ def _call_openai_chat(
 def _extract_json_array(text: str) -> list[dict[str, Any]]:
     text = re.sub(r"<think>[\s\S]*?</think>", "", text or "").strip()
     m = re.search(r"\[.*\]", text, re.DOTALL)
-    if not m:
-        raise ValueError("Teacher response did not contain a JSON array")
-    parsed = json.loads(m.group(0))
-    if not isinstance(parsed, list):
-        raise ValueError("Parsed teacher JSON is not a list")
-    return [x for x in parsed if isinstance(x, dict)]
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, list):
+                return [x for x in parsed if isinstance(x, dict)]
+        except json.JSONDecodeError:
+            pass
+    # Salvage complete JSON objects from a truncated array response
+    dec = json.JSONDecoder()
+    items: list[dict[str, Any]] = []
+    pos = text.find("{")
+    while pos != -1 and pos < len(text):
+        try:
+            obj, end = dec.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                items.append(obj)
+            pos = text.find("{", end)
+        except json.JSONDecodeError:
+            pos = text.find("{", pos + 1)
+    if items:
+        return items
+    raise ValueError("Teacher response did not contain a valid JSON array or objects")
 
 
 def _generate_with_teacher_api(
@@ -996,9 +1013,12 @@ def _generate_with_teacher_api(
     state_lbl = _state_label(lang)
 
     # 1. Exact tool calls
-    _tp(f'fase=generar_tools detalle="Generating {len(tools) * per_tool} exact tool examples via {model}"')
+    _tp(f'fase=generar_tools detalle="Generating {len(tools) * per_tool} exact tool examples ({lang}) via {model}"')
+    _tp(f'hecho=0 total={max(1, len(tools))} unidad=herramientas detalle="({lang}) starting"')
     tool_rows: list[dict[str, Any]] = []
     for idx, tool in enumerate(tools, start=1):
+        t0 = time.time()
+        print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) Requesting {per_tool} examples for '{tool['name']}'...", flush=True)
         prompt = (
             f"Language: {lang}.\n"
             f"Generate {per_tool} diverse user commands for tool `{tool['name']}`.\n"
@@ -1011,6 +1031,7 @@ def _generate_with_teacher_api(
             system_prompt=sys_msg, user_prompt=prompt,
             temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
         )
+        added = 0
         for item in _extract_json_array(raw)[:per_tool]:
             st = item.get("state") if isinstance(item.get("state"), dict) else {}
             utt = str(item.get("user_message") or "").strip()
@@ -1028,14 +1049,18 @@ def _generate_with_teacher_api(
                     "state": st,
                 }
             )
-        _tp(f'hecho={idx} total={len(tools)} unidad=herramientas detalle="{tool["name"]}"')
-    _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples"')
+            added += 1
+        print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) '{tool['name']}' -> +{added} examples ({time.time() - t0:.1f}s)", flush=True)
+        _tp(f'hecho={idx} total={len(tools)} unidad=herramientas detalle="({lang}) {tool["name"]} (+{added})"')
+    _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples ({lang})"')
 
     # 2. Missing parameter cases
-    _tp(f'fase=generar_missing detalle="Generating missing-parameter examples ({missing_param_fn})"')
+    _tp(f'fase=generar_missing detalle="Generating missing-parameter examples ({missing_param_fn}, {lang})"')
     missing_rows: list[dict[str, Any]] = []
     eligible = [t for t in tools if t["required"]] if (missing_per_tool > 0 and missing_param_fn) else []
+    _tp(f'hecho=0 total={max(1, len(eligible))} unidad=herramientas detalle="({lang}) missing params"')
     for idx, tool in enumerate(eligible, start=1):
+        t0 = time.time()
         prompt = (
             f"Language: {lang}.\n"
             f"Generate {missing_per_tool} incomplete user requests for tool `{tool['name']}` where one required "
@@ -1048,6 +1073,7 @@ def _generate_with_teacher_api(
             system_prompt=sys_msg, user_prompt=prompt,
             temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
         )
+        added = 0
         for item in _extract_json_array(raw)[:missing_per_tool]:
             st = item.get("state") if isinstance(item.get("state"), dict) else {}
             utt = str(item.get("user_message") or "").strip()
@@ -1067,79 +1093,103 @@ def _generate_with_teacher_api(
                     "state": st,
                 }
             )
-        _tp(f'hecho={idx} total={max(1, len(eligible))} unidad=herramientas detalle="{tool["name"]}"')
+            added += 1
+        print(f"[gen_corpus] missing [{idx}/{len(eligible)}] ({lang}) '{tool['name']}' -> +{added} ({time.time() - t0:.1f}s)", flush=True)
+        _tp(f'hecho={idx} total={max(1, len(eligible))} unidad=herramientas detalle="({lang}) {tool["name"]}"')
     if not eligible:
         _tp('hecho=1 total=1 unidad=herramientas detalle="Skipped"')
-    _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples"')
+    _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples ({lang})"')
 
-    # 3. Escalation cases
-    _tp(f'fase=generar_escalate detalle="Generating {escalate_count} escalation examples ({escalate_fn})"')
+    # 3. Escalation cases (chunked <= 15 per call for fast progress & zero truncation)
+    _tp(f'fase=generar_escalate detalle="Generating {escalate_count} escalation examples ({escalate_fn}, {lang})"')
     escalate_rows: list[dict[str, Any]] = []
     if escalate_count > 0 and escalate_fn:
         tool_names = [t["name"] for t in tools]
-        prompt = (
-            f"Language: {lang}.\n"
-            f"Generate {escalate_count} complex, multi-step, or out-of-scope requests that CANNOT be solved by "
-            f"any single tool in {tool_names} and should be escalated via `{escalate_fn}`.\n"
-            f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"reason\": \"<short_snake_case_reason>\"}}."
-        )
-        raw = _call_openai_chat(
-            api_base=api_base, api_key=api_key, model=model,
-            system_prompt=sys_msg, user_prompt=prompt,
-            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
-        )
-        for item in _extract_json_array(raw)[:escalate_count]:
-            st = item.get("state") if isinstance(item.get("state"), dict) else {}
-            utt = str(item.get("user_message") or "").strip()
-            reason = str(item.get("reason") or "complex_request").strip()
-            if not utt:
-                continue
-            escalate_rows.append(
-                {
-                    "prompt": format_chatml_prompt(utt, st, lang),
-                    "completion": format_tool_call(escalate_fn, {"reason": reason}),
-                    "kind": "tool",
-                    "tool": escalate_fn,
-                    "called_function": escalate_fn,
-                    "category": "escalate",
-                    "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
-                    "state": st,
-                }
+        chunk_sz = 15
+        n_chunks = max(1, (escalate_count + chunk_sz - 1) // chunk_sz)
+        _tp(f'hecho=0 total={n_chunks} unidad=lotes detalle="({lang}) escalate"')
+        for ci in range(n_chunks):
+            want = min(chunk_sz, escalate_count - len(escalate_rows))
+            if want <= 0:
+                break
+            t0 = time.time()
+            prompt = (
+                f"Language: {lang}.\n"
+                f"Generate {want} complex, multi-step, or out-of-scope requests that CANNOT be solved by "
+                f"any single tool in {tool_names} and should be escalated via `{escalate_fn}`.\n"
+                f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"reason\": \"<short_snake_case_reason>\"}}."
             )
-    _tp(f'hecho=1 total=1 unidad=lotes detalle="escalate={len(escalate_rows)}"')
-    _tp(f'resultado="ok generar_escalate: {len(escalate_rows)} examples"')
+            raw = _call_openai_chat(
+                api_base=api_base, api_key=api_key, model=model,
+                system_prompt=sys_msg, user_prompt=prompt,
+                temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
+            )
+            for item in _extract_json_array(raw)[:want]:
+                st = item.get("state") if isinstance(item.get("state"), dict) else {}
+                utt = str(item.get("user_message") or "").strip()
+                reason = str(item.get("reason") or "complex_request").strip()
+                if not utt:
+                    continue
+                escalate_rows.append(
+                    {
+                        "prompt": format_chatml_prompt(utt, st, lang),
+                        "completion": format_tool_call(escalate_fn, {"reason": reason}),
+                        "kind": "tool",
+                        "tool": escalate_fn,
+                        "called_function": escalate_fn,
+                        "category": "escalate",
+                        "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
+                        "state": st,
+                    }
+                )
+            print(f"[gen_corpus] escalate [{ci + 1}/{n_chunks}] ({lang}) total={len(escalate_rows)} ({time.time() - t0:.1f}s)", flush=True)
+            _tp(f'hecho={ci + 1} total={n_chunks} unidad=lotes detalle="({lang}) escalate={len(escalate_rows)}"')
+    else:
+        _tp('hecho=1 total=1 unidad=lotes detalle="Skipped"')
+    _tp(f'resultado="ok generar_escalate: {len(escalate_rows)} examples ({lang})"')
 
-    # 4. General prose negatives
-    _tp(f'fase=generar_prosa detalle="Generating {prose_count} general prose negative examples"')
+    # 4. General prose negatives (chunked <= 15 per call)
+    _tp(f'fase=generar_prosa detalle="Generating {prose_count} general prose negative examples ({lang})"')
     prose_rows: list[dict[str, Any]] = []
     if prose_count > 0:
-        prompt = (
-            f"Language: {lang}.\n"
-            f"Generate {prose_count} diverse general-knowledge or conversational Q&A pairs unrelated to tool calling.\n"
-            f"Return a JSON array of objects: {{\"user_message\": \"...\", \"answer\": \"<concise 1-2 sentence answer>\"}}."
-        )
-        raw = _call_openai_chat(
-            api_base=api_base, api_key=api_key, model=model,
-            system_prompt=sys_msg, user_prompt=prompt,
-            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
-        )
-        for item in _extract_json_array(raw)[:prose_count]:
-            utt = str(item.get("user_message") or "").strip()
-            ans = str(item.get("answer") or "").strip()
-            if not utt or not ans:
-                continue
-            prose_rows.append(
-                {
-                    "prompt": format_chatml_prompt(utt, None, lang),
-                    "completion": f"{ans}{CHATML_IM_END}",
-                    "kind": "prose",
-                    "branch": "prose",
-                    "category": "prose",
-                    "user_text": utt,
-                }
+        chunk_sz = 15
+        n_chunks = max(1, (prose_count + chunk_sz - 1) // chunk_sz)
+        _tp(f'hecho=0 total={n_chunks} unidad=lotes detalle="({lang}) prose"')
+        for ci in range(n_chunks):
+            want = min(chunk_sz, prose_count - len(prose_rows))
+            if want <= 0:
+                break
+            t0 = time.time()
+            prompt = (
+                f"Language: {lang}.\n"
+                f"Generate {want} diverse general-knowledge or conversational Q&A pairs unrelated to tool calling.\n"
+                f"Return a JSON array of objects: {{\"user_message\": \"...\", \"answer\": \"<concise 1-2 sentence answer>\"}}."
             )
-    _tp(f'hecho=1 total=1 unidad=lotes detalle="prose={len(prose_rows)}"')
-    _tp(f'resultado="ok generar_prosa: {len(prose_rows)} examples"')
+            raw = _call_openai_chat(
+                api_base=api_base, api_key=api_key, model=model,
+                system_prompt=sys_msg, user_prompt=prompt,
+                temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
+            )
+            for item in _extract_json_array(raw)[:want]:
+                utt = str(item.get("user_message") or "").strip()
+                ans = str(item.get("answer") or "").strip()
+                if not utt or not ans:
+                    continue
+                prose_rows.append(
+                    {
+                        "prompt": format_chatml_prompt(utt, None, lang),
+                        "completion": f"{ans}{CHATML_IM_END}",
+                        "kind": "prose",
+                        "branch": "prose",
+                        "category": "prose",
+                        "user_text": utt,
+                    }
+                )
+            print(f"[gen_corpus] prose [{ci + 1}/{n_chunks}] ({lang}) total={len(prose_rows)} ({time.time() - t0:.1f}s)", flush=True)
+            _tp(f'hecho={ci + 1} total={n_chunks} unidad=lotes detalle="({lang}) prose={len(prose_rows)}"')
+    else:
+        _tp('hecho=1 total=1 unidad=lotes detalle="Skipped"')
+    _tp(f'resultado="ok generar_prosa: {len(prose_rows)} examples ({lang})"')
 
     return tool_rows, missing_rows, escalate_rows, prose_rows
 
@@ -1180,7 +1230,7 @@ def generate_corpus(
     model: str = "gpt-4o-mini",
     temperature: float = 0.7,
     max_tokens: int = 2048,
-    timeout: float = 60.0,
+    timeout: float = 180.0,
     retries: int = 2,
     per_tool: int = 20,
     missing_per_tool: int = 4,
@@ -1401,7 +1451,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", default="gpt-4o-mini", help="Teacher model ID (default: gpt-4o-mini).")
     ap.add_argument("--temperature", type=float, default=0.7, help="Teacher sampling temperature (default: 0.7).")
     ap.add_argument("--max-tokens", type=int, default=2048, help="Teacher max tokens per batch (default: 2048).")
-    ap.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout in seconds (default: 60).")
+    ap.add_argument("--timeout", type=float, default=180.0, help="HTTP timeout in seconds (default: 180).")
     ap.add_argument("--retries", type=int, default=2, help="HTTP retry count (default: 2).")
     ap.add_argument("--per-tool", type=int, default=20, help="Exact tool-call examples per tool (default: 20).")
     ap.add_argument("--missing-per-tool", type=int, default=4, help="Missing-parameter examples per tool (default: 4).")

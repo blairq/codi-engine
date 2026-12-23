@@ -1088,6 +1088,12 @@ class StudioApp:
         return rc
 
     def start_job(self, kind: str, params: dict[str, Any]) -> Job:
+        active = next((j for j in self.jobs.values() if j.status == "running"), None)
+        if active is not None:
+            raise ValueError(
+                f"Ya hay un trabajo en ejecución: {active.title} (#{active.id}). "
+                "Esperá a que termine o cancelalo antes de lanzar otro."
+            )
         job_id = uuid.uuid4().hex[:10]
         titles = {
             "prepare-base": "Prepare Frozen Base (.bacodi)",
