@@ -368,6 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("--cdnv-high", type=float, default=None, help="High collision / merge suggestion threshold (default: 0.15).")
     p_cd.add_argument("--out-json", dest="out_json", default=None, help="Optional path to write full JSON CDNV report.")
     p_cd.add_argument("--save-latents", dest="save_latents", default=None, help="Optional .npz output path to cache extracted z_{K-1} latents.")
+    p_cd.add_argument("--only-branches", dest="only_branches", default=None, help="Optional comma-separated branch list to incrementally re-extract (reuses cached latents from --save-latents for untouched branches).")
     p_cd.add_argument("--top-k", type=int, default=None, help="Max worst pairs printed in console report (default: 15).")
     p_cd.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON report to stdout.")
 
@@ -636,6 +637,7 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         "cdnv_high": 0.15,
         "out_json": None,
         "save_latents": None,
+        "only_branches": None,
         "top_k": 15,
     }
     cli_overrides = {k: getattr(args, k, None) for k in defaults}
@@ -644,6 +646,7 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         raise SystemExit(
             "cdnv: specify either --latents <file.npz> (CPU, <1s) OR (--bacodi <base.bacodi> --data <corpus.jsonl>)"
         )
+    only_b = [b.strip() for b in str(merged["only_branches"] or "").split(",") if b.strip()] or None
     report = run_cdnv_diagnostic(
         latents_npz=merged["latents_npz"],
         base_model=merged["base_model"],
@@ -658,6 +661,7 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         cdnv_high=float(merged["cdnv_high"]),
         out_json=merged["out_json"],
         save_latents=merged["save_latents"],
+        only_branches=only_b,
     )
     if args.as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)

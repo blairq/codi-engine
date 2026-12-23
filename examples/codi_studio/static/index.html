@@ -3469,7 +3469,7 @@ async function rewriteAndRetestCdnv(ba, bb, oldCdnv) {
     const rGen = await _waitJobDone(jGen.job_id, jGen.job.title);
     if (rGen.rc !== 0) { showToast("Error regenerando corpus", "err"); return; }
 
-    if (aiBox) aiBox.innerHTML = `<span class="chip warn">3/3</span> Re-corriendo auditoría CDNV...`;
+    if (aiBox) aiBox.innerHTML = `<span class="chip warn">3/3</span> Re-corriendo auditoría CDNV incremental solo sobre (${esc(ba)}, ${esc(bb)})...`;
     const jCd = await api("/api/jobs/cdnv", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3479,7 +3479,8 @@ async function rewriteAndRetestCdnv(ba, bb, oldCdnv) {
         engine_backend: document.getElementById("cdnv-backend").value,
         cdnv_warn: Number(document.getElementById("cdnv-warn").value),
         cdnv_high: Number(document.getElementById("cdnv-high").value),
-        device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
+        device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0",
+        only_branches: [ba, bb].filter(Boolean)
       })
     });
     const rCd = await _waitJobDone(jCd.job_id, jCd.job.title);
@@ -3553,14 +3554,18 @@ async function applyCdnvFix(action, ba, bb, parentName = "", rewrittenDescriptio
     showToast(res.message || "Fix aplicado", "ok");
     await refreshWorkspace();
     const box = document.getElementById("cdnv-ai-fix");
+    const edited = [ba, bb].filter(Boolean);
     if (box) {
       const extra = action === "group_parent"
-        ? "Agrupar bajo un sub-router crea un router dedicado en Paso 5 (el CDNV plano entre hojas no cambia hasta que entrenes el árbol). "
-        : "La tabla CDNV de arriba corresponde a la corrida anterior. ";
+        ? "Agrupar bajo un sub-router crea un router dedicado en Paso 5. "
+        : "Re-ejecutando CDNV incremental solo sobre las ramas editadas (reutilizando latentes cacheados del resto)... ";
       box.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
         <span><strong style="color:#34d399;">✓ ${esc(res.message || "Fix aplicado")}</strong> — ${extra}</span>
-        <button type="button" class="btn btn-primary btn-sm" onclick="runCdnv()">▶ Re-ejecutar CDNV</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="runCdnv(${esc(JSON.stringify(edited))})">▶ Re-ejecutar CDNV (${esc(edited.join(", "))})</button>
       </div>`;
+    }
+    if (edited.length) {
+      runCdnv(edited);
     }
   } catch (e) {
     showToast(e.message, "err");
@@ -4018,7 +4023,7 @@ function runGenCorpus() {
   });
 }
 
-function runCdnv() {
+function runCdnv(onlyBranches = null) {
   const es = state.lang === "es";
   const st = (state.ws && state.ws.step_status) || {};
   if (!st["1"]) {
@@ -4029,14 +4034,18 @@ function runCdnv() {
     showToast(es ? "Falta generar el corpus en el Paso 3." : "Generate corpus in Step 3 first.", "err");
     goStep(3); return;
   }
-  launchJob("cdnv", {
+  const payload = {
     base_model: state.selectedModel,
     label_field: document.getElementById("cdnv-label-field").value,
     engine_backend: document.getElementById("cdnv-backend").value,
     cdnv_warn: Number(document.getElementById("cdnv-warn").value),
     cdnv_high: Number(document.getElementById("cdnv-high").value),
     device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
-  });
+  };
+  if (Array.isArray(onlyBranches) && onlyBranches.length) {
+    payload.only_branches = onlyBranches;
+  }
+  launchJob("cdnv", payload);
 }
 
 function runTrainTree() {

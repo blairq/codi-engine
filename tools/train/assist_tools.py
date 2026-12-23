@@ -288,46 +288,68 @@ def suggest_cdnv_fix(
 
     if api_base and model:
         try:
+            tree_overview = {
+                k: {
+                    "parent": str((v or {}).get("parent") or ""),
+                    "n_tools": len((v or {}).get("tools") or []),
+                    "tools": (v or {}).get("tools") or [],
+                }
+                for k, v in branches.items()
+            }
+            sys_cdnv = (
+                "You are a principal architect of codi-engine Tool Trees (frozen W4 .bacodi base + "
+                "class-0 'prose' without LoRA + N-level W4 MlpRouterTree + modular per-branch LoRA .toolpacks).\n"
+                "You are diagnosing a directional CDNV (Class-Distance Normalized Variance) collision between two branches.\n"
+                "STRICT ARCHITECTURAL RULES (NEVER VIOLATE):\n"
+                "1. 'prose' / 'prosa' (class 0) and 'escalate' are global cross-domain branches. NEVER merge or group_parent "
+                "them with a domain branch. If CDNV < 0.15 against 'escalate', explain clearly that mild overlap with "
+                "escalate is normal (complex out-of-scope requests share technical vocabulary) and only suggest "
+                "'rewrite_descriptions' to sharpen domain tool descriptions if needed.\n"
+                "2. NEVER invent facts about the tree (rely ONLY on the provided tree_overview JSON). NEVER create a "
+                "parent sub-router that would end up with only 1 child branch.\n"
+                "3. Choose 'merge' ONLY when BOTH are domain leaf branches (neither is escalate/prose), their combined "
+                "tool count is <= 6, and their tools truly belong to the same domain.\n"
+                "4. Choose 'group_parent' ONLY when BOTH are domain leaf branches, they sum > 6 tools (or must remain "
+                "independent Hot-Plug .toolpacks), and they do not already share a parent sub-router. Note that "
+                "group_parent creates a dedicated child sub-router in Step 5.\n"
+                "5. Choose 'rewrite_descriptions' when branches must stay separate but generic/overlapping wording "
+                "causes synthetic corpus prompts to collide. Provide sharp, mutually exclusive Spanish descriptions "
+                "for every tool in the colliding domain branch(es) (never rewrite 'escalate').\n"
+                "Return ONLY a valid JSON object with exact keys: "
+                '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
+                '"reason" (concise Spanish explanation grounded in the real tree), '
+                '"parent_name" (short snake_case if group_parent else ""), '
+                '"rewritten_descriptions" ({tool_name: "sharper description", ...} if rewrite_descriptions else {}).'
+            )
             if force_action == "rewrite_descriptions":
-                prompt = (
-                    f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
-                    f"Branch A '{ba}': tools={tools_a}\n"
-                    f"Branch B '{bb}': tools={tools_b}\n"
-                    f"Current descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
-                    "Rewrite EVERY tool description in Branch A and Branch B so their vocabulary, intent, and domain cues are maximally distinct and non-overlapping. "
-                    "Return ONLY a JSON object with keys: "
-                    '"action": "rewrite_descriptions", '
-                    '"reason": short Spanish summary of what changed, '
-                    '"parent_name": "", '
-                    '"rewritten_descriptions": {tool_name: "new sharp description", ...}.'
+                user_msg = json.dumps(
+                    {
+                        "task": "FORCE action='rewrite_descriptions'. Rewrite EVERY domain tool description in Branch A and/or Branch B (excluding 'escalate') so vocabulary and domain cues are maximally distinct.",
+                        "pair": {"branch_a": ba, "branch_b": bb, "cdnv_dir": round(cdnv_val, 4)},
+                        "current_descriptions": desc_map,
+                        "tree_overview": tree_overview,
+                    },
+                    ensure_ascii=False,
                 )
             else:
-                special_guard = (
-                    "CRITICAL: NEVER choose 'merge' or 'group_parent' if either branch is 'escalate' or 'prose'/'prosa' "
-                    "(those are global cross-domain branches; only choose 'rewrite_descriptions').\n"
-                    if (ba in ("escalate", "prose", "prosa") or bb in ("escalate", "prose", "prosa"))
-                    else ""
-                )
-                prompt = (
-                    f"Two tool-routing branches collide with directional CDNV={cdnv_val:.4f} (>0.08).\n"
-                    f"Branch A '{ba}': tools={tools_a}\n"
-                    f"Branch B '{bb}': tools={tools_b}\n"
-                    f"Descriptions: {json.dumps(desc_map, ensure_ascii=False)}\n"
-                    f"{special_guard}"
-                    "Return ONLY a JSON object with keys: "
-                    '"action" ("merge" | "group_parent" | "rewrite_descriptions"), '
-                    '"reason" (short Spanish explanation), '
-                    '"parent_name" (short snake_case if group_parent else ""), '
-                    '"rewritten_descriptions" (dict of tool_name->sharper Spanish description if rewrite_descriptions else {}).'
+                user_msg = json.dumps(
+                    {
+                        "pair": {"branch_a": ba, "branch_b": bb, "cdnv_dir": round(cdnv_val, 4), "severity": "high" if cdnv_val >= 0.15 else "warn"},
+                        "branch_a_tools": tools_a,
+                        "branch_b_tools": tools_b,
+                        "current_descriptions": desc_map,
+                        "tree_overview": tree_overview,
+                    },
+                    ensure_ascii=False,
                 )
             parsed_fix = _call_teacher_json(
                 api_base,
                 model,
-                [{"role": "user", "content": prompt}],
+                [{"role": "system", "content": sys_cdnv}, {"role": "user", "content": user_msg}],
                 api_key=key,
                 temperature=0.1,
-                max_tokens=450,
-                timeout=25,
+                max_tokens=700,
+                timeout=35,
             )
             # Hard guard even if Teacher ignores prompt rule
             if (ba in ("escalate", "prose", "prosa") or bb in ("escalate", "prose", "prosa")) and parsed_fix.get("action") in ("merge", "group_parent"):

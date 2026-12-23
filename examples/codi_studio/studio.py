@@ -1375,6 +1375,13 @@ class StudioApp:
             "--device",
             device,
         ]
+        only_branches = params.get("only_branches")
+        if isinstance(only_branches, list):
+            ob_clean = [str(b).strip() for b in only_branches if str(b).strip()]
+            if ob_clean:
+                cmd.extend(["--only-branches", ",".join(ob_clean)])
+        elif isinstance(only_branches, str) and only_branches.strip():
+            cmd.extend(["--only-branches", only_branches.strip()])
         rc = self._run_subprocess(job, cmd)
         report = self._read_json(out_json) or {}
         job.finish(rc, {"cdnv_report": report})

@@ -1013,6 +1013,7 @@ def run_cdnv_diagnostic(
     cdnv_high: float = 0.15,
     out_json: Optional[str | Path] = None,
     save_latents: Optional[str | Path] = None,
+    only_branches: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
     """Run directional CDNV from pre-extracted `.npz` latents (CPU, < 1 s) or live `z_{K-1}` via codi-engine/PyTorch."""
     if latents_npz:
@@ -1041,6 +1042,25 @@ def run_cdnv_diagnostic(
         raw_rows = _read_jsonl(data_path)
         tokenizer = AutoTokenizer.from_pretrained(model_id)
 
+        only_set = {str(b).strip() for b in (only_branches or []) if str(b).strip()}
+        cached_x: Optional[np.ndarray] = None
+        cached_y: list[str] = []
+        cached_texts: list[str] = []
+        if only_set and save_latents and Path(save_latents).expanduser().is_file():
+            try:
+                old_npz = np.load(Path(save_latents).expanduser(), allow_pickle=True)
+                if "X" in old_npz and "y" in old_npz:
+                    old_x = np.asarray(old_npz["X"], dtype=np.float32)
+                    old_y = [str(v) for v in old_npz["y"].tolist()]
+                    old_t = [str(v) for v in old_npz["texts"].tolist()] if "texts" in old_npz else [""] * len(old_y)
+                    keep_idx = [i for i, lbl in enumerate(old_y) if lbl not in only_set]
+                    if keep_idx:
+                        cached_x = old_x[keep_idx]
+                        cached_y = [old_y[i] for i in keep_idx]
+                        cached_texts = [old_t[i] for i in keep_idx]
+            except Exception:
+                cached_x = None
+
         prompts: list[str] = []
         y_arr = []
         texts_arr = []
@@ -1055,42 +1075,65 @@ def run_cdnv_diagnostic(
                     lbl = fns[0] if fns else ("prose" if ex.kind == "prose" else "")
             if not lbl:
                 continue
+            if only_set and lbl not in only_set:
+                continue
             prompts.append(ex.prompt)
             y_arr.append(lbl)
             texts_arr.append(ex.user_text or extract_user_text(ex.prompt) or ex.prompt)
 
-        if engine_backend == "pytorch":
-            import torch
-            from transformers import AutoModelForCausalLM
-            from codi_dev.format_io import BacodiFile
-            from .train_toolpack import extract_post_codi_latents
+        if only_set:
+            print(
+                f"[cdnv] Incremental refresh for {sorted(only_set)}: "
+                f"reusing {len(cached_y)} cached latents, extracting {len(prompts)} new prompt(s).",
+                flush=True,
+            )
 
-            with BacodiFile(Path(bacodi_path).expanduser(), verify_sha256=True) as bf:
-                codi_k = int(codi_k_override) if codi_k_override is not None else int(bf.manifest.get("codi_k", 0))
-            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=device)
-            model.eval()
-            x_arr = extract_post_codi_latents(
-                model, tokenizer, prompts, codi_k=codi_k, device=device, progress_prefix="cdnv"
-            )
-            del model
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        if prompts:
+            if engine_backend == "pytorch":
+                import torch
+                from transformers import AutoModelForCausalLM
+                from codi_dev.format_io import BacodiFile
+                from .train_toolpack import extract_post_codi_latents
+
+                with BacodiFile(Path(bacodi_path).expanduser(), verify_sha256=True) as bf:
+                    codi_k = int(codi_k_override) if codi_k_override is not None else int(bf.manifest.get("codi_k", 0))
+                model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map=device)
+                model.eval()
+                x_new = extract_post_codi_latents(
+                    model, tokenizer, prompts, codi_k=codi_k, device=device, progress_prefix="cdnv"
+                )
+                del model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            else:
+                dev_idx = 0
+                if isinstance(device, str) and ":" in device:
+                    try:
+                        dev_idx = int(device.split(":")[-1])
+                    except ValueError:
+                        dev_idx = 0
+                x_new, codi_k = extract_latents_with_engine(
+                    bacodi_path,
+                    prompts,
+                    tokenizer_id=model_id,
+                    backend=engine_backend,
+                    device_index=dev_idx,
+                    codi_k_override=codi_k_override,
+                    progress_prefix="cdnv",
+                )
+            if cached_x is not None and len(cached_x) > 0:
+                x_arr = np.concatenate([cached_x, x_new.astype(np.float32)], axis=0)
+                y_arr = cached_y + y_arr
+                texts_arr = cached_texts + texts_arr
+            else:
+                x_arr = x_new.astype(np.float32)
+        elif cached_x is not None and len(cached_x) > 0:
+            x_arr = cached_x
+            y_arr = cached_y
+            texts_arr = cached_texts
+            codi_k = int(codi_k_override or 0)
         else:
-            dev_idx = 0
-            if isinstance(device, str) and ":" in device:
-                try:
-                    dev_idx = int(device.split(":")[-1])
-                except ValueError:
-                    dev_idx = 0
-            x_arr, codi_k = extract_latents_with_engine(
-                bacodi_path,
-                prompts,
-                tokenizer_id=model_id,
-                backend=engine_backend,
-                device_index=dev_idx,
-                codi_k_override=codi_k_override,
-                progress_prefix="cdnv",
-            )
+            raise ValueError(f"No matching rows found in {data_path} for only_branches={sorted(only_set)}")
 
         if save_latents:
             sp = Path(save_latents).expanduser()
