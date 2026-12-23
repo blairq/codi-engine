@@ -13,6 +13,23 @@ from pathlib import Path
 from typing import Any
 
 
+def _resolve_served_model(api_base: str, requested_model: str, api_key: str = "") -> str:
+    req_m = (requested_model or "").strip()
+    hdrs = {"Accept": "application/json"}
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
+    try:
+        req = urllib.request.Request(f"{api_base.rstrip('/')}/models", headers=hdrs, method="GET")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = json.loads(r.read().decode("utf-8", errors="replace"))
+        served = [str(m.get("id") or "").strip() for m in (body.get("data") or []) if isinstance(m, dict) and str(m.get("id") or "").strip()]
+        if served and req_m not in served:
+            return served[0]
+    except Exception:
+        pass
+    return req_m
+
+
 def _call_teacher_json(
     api_base: str,
     model: str,
@@ -23,9 +40,10 @@ def _call_teacher_json(
     max_tokens: int = 1400,
     timeout: int = 45,
 ) -> dict[str, Any]:
+    effective_model = _resolve_served_model(api_base, model, api_key=api_key)
     payload = json.dumps(
         {
-            "model": model,
+            "model": effective_model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,

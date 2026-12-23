@@ -854,6 +854,42 @@ def _generate_prose_examples_offline(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_teacher_model(
+    api_base: str,
+    api_key: str,
+    requested_model: str,
+    timeout: float = 10.0,
+) -> str:
+    """Query {api_base}/models and auto-select the active served model if requested_model is missing."""
+    req_m = (requested_model or "").strip()
+    url = api_base.rstrip("/") + "/models"
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=min(float(timeout), 10.0)) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        served = [
+            str(m.get("id") or "").strip()
+            for m in (body.get("data") or [])
+            if isinstance(m, dict) and str(m.get("id") or "").strip()
+        ]
+        if served:
+            if req_m and req_m in served:
+                return req_m
+            chosen = served[0]
+            print(
+                f"[gen_corpus] Teacher model '{req_m or '(empty)'}' not in {url} "
+                f"(served: {served}) -> auto-using '{chosen}'",
+                flush=True,
+            )
+            return chosen
+    except Exception:
+        pass
+    return req_m
+
+
 def _call_openai_chat(
     *,
     api_base: str,
@@ -881,16 +917,23 @@ def _call_openai_chat(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    last_err: Optional[Exception] = None
+    last_err: str = ""
     for _attempt in range(max(1, int(retries) + 1)):
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 return str(body["choices"][0]["message"]["content"] or "")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace").strip()[:400]
+            except Exception:
+                pass
+            last_err = f"HTTP {exc.code} {exc.reason}" + (f" — {detail}" if detail else "")
         except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
-            last_err = exc
-    raise RuntimeError(f"OpenAI-compatible teacher request failed ({url}): {last_err}")
+            last_err = str(exc)
+    raise RuntimeError(f"OpenAI-compatible teacher request failed ({url}, model='{model}'): {last_err}")
 
 
 def _extract_json_array(text: str) -> list[dict[str, Any]]:
@@ -1197,6 +1240,8 @@ def generate_corpus(
             raise SystemExit(
                 "Missing --api-key (or OPENAI_API_KEY). Pass --offline-template to generate without an API key."
             )
+        effective_model = _resolve_teacher_model(api_base, resolved_key, model, timeout=timeout)
+        print(f"[gen_corpus] Teacher API: {api_base} | model: {effective_model} | languages: {lang_str}", flush=True)
         for lcode, n_pt, n_mp, n_esc, n_pr in zip(langs, pt_splits, mp_splits, esc_splits, pr_splits):
             tr, mr, er, pr = _generate_with_teacher_api(
                 tools=tools,
@@ -1209,7 +1254,7 @@ def generate_corpus(
                 language=lcode,
                 api_base=api_base,
                 api_key=resolved_key,
-                model=model,
+                model=effective_model,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 timeout=timeout,

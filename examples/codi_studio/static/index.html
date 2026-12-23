@@ -2942,10 +2942,13 @@ function setCorpusMode(mode) {
   document.getElementById("c-llm-fields").style.display = mode === "llm" ? "block" : "none";
 }
 
-async function pingTeacher() {
+async function pingTeacher(silent = false) {
   const el = document.getElementById("c-teacher-ping");
-  el.style.color = "var(--muted)";
-  el.textContent = "Testing...";
+  const modelInp = document.getElementById("c-model");
+  if (!silent && el) {
+    el.style.color = "var(--muted)";
+    el.textContent = "Testing...";
+  }
   try {
     const res = await api("/api/teacher/ping", {
       method: "POST",
@@ -2956,16 +2959,32 @@ async function pingTeacher() {
       })
     });
     if (res.ok) {
-      el.style.color = "#34d399";
-      const list = (res.models || []).slice(0, 3).join(", ");
-      el.textContent = list ? `ONLINE · models: ${list}` : `ONLINE (HTTP ${res.status})`;
-    } else {
+      const models = (res.models || []).filter(Boolean);
+      let autoSwitched = false;
+      if (models.length && modelInp) {
+        const cur = modelInp.value.trim();
+        if (!cur || !models.includes(cur)) {
+          modelInp.value = models[0];
+          autoSwitched = true;
+        }
+      }
+      if (el) {
+        el.style.color = "#34d399";
+        const activeM = modelInp ? modelInp.value.trim() : (models[0] || "");
+        const list = models.slice(0, 3).join(", ");
+        el.textContent = activeM
+          ? `● ONLINE · usando: ${activeM}${autoSwitched ? " (auto-detectado)" : ""}${models.length > 1 ? ` · disponibles: ${list}` : ""}`
+          : `● ONLINE (HTTP ${res.status})`;
+      }
+    } else if (el) {
       el.style.color = "#f87171";
       el.textContent = `Offline: ${res.error || "unreachable"}`;
     }
   } catch (e) {
-    el.style.color = "#f87171";
-    el.textContent = `Error: ${e.message}`;
+    if (el) {
+      el.style.color = "#f87171";
+      el.textContent = `Error: ${e.message}`;
+    }
   }
 }
 
@@ -4294,6 +4313,7 @@ async function refreshAll() {
     renderHardware();
     renderWorkspace();
     renderProjectsPanel();
+    pingTeacher(true);
     // Auto-reattach console to any running job (or replay the latest finished job) after page refresh
     const jobs = (jobsPayload && jobsPayload.jobs) || [];
     const target = jobs.find(j => j.status === "running") || jobs[0];
