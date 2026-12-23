@@ -11,13 +11,14 @@ import json
 import re
 from typing import Any, Sequence
 
-_STATE_PREFIX_RE = re.compile(r"^\s*(Estado|State)\s*:\s*(\{)", re.IGNORECASE)
+_STATE_PREFIX_RE = re.compile(r"^\s*(Estado|State)\s*:\s*([\{\[])", re.IGNORECASE)
 
 
 def split_state_and_intent(text: str) -> tuple[dict[str, Any] | None, str, str]:
     """Split `(state_dict, state_label, clean_intent)` from a user turn.
 
-    Returns `(None, "", text)` if no leading `Estado: {...}` / `State: {...}` JSON object is present.
+    Supports both `Estado: {...}` and `Estado: [{...}]`.
+    Returns `(None, "", text)` if no leading JSON state block is present.
     """
     raw = text or ""
     m = _STATE_PREFIX_RE.match(raw)
@@ -30,6 +31,8 @@ def split_state_and_intent(text: str) -> tuple[dict[str, Any] | None, str, str]:
         obj, end_idx = dec.raw_decode(raw, json_start)
     except json.JSONDecodeError:
         return None, "", raw
+    if isinstance(obj, list):
+        obj = obj[0] if (len(obj) > 0 and isinstance(obj[0], dict)) else None
     if not isinstance(obj, dict):
         return None, "", raw
     intent = raw[end_idx:].lstrip(" \t\r\n")
