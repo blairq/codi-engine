@@ -69,7 +69,7 @@ def _normalize_unit(Z: np.ndarray) -> np.ndarray:
     return (Z / norms * math.sqrt(D)).astype(np.float32)
 
 
-def _compute_fisher_lda_preconditioner(X: np.ndarray, y: np.ndarray, reg: float = 0.15) -> np.ndarray:
+def _compute_fisher_lda_preconditioner(X: np.ndarray, y: np.ndarray, reg: float = 0.50) -> np.ndarray:
     """Compute regularized intra-class whitening matrix P_LDA [D, D] absorbed offline into W1 (0.00 ms runtime)."""
     D = X.shape[1]
     classes = np.unique(y)
@@ -84,8 +84,9 @@ def _compute_fisher_lda_preconditioner(X: np.ndarray, y: np.ndarray, reg: float 
     n_tot = max(1, x_c.shape[0])
     _, s_vals, vt = np.linalg.svd(x_c, full_matrices=False)
     eig = (s_vals * s_vals) / float(n_tot)
-    lam = max(1e-6, float(reg) * float(np.mean(eig)))
-    scales = np.sqrt(lam / (eig + lam)) - 1.0  # [R]
+    lam = max(1e-4, float(reg) * float(np.mean(eig)))
+    # Bounded attenuation in [0.25, 1.0]: suppresses nuisance variance without amplifying null-space noise when N < D
+    scales = np.maximum(0.25, np.sqrt(lam / (eig + lam))) - 1.0  # [R]
     # P = I + V @ diag(scales) @ V^T  (symmetric PSD)
     P = np.eye(D, dtype=np.float64) + (vt.T * scales) @ vt
     return P.astype(np.float32)
@@ -102,6 +103,7 @@ def _train_mlp(
     seed: int = 42,
     use_fisher_lda: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float]:
+    X = _normalize_unit(X)
     dev = torch.device(device if (device != "cpu" and torch.cuda.is_available()) else "cpu")
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -259,7 +261,8 @@ def _train_gbdt(
     lr: float = 0.25,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Train a compact Fisher-projected INT8 GBDT router (CODIRT02, ~30-80 KB, <0.01 ms)."""
+    """Train a compact Ridge+Fisher-projected INT8 GBDT router (CODIRT02, ~30-100 KB, <0.01 ms)."""
+    X = _normalize_unit(X)
     rng = np.random.default_rng(seed)
     n, D = X.shape
     C = len(classes)
@@ -268,28 +271,39 @@ def _train_gbdt(
     tr_idx = idx[n_val:] if n_val > 0 else idx
     va_idx = idx[:n_val] if n_val > 0 else idx
 
-    # Build compact discriminant projection matrix P [K, D] (Fisher-whitened class directions + top PCA)
-    P_lda = _compute_fisher_lda_preconditioner(X[tr_idx], y[tr_idx], reg=0.15)
-    X_w = (X @ P_lda.T).astype(np.float32)
+    # Build compact discriminant projection matrix P [K, D] via dual Ridge (one-vs-rest) + Fisher-LDA centroids
+    X_tr64 = X[tr_idx].astype(np.float64)
+    Y_oh = np.zeros((len(tr_idx), C), dtype=np.float64)
+    Y_oh[np.arange(len(tr_idx)), y[tr_idx]] = 1.0
+    # Dual Ridge: W = X^T (X X^T + lam I)^{-1} Y  (fast O(N^2 D), generalizes cleanly even when N < D)
+    G = X_tr64 @ X_tr64.T
+    lam_r = 0.25 * float(np.trace(G)) / max(1, len(tr_idx))
+    G[np.diag_indices_from(G)] += max(1.0, lam_r)
+    alpha = np.linalg.solve(G, Y_oh)  # [N_tr, C]
+    W_ridge = (alpha.T @ X_tr64)  # [C, D]
+
     dirs = []
-    mu_all = X_w[tr_idx].mean(axis=0)
     for c in range(C):
-        xc = X_w[tr_idx][y[tr_idx] == c]
+        v = W_ridge[c]
+        nrm = float(np.linalg.norm(v))
+        if nrm > 1e-8:
+            dirs.append((v / nrm).astype(np.float32))
+
+    # Add Fisher-whitened centroid directions as complementary features (up to 16 total projections)
+    P_lda = _compute_fisher_lda_preconditioner(X[tr_idx], y[tr_idx], reg=0.50)
+    X_w = (X[tr_idx] @ P_lda.T).astype(np.float32)
+    mu_all = X_w.mean(axis=0)
+    for c in range(C):
+        if len(dirs) >= 16:
+            break
+        xc = X_w[y[tr_idx] == c]
         if len(xc) > 0:
-            v = xc.mean(axis=0) - mu_all
-            v = v / (np.linalg.norm(v) + 1e-8)
-            dirs.append(v)
-    # Pairwise difference directions for fine separation
-    for ci in range(C):
-        for cj in range(ci + 1, C):
-            if len(dirs) >= 16:
-                break
-            v = dirs[ci] - dirs[cj]
-            v = v / (np.linalg.norm(v) + 1e-8)
-            dirs.append(v)
-    P_dirs = np.stack(dirs[:16], axis=0).astype(np.float32)  # [K, D]
-    # Absorb P_lda into P_dirs so runtime does a single INT8 projection P_export @ x_unit!
-    P_export = (P_dirs @ P_lda).astype(np.float32)
+            v = (xc.mean(axis=0) - mu_all) @ P_lda
+            nrm = float(np.linalg.norm(v))
+            if nrm > 1e-8:
+                dirs.append((v / nrm).astype(np.float32))
+
+    P_export = np.stack(dirs[:16], axis=0).astype(np.float32)  # [K, D]
     # Simulate INT8 quantization during training so GBDT thresholds match runtime bit-for-bit!
     max_abs = np.max(np.abs(P_export), axis=1)
     scales = np.where(max_abs > 1e-8, max_abs / 127.0, 1.0).astype(np.float32)
