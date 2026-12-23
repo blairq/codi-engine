@@ -463,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--hard-boost-weight", type=float, default=3.0, help="Multiplier for hard examples during round 2 (default: 3.0).")
     p_tt.add_argument("--cdnv-loss-weight", type=float, default=0.0, help="Auxiliary differentiable CDNV loss weight lambda (default: 0.0; try 0.05).")
     p_tt.add_argument("--lora-plus-ratio", type=float, default=4.0, help="LoRA+ LR multiplier for lora_B vs lora_A (Hayou et al., 2024; default: 4.0).")
+    p_tt.add_argument("--exact-w4-quant", action=argparse.BooleanOptionalAction, default=True, help="Exact-W4 QLoRA: train LoRA over simulated W4-g32 frozen weights to cancel quantization drift (default: True).")
     p_tt.add_argument("--router-type", choices=["mlp", "gbdt"], default="mlp", help="Router architecture: 'mlp' (CODIRT01 + Fisher-LDA) or 'gbdt' (CODIRT02 compact trees; default: mlp).")
     p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
     p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")
@@ -511,6 +512,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--hard-boost-weight", type=float, default=None, help="Hard-example multiplier in round 2 (default: 3.0).")
     p_tp.add_argument("--cdnv-loss-weight", type=float, default=None, help="Auxiliary differentiable CDNV loss weight lambda (default: 0.0).")
     p_tp.add_argument("--lora-plus-ratio", type=float, default=None, help="LoRA+ LR multiplier for lora_B vs lora_A (Hayou et al., 2024; default: 4.0).")
+    p_tp.add_argument("--exact-w4-quant", action=argparse.BooleanOptionalAction, default=None, help="Exact-W4 QLoRA: simulate W4-g32 on frozen base weights during LoRA training (default: False).")
     p_tp.add_argument("--max-steps", type=int, default=None, help="Stop after N steps (0 = full epochs).")
     p_tp.add_argument("--tree-depth", type=int, default=None, help="Hierarchical Tool Tree depth 1..4 (default: 1).")
     p_tp.add_argument("--priority", type=int, default=None, help="Deterministic tie-break priority (default: 0).")
@@ -536,6 +538,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
     p_rt.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
     p_rt.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
+
+    # pretune-k4
+    p_pk4 = sub.add_parser(
+        "pretune-k4",
+        help="Train multi-step CODI base (K=4..6) with LoRA+, rsLoRA, Kurtosis reg, KL anchor, and Symmetric CE, then export .bacodi.",
+    )
+    p_pk4.add_argument("--base", default="Qwen/Qwen3.5-4B")
+    p_pk4.add_argument("--data", required=True, help="Labeled calibration JSONL (e.g. split/router_cal.jsonl)")
+    p_pk4.add_argument("--eval-data", default="", help="Optional held-out eval JSONL")
+    p_pk4.add_argument("--out-dir", required=True, help="Output directory for base_merged/ and base/*.bacodi")
+    p_pk4.add_argument("--codi-k", type=int, default=4)
+    p_pk4.add_argument("--route-layer", type=int, default=-1, help="Target capture layer (-1=final, 15=mid-network L15/16)")
+    p_pk4.add_argument("--layer-start", type=int, default=8)
+    p_pk4.add_argument("--layer-end", type=int, default=32)
+    p_pk4.add_argument("--lora-r", type=int, default=16)
+    p_pk4.add_argument("--lora-plus-ratio", type=float, default=3.0)
+    p_pk4.add_argument("--use-rslora", action=argparse.BooleanOptionalAction, default=True)
+    p_pk4.add_argument("--epochs", type=float, default=2.0)
+    p_pk4.add_argument("--micro-batch", type=int, default=4)
+    p_pk4.add_argument("--grad-accum", type=int, default=4)
+    p_pk4.add_argument("--lr", type=float, default=1.5e-4)
+    p_pk4.add_argument("--cdnv-weight", type=float, default=0.12)
+    p_pk4.add_argument("--kurtosis-weight", type=float, default=0.005)
+    p_pk4.add_argument("--kl-anchor-weight", type=float, default=0.15)
+    p_pk4.add_argument("--rce-weight", type=float, default=0.10)
+    p_pk4.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=True)
+    p_pk4.add_argument("--export-bacodi", action=argparse.BooleanOptionalAction, default=True)
+    p_pk4.add_argument("--model-prefix", default="base-k4")
+    p_pk4.add_argument("--profiles", default="w4_lm8_g32")
+    p_pk4.add_argument("--device", default="cuda:0")
+    p_pk4.add_argument("--seed", type=int, default=42)
 
     # manifest
     p_man = sub.add_parser(
@@ -1045,6 +1078,7 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
             hard_boost_weight=float(getattr(args, "hard_boost_weight", 3.0) or 3.0),
             cdnv_loss_weight=float(getattr(args, "cdnv_loss_weight", 0.0) or 0.0),
             lora_plus_ratio=float(getattr(args, "lora_plus_ratio", 4.0) or 4.0),
+            exact_w4_quant=bool(getattr(args, "exact_w4_quant", True)),
             device=str(merged["device"]),
         )
         train_toolpack(tpcfg)
@@ -1362,6 +1396,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "prepare-base":
         pbcfg = _build_prepare_base_config(args, cfg_dict)
         prepare_base_model(pbcfg)
+        return 0
+
+    if args.command == "pretune-k4":
+        from .train_codi_base_router import train_codi_k_base
+        train_codi_k_base(
+            base_model=args.base,
+            train_data=args.data,
+            eval_data=args.eval_data or None,
+            out_dir=args.out_dir,
+            codi_k=args.codi_k,
+            route_layer=args.route_layer,
+            layer_start=args.layer_start,
+            layer_end=args.layer_end,
+            lora_r=args.lora_r,
+            lora_plus_ratio=args.lora_plus_ratio,
+            use_rslora=args.use_rslora,
+            epochs=args.epochs,
+            micro_batch=args.micro_batch,
+            grad_accum=args.grad_accum,
+            lr=args.lr,
+            cdnv_weight=args.cdnv_weight,
+            kurtosis_weight=args.kurtosis_weight,
+            kl_anchor_weight=args.kl_anchor_weight,
+            rce_weight=args.rce_weight,
+            clean_intent=args.clean_intent,
+            export_bacodi=args.export_bacodi,
+            model_prefix=args.model_prefix,
+            profiles=args.profiles,
+            device=args.device,
+            seed=args.seed,
+        )
         return 0
 
     if args.command == "tree-status":

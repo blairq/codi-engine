@@ -173,6 +173,7 @@ class ToolpackTrainConfig:
     hard_boost_fraction: float = 0.30
     cdnv_loss_weight: float = 0.0
     lora_plus_ratio: float = 4.0
+    exact_w4_quant: bool = False
     commit_steps: int = 1
     codi_k_override: Optional[int] = None
     tree_depth: int = 1
@@ -1005,6 +1006,26 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
+
+    # Item #18 (Exact-W4 QLoRA): simulate exact W4 group-32 quantization on frozen upper-half linear weights
+    # so the branch LoRA learns to absorb and cancel ΔW_quant at 0.00 ms runtime cost!
+    if bool(getattr(cfg, "exact_w4_quant", False)):
+        n_q = 0
+        with torch.no_grad():
+            for m_name, mod in model.named_modules():
+                if not isinstance(mod, torch.nn.Linear):
+                    continue
+                if "lm_head" in m_name or "embed" in m_name:
+                    continue
+                w = mod.weight.data
+                if w.ndim == 2 and (w.shape[1] % 32) == 0:
+                    wf = w.float().view(w.shape[0], -1, 32)
+                    amax = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+                    sc = amax / 7.0
+                    wq = torch.clamp(torch.round(wf / sc), -8.0, 7.0) * sc
+                    mod.weight.data.copy_(wq.view_as(w).to(w.dtype))
+                    n_q += 1
+        print(f"[train_toolpack] Exact-W4 QLoRA enabled: simulated W4-g32 on {n_q} frozen linear layers", flush=True)
 
     z_pos = extract_post_codi_latents(
         model, tokenizer, [ex.prompt for ex in pos_train], codi_k=codi_k, device=cfg.device, progress_prefix="pos"
