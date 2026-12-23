@@ -9,6 +9,8 @@ Subcommands:
   export        Export one or more .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).
   mtp           Train an experimental recursive MTP prose head (opt-in).
   prepare-base  Prepare & export a clean frozen base .bacodi ready for hot-plug .toolpacks.
+  tree-status   Inspect per-branch SHA-256 sync status (up_to_date / modified / untrained).
+  train-tree    Incrementally train only modified/untrained .toolpacks + calibrate routers.
   toolpack      Train & export a modular .toolpack (CODITP01) LoRA branch + Trie + router.
   router        Calibrate the joint Tool Tree router across installed .toolpacks (~10s).
   manifest      Generate/merge codi-manifest.json + HF Model Card README.md for a single HF repo.
@@ -23,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -55,6 +58,13 @@ from tools.train.train_toolpack import (
 )
 from tools.train.trainer_codi import TrainConfig, train_lora
 from tools.train.trainer_mtp import MtpConfig, train_mtp_head
+from tools.train.tree_sync import (
+    compute_branch_fingerprint,
+    compute_tree_depth,
+    format_tree_sync_table,
+    inspect_tree_sync,
+    save_branch_fingerprint,
+)
 
 
 def load_json_config(path: Optional[str]) -> dict[str, Any]:
@@ -340,6 +350,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_pb.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
     p_pb.add_argument("--seed", type=int, default=None, help="Random seed (default: 7).")
     p_pb.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
+
+    # tree-status
+    p_ts = sub.add_parser(
+        "tree-status",
+        help="Inspect per-branch SHA-256 sync status (up_to_date / modified / untrained) for incremental retraining.",
+    )
+    p_ts.add_argument("--config", default=None, help="Path to JSON config file.")
+    p_ts.add_argument("--tree-spec", dest="tree_spec_json", required=False, default=None, help="Path to specs/tree_spec.json.")
+    p_ts.add_argument("--tools-schema", dest="tools_schema_json", default=None, help="Path to specs/tools_schema.json.")
+    p_ts.add_argument("--split-dir", dest="split_dir", default=None, help="Directory with per-branch <branch>.jsonl splits.")
+    p_ts.add_argument("--toolpacks-dir", dest="toolpacks_dir", default=None, help="Directory containing .toolpack files & .fingerprints.json.")
+    p_ts.add_argument("--bacodi", dest="bacodi_path", default="", help="Optional frozen base .bacodi path included in fingerprint.")
+    p_ts.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON sync status map.")
+
+    # train-tree (incremental per-branch training + joint router calibration)
+    p_tt = sub.add_parser(
+        "train-tree",
+        help="Incrementally train only modified/untrained .toolpack branches and recalibrate routers.",
+    )
+    p_tt.add_argument("--config", default=None, help="Path to JSON config file.")
+    p_tt.add_argument("--base", dest="base_model", default=None, help="Frozen base HF model ID or local path (default: Qwen/Qwen3.5-4B).")
+    p_tt.add_argument("--bacodi", dest="bacodi_path", default=None, help="Path to frozen base .bacodi file.")
+    p_tt.add_argument("--tree-spec", dest="tree_spec_json", default=None, help="Path to specs/tree_spec.json.")
+    p_tt.add_argument("--tools-schema", dest="tools_schema_json", default=None, help="Path to specs/tools_schema.json.")
+    p_tt.add_argument("--split-dir", dest="split_dir", default=None, help="Directory with per-branch <branch>.jsonl, prosa_neg.jsonl, router_cal.jsonl.")
+    p_tt.add_argument("--toolpacks-dir", dest="toolpacks_dir", default=None, help="Output directory for .toolpack files & .fingerprints.json.")
+    p_tt.add_argument("--routers-dir", dest="routers_dir", default=None, help="Output directory for hierarchical .codirouter files.")
+    p_tt.add_argument("--branches", default=None, help="Optional comma-separated branch list (overrides auto-dirty selection; pass '' for router-only).")
+    p_tt.add_argument("--force", action="store_true", help="Retrain all branches even if marked up_to_date.")
+    p_tt.add_argument("--skip-router", action="store_true", help="Skip joint router + MlpRouterTree calibration after branch training.")
+    p_tt.add_argument("--profile", choices=sorted(TOOLPACK_PROFILES), default=None, help="Toolpack LoRA profile (default: toolpack_std).")
+    p_tt.add_argument("--lora-r", type=int, default=None, help="LoRA rank r (default: 16).")
+    p_tt.add_argument("--lora-alpha", type=float, default=None, help="LoRA alpha (default: lora_r).")
+    p_tt.add_argument("--epochs", type=float, default=None, help="Training epochs per branch (default: 4.0).")
+    p_tt.add_argument("--lr", type=float, default=None, help="Peak learning rate (default: 3e-4).")
+    p_tt.add_argument("--device", default=None, help="CUDA device (default: cuda:0).")
 
     # toolpack
     _tp_profile_choices = sorted(TOOLPACK_PROFILES)
@@ -789,6 +835,166 @@ def _run_manifest_build(
     return out_dir, manifest, repo_id
 
 
+def _cmd_tree_status(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
+    defaults: dict[str, Any] = {
+        "tree_spec_json": "specs/tree_spec.json",
+        "tools_schema_json": "specs/tools_schema.json",
+        "split_dir": "split",
+        "toolpacks_dir": "toolpacks",
+        "bacodi_path": "",
+    }
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    merged = merge_config_and_cli(cfg_dict, "train_tree", cli_overrides, defaults)
+    sync_map = inspect_tree_sync(
+        tree_spec_path=Path(merged["tree_spec_json"]),
+        tools_schema_path=Path(merged["tools_schema_json"]),
+        split_dir=Path(merged["split_dir"]),
+        toolpacks_dir=Path(merged["toolpacks_dir"]),
+        bacodi_path=str(merged["bacodi_path"] or ""),
+    )
+    if args.as_json:
+        print(json.dumps(sync_map, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(format_tree_sync_table(sync_map), flush=True)
+    return 0
+
+
+def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
+    defaults: dict[str, Any] = {
+        "base_model": "Qwen/Qwen3.5-4B",
+        "bacodi_path": "",
+        "tree_spec_json": "specs/tree_spec.json",
+        "tools_schema_json": "specs/tools_schema.json",
+        "split_dir": "split",
+        "toolpacks_dir": "toolpacks",
+        "routers_dir": "routers",
+        "profile": "toolpack_std",
+        "lora_r": 16,
+        "lora_alpha": None,
+        "epochs": 4.0,
+        "lr": 3e-4,
+        "device": "cuda:0",
+    }
+    cli_overrides = {k: getattr(args, k, None) for k in defaults}
+    merged = merge_config_and_cli(cfg_dict, "train_tree", cli_overrides, defaults)
+
+    bacodi = str(merged["bacodi_path"] or "").strip()
+    if not bacodi or not Path(bacodi).is_file():
+        raise SystemExit(f"train-tree: missing or invalid --bacodi ({bacodi})")
+
+    tree_spec_path = Path(merged["tree_spec_json"])
+    tools_schema_path = Path(merged["tools_schema_json"])
+    split_dir = Path(merged["split_dir"])
+    toolpacks_dir = Path(merged["toolpacks_dir"])
+    routers_dir = Path(merged["routers_dir"])
+    toolpacks_dir.mkdir(parents=True, exist_ok=True)
+    routers_dir.mkdir(parents=True, exist_ok=True)
+
+    if not tree_spec_path.is_file():
+        raise SystemExit(f"train-tree: missing --tree-spec ({tree_spec_path})")
+
+    tree_spec = json.loads(tree_spec_path.read_text(encoding="utf-8"))
+    tools_schema = json.loads(tools_schema_path.read_text(encoding="utf-8")) if tools_schema_path.is_file() else []
+    branches_meta = tree_spec.get("branches") if isinstance(tree_spec.get("branches"), dict) else {}
+
+    sync_map = inspect_tree_sync(tree_spec_path, tools_schema_path, split_dir, toolpacks_dir, bacodi)
+    if args.branches is not None:
+        raw_b = str(args.branches).strip()
+        target_branches = [b.strip() for b in raw_b.split(",") if b.strip()] if raw_b else []
+    elif args.force:
+        target_branches = list(branches_meta.keys())
+    else:
+        target_branches = [b for b, info in sync_map.items() if info.get("status") != "up_to_date"]
+        skipped = [b for b, info in sync_map.items() if info.get("status") == "up_to_date"]
+        if skipped:
+            print(f"[train-tree] Skipping {len(skipped)} up-to-date branch(es): {', '.join(skipped)}", flush=True)
+
+    train_router_flag = not bool(args.skip_router)
+    total_stages = len(target_branches) + (1 if train_router_flag else 0)
+    if total_stages == 0:
+        print("[train-tree] All branches are up-to-date and router calibration is skipped. Nothing to do.", flush=True)
+        return 0
+
+    stage_names = [f"train:{b}" for b in target_branches] + (["router"] if train_router_flag else [])
+    print(f"@@TP pasos={','.join(stage_names)}", flush=True)
+
+    lora_r = int(merged["lora_r"])
+    lora_alpha = float(merged["lora_alpha"]) if merged["lora_alpha"] is not None else float(lora_r)
+    negatives_path = split_dir / "prosa_neg.jsonl"
+
+    for idx, branch in enumerate(target_branches):
+        data_file = split_dir / f"{branch}.jsonl"
+        if not data_file.is_file():
+            print(f"[train-tree] Skipping branch '{branch}': missing {data_file}", flush=True)
+            continue
+        parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
+        out_tp = toolpacks_dir / f"{branch}.toolpack"
+        print(f"@@TP fase=train:{branch} detalle=\"Training {branch}.toolpack\"", flush=True)
+        print(f"@@TP hecho={idx} total={total_stages} unidad=ramas detalle=\"Training {branch}.toolpack\"", flush=True)
+
+        tpcfg = ToolpackTrainConfig(
+            base_model=str(merged["base_model"]),
+            bacodi_path=bacodi,
+            branch_name=branch,
+            parent_branch=parent_branch,
+            tree_depth=tree_depth,
+            data_path=str(data_file),
+            negatives_path=str(negatives_path) if negatives_path.is_file() else "",
+            output_path=str(out_tp),
+            profile=str(merged["profile"]),
+            lora_r=lora_r,
+            lora_alpha=lora_alpha,
+            epochs=float(merged["epochs"]),
+            lr=float(merged["lr"]),
+            device=str(merged["device"]),
+        )
+        train_toolpack(tpcfg)
+        fp = compute_branch_fingerprint(branch, tree_spec, tools_schema, split_dir, bacodi)
+        save_branch_fingerprint(toolpacks_dir, branch, fp)
+        print(f"[train-tree] Saved fingerprint for '{branch}': {fp}", flush=True)
+
+    if train_router_flag:
+        router_cal = split_dir / "router_cal.jsonl"
+        if router_cal.is_file():
+            print(f"@@TP fase=router detalle=\"Calibrating joint router & MlpRouterTree\"", flush=True)
+            print(f"@@TP hecho={len(target_branches)} total={total_stages} unidad=ramas detalle=\"Calibrating routers\"", flush=True)
+            train_router(
+                RouterTrainConfig(
+                    base_model=str(merged["base_model"]),
+                    bacodi_path=bacodi,
+                    toolpacks=[str(toolpacks_dir)],
+                    data_path=str(router_cal),
+                    device=str(merged["device"]),
+                )
+            )
+            router_tree_script = Path(__file__).resolve().parent / "train_mlp_router_tree.py"
+            if router_tree_script.is_file():
+                cmd_rt = [
+                    sys.executable,
+                    "-u",
+                    str(router_tree_script),
+                    "--bacodi",
+                    bacodi,
+                    "--tree-spec",
+                    str(tree_spec_path),
+                    "--data",
+                    str(router_cal),
+                    "--out-dir",
+                    str(routers_dir),
+                    "--tokenizer",
+                    str(merged["base_model"]),
+                    "--device",
+                    str(merged["device"]),
+                ]
+                proc = subprocess.run(cmd_rt, check=False)
+                if proc.returncode != 0:
+                    return proc.returncode
+
+    print(f"@@TP hecho={total_stages} total={total_stages} unidad=ramas detalle=\"Training complete\"", flush=True)
+    print(f"@@TP resultado=\"ok train-tree: {len(target_branches)} branch(es) trained\"", flush=True)
+    return 0
+
+
 def _cmd_manifest(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     _run_manifest_build(args, cfg_dict, default_revision="main")
     return 0
@@ -876,6 +1082,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pbcfg = _build_prepare_base_config(args, cfg_dict)
         prepare_base_model(pbcfg)
         return 0
+
+    if args.command == "tree-status":
+        return _cmd_tree_status(args, cfg_dict)
+
+    if args.command == "train-tree":
+        return _cmd_train_tree(args, cfg_dict)
 
     if args.command == "toolpack":
         tpcfg = _build_toolpack_config(args, cfg_dict)
