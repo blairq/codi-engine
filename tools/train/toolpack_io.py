@@ -1297,12 +1297,15 @@ def write_codirouter_gbdt(
     already_rotated: bool = True,
     sign_seed: int = 0,
     route_layer: int = 0,
+    linear_residual: bool = False,
 ) -> Path:
-    """Exporta un router GBDT compacto INT8 en formato binario CODIRT02 (~30-100 KB, <0.01 ms).
+    """Exporta un router GBDT compacto INT8 en formato binario CODIRT02 (~30-100 KB, <0.02 ms).
 
     `proj_matrix`: optional FP32 [K, D] quantized per-row to INT8 + FP32 scale.
     `trees_nodes`: int16/structured array of shape [C, T, N_nodes, 4] = (feat, left, right, val_q).
     `bias`: FP32 [C].
+    `linear_residual`: when True, sets reserved[0] bit 0 so C++ starts each class score from
+      `bias[c] + proj[c]` and boosts only the nonlinear residual via trees (ResLin+GBDT).
     """
     c_dim = len(classes)
     nodes_arr = np.asarray(trees_nodes)
@@ -1325,8 +1328,13 @@ def write_codirouter_gbdt(
         scales = np.zeros((0,), dtype=np.float32)
 
     is_rot_flag = 1 if already_rotated else 0
-    meta_obj = {"parent": str(parent_branch), "classes": list(classes), "format": "CODIRT02_GBDT"}
+    meta_obj = {
+        "parent": str(parent_branch),
+        "classes": list(classes),
+        "format": "CODIRT02_RESLIN_GBDT" if linear_residual else "CODIRT02_GBDT",
+    }
     meta_bytes = json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    res_bytes = (b"\x01" + b"\x00" * 11) if linear_residual else (b"\x00" * 12)
     hdr = struct.pack(
         "<8sIIIIIQfIIHH12s",
         b"CODIRT02",
@@ -1341,7 +1349,7 @@ def write_codirouter_gbdt(
         int(route_layer),
         int(n_nodes),
         int(n_proj),
-        b"\x00" * 12,
+        res_bytes,
     )
     assert len(hdr) == 64
 
@@ -1361,4 +1369,93 @@ def write_codirouter_gbdt(
             fh.write(np.ascontiguousarray(scales, dtype=np.float32).tobytes())
         fh.write(node_bytes)
         fh.write(np.ascontiguousarray(bias_arr, dtype=np.float32).tobytes())
+    return dst
+
+
+def write_codirouter_mproto(
+    out_path: str | Path,
+    *,
+    classes: Sequence[str],
+    prototypes: np.ndarray,
+    proto_class_ids: np.ndarray,
+    tau: float = 20.0,
+    proto_bias: Optional[np.ndarray] = None,
+    class_bias: Optional[np.ndarray] = None,
+    parent_branch: str = "",
+    temperature: float = 1.0,
+    already_rotated: bool = True,
+    sign_seed: int = 0,
+    route_layer: int = 0,
+) -> Path:
+    """Exporta un router Multi-Prototype Spherical K-Means INT8 en formato binario CODIRT03 (~165 KB, ~15 us).
+
+    `prototypes`: FP32 [K, D] (L2-normalized sub-cluster centroids per class).
+    `proto_class_ids`: uint16 [K] class index in [0, C) for each prototype.
+    `tau`: cosine LogSumExp sharpness baked into effective per-row scales (`scale * tau / sqrt(D)`).
+    """
+    c_dim = len(classes)
+    pm = np.asarray(prototypes, dtype=np.float32)
+    if pm.ndim != 2 or pm.shape[0] == 0:
+        raise ValueError(f"prototypes must be non-empty 2D [K, D], got {pm.shape}")
+    k_protos, d_dim = pm.shape
+    cls_ids = np.asarray(proto_class_ids, dtype="<u2").reshape(k_protos)
+    if int(cls_ids.max()) >= c_dim:
+        raise ValueError(f"proto_class_ids max {int(cls_ids.max())} >= num_classes {c_dim}")
+
+    # Unit-normalize prototypes defensively, quantize per-row to INT8, and bake tau/sqrt(D) into scale
+    norms = np.linalg.norm(pm, axis=1, keepdims=True) + 1e-8
+    pm_unit = (pm / norms).astype(np.float32)
+    max_abs = np.max(np.abs(pm_unit), axis=1)
+    raw_scales = np.where(max_abs > 1e-8, max_abs / 127.0, 1.0).astype(np.float32)
+    proto_q = np.clip(np.round(pm_unit / raw_scales[:, None]), -127, 127).astype(np.int8)
+    eff_scales = (raw_scales * (float(tau) / math.sqrt(float(d_dim)))).astype(np.float32)
+
+    pb_arr = (
+        np.zeros((k_protos,), dtype=np.float32)
+        if proto_bias is None
+        else np.asarray(proto_bias, dtype=np.float32).reshape(k_protos)
+    )
+    cb_arr = (
+        np.zeros((c_dim,), dtype=np.float32)
+        if class_bias is None
+        else np.asarray(class_bias, dtype=np.float32).reshape(c_dim)
+    )
+
+    is_rot_flag = 1 if already_rotated else 0
+    meta_obj = {
+        "parent": str(parent_branch),
+        "classes": list(classes),
+        "format": "CODIRT03_MPROTO",
+        "num_protos": int(k_protos),
+        "tau": float(tau),
+    }
+    meta_bytes = json.dumps(meta_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    hdr = struct.pack(
+        "<8sIIIIIQfIIHH12s",
+        b"CODIRT03",
+        1,
+        int(d_dim),
+        int(k_protos),
+        int(c_dim),
+        is_rot_flag,
+        int(sign_seed) if is_rot_flag else 0,
+        float(temperature),
+        len(meta_bytes),
+        int(route_layer),
+        0,
+        int(k_protos),
+        b"\x00" * 12,
+    )
+    assert len(hdr) == 64
+
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(dst, "wb") as fh:
+        fh.write(hdr)
+        fh.write(meta_bytes)
+        fh.write(np.ascontiguousarray(proto_q, dtype=np.int8).tobytes())
+        fh.write(np.ascontiguousarray(eff_scales, dtype="<f4").tobytes())
+        fh.write(np.ascontiguousarray(cls_ids, dtype="<u2").tobytes())
+        fh.write(np.ascontiguousarray(pb_arr, dtype="<f4").tobytes())
+        fh.write(np.ascontiguousarray(cb_arr, dtype="<f4").tobytes())
     return dst

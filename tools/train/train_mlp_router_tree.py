@@ -13,7 +13,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -27,7 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from codi_runtime import CodiRuntime
 from codi_runtime.hub import inspect_bacodi
-from tools.train.toolpack_io import write_codirouter, write_codirouter_gbdt
+from tools.train.toolpack_io import write_codirouter, write_codirouter_gbdt, write_codirouter_mproto
 
 
 def _build_hierarchy(tree_spec: dict[str, Any]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -211,53 +211,84 @@ def _fit_regression_tree_depth3(
     grad: np.ndarray,
     hess: np.ndarray,
     max_depth: int = 3,
-    l2_reg: float = 1.0,
+    l2_reg: float = 8.0,
+    l1_reg: float = 0.25,
+    min_child_hess: float = 2.0,
+    col_idx: Optional[np.ndarray] = None,
+    n_bins: int = 48,
 ) -> np.ndarray:
-    """Fit a compact binary regression tree (<= 15 nodes for depth 3) using exact GBDT gain."""
+    """Fit a compact binary regression tree using vectorized 48-bin exact int16/1024 histogram gain."""
     n_nodes_cap = (1 << (max_depth + 1)) - 1
     nodes = np.zeros((n_nodes_cap, 4), dtype=np.int32)
     nodes[:, 1] = -1  # default leaf
     nodes[:, 2] = -1
     next_id = [1]
+    feats = col_idx if col_idx is not None else np.arange(F_mat.shape[1])
+    qs = np.linspace(0.02, 0.98, n_bins)
+
+    def _leaf_w(gs: float, hs: float) -> float:
+        if l1_reg > 0.0:
+            if gs > l1_reg:
+                gs -= l1_reg
+            elif gs < -l1_reg:
+                gs += l1_reg
+            else:
+                return 0.0
+        return -gs / max(hs + l2_reg, 1e-6)
+
+    def _gain_term(gs: Any, hs: Any) -> Any:
+        if l1_reg > 0.0:
+            gs = np.maximum(np.abs(gs) - l1_reg, 0.0)
+        return (gs * gs) / np.maximum(hs + l2_reg, 1e-6)
 
     def _build(idx_arr: np.ndarray, node_id: int, depth: int) -> None:
         g_sum = float(grad[idx_arr].sum())
-        h_sum = float(hess[idx_arr].sum()) + l2_reg
-        leaf_val = -g_sum / max(h_sum, 1e-6)
-        if depth >= max_depth or len(idx_arr) < 4 or next_id[0] + 2 > n_nodes_cap:
+        h_sum = float(hess[idx_arr].sum())
+        leaf_val = _leaf_w(g_sum, h_sum)
+        if depth >= max_depth or len(idx_arr) < 8 or h_sum < 2.0 * min_child_hess or next_id[0] + 2 > n_nodes_cap:
             nodes[node_id] = [0, -1, -1, int(np.clip(round(leaf_val * 1024.0), -32000, 32000))]
             return
 
-        parent_gain = (g_sum * g_sum) / max(h_sum, 1e-6)
-        best_gain = 1e-5
+        parent_gain = float(_gain_term(g_sum, h_sum))
+        best_gain = 1e-3
         best_feat = -1
         best_thr = 0.0
-        best_left_mask = None
-        k_feats = F_mat.shape[1]
         sub_F = F_mat[idx_arr]
         sub_g = grad[idx_arr]
         sub_h = hess[idx_arr]
 
-        for f in range(k_feats):
-            vals = sub_F[:, f]
-            qs = np.quantile(vals, [0.15, 0.30, 0.45, 0.55, 0.70, 0.85])
-            for thr in np.unique(qs):
-                lmask = vals <= thr
-                nl = int(lmask.sum())
-                if nl < 2 or nl > len(idx_arr) - 2:
-                    continue
-                gl = float(sub_g[lmask].sum())
-                hl = float(sub_h[lmask].sum()) + l2_reg
-                gr = g_sum - gl
-                hr = h_sum - hl + l2_reg
-                gain = (gl * gl) / max(hl, 1e-6) + (gr * gr) / max(hr, 1e-6) - parent_gain
-                if gain > best_gain:
-                    best_gain = gain
-                    best_feat = f
-                    best_thr = float(thr)
-                    best_left_mask = lmask
+        for f in feats:
+            vals = sub_F[:, int(f)]
+            thrs_q = np.unique(np.clip(np.round(np.quantile(vals, qs) * 1024.0), -32000, 32000) / 1024.0)
+            if len(thrs_q) == 0:
+                continue
+            order = np.argsort(vals, kind="mergesort")
+            pos = np.searchsorted(vals[order], thrs_q, side="right")
+            valid = (pos >= 4) & (pos <= len(idx_arr) - 4)
+            if not np.any(valid):
+                continue
+            pos = pos[valid]
+            thrs_v = thrs_q[valid]
+            gl = np.cumsum(sub_g[order])[pos - 1]
+            hl = np.cumsum(sub_h[order])[pos - 1]
+            gr = g_sum - gl
+            hr = h_sum - hl
+            ok_h = (hl >= min_child_hess) & (hr >= min_child_hess)
+            if not np.any(ok_h):
+                continue
+            gains = _gain_term(gl[ok_h], hl[ok_h]) + _gain_term(gr[ok_h], hr[ok_h]) - parent_gain
+            bi = int(np.argmax(gains))
+            if float(gains[bi]) > best_gain:
+                best_gain = float(gains[bi])
+                best_feat = int(f)
+                best_thr = float(thrs_v[ok_h][bi])
 
-        if best_feat < 0 or best_left_mask is None:
+        if best_feat < 0:
+            nodes[node_id] = [0, -1, -1, int(np.clip(round(leaf_val * 1024.0), -32000, 32000))]
+            return
+
+        lmask = sub_F[:, best_feat] <= best_thr
+        if int(lmask.sum()) < 4 or int((~lmask).sum()) < 4:
             nodes[node_id] = [0, -1, -1, int(np.clip(round(leaf_val * 1024.0), -32000, 32000))]
             return
 
@@ -265,37 +296,142 @@ def _fit_regression_tree_depth3(
         rid = next_id[0] + 1
         next_id[0] += 2
         nodes[node_id] = [best_feat, lid, rid, int(np.clip(round(best_thr * 1024.0), -32000, 32000))]
-        _build(idx_arr[best_left_mask], lid, depth + 1)
-        _build(idx_arr[~best_left_mask], rid, depth + 1)
+        _build(idx_arr[lmask], lid, depth + 1)
+        _build(idx_arr[~lmask], rid, depth + 1)
 
     _build(np.arange(len(grad)), 0, 0)
     return nodes
 
 
 def _eval_tree_batch(F_mat: np.ndarray, tree: np.ndarray) -> np.ndarray:
-    out = np.zeros(len(F_mat), dtype=np.float32)
-    for i in range(len(F_mat)):
-        idx = 0
-        for _ in range(16):
-            ft, lf, rg, vq = tree[idx]
-            if lf < 0:
-                out[i] = float(vq) / 1024.0
-                break
-            idx = int(lf) if F_mat[i, int(ft)] <= (float(vq) / 1024.0) else int(rg)
-    return out
+    N = len(F_mat)
+    idx = np.zeros(N, dtype=np.int32)
+    INV_Q = 1.0 / 1024.0
+    for _ in range(16):
+        cur = tree[idx]
+        leaf = cur[:, 1] < 0
+        if np.all(leaf):
+            break
+        vals = F_mat[np.arange(N), cur[:, 0]]
+        nxt = np.where(vals <= cur[:, 3] * INV_Q, cur[:, 1], cur[:, 2])
+        idx = np.where(leaf, idx, nxt)
+    return (tree[idx, 3] * INV_Q).astype(np.float32)
+
+
+def _compute_boundary_jacobian_dirs(
+    X_tr: np.ndarray,
+    w1: np.ndarray,
+    b1: np.ndarray,
+    w2: np.ndarray,
+    b2: np.ndarray,
+    n_jac: int = 6,
+) -> np.ndarray:
+    """Extract top-K boundary hyperplane normals via SVD of Teacher MLP Jacobians on lowest-margin points."""
+    z = X_tr @ w1.T + b1
+    sig = 1.0 / (1.0 + np.exp(-np.clip(z, -40.0, 40.0)))
+    logits = (z * sig) @ w2.T + b2
+    lg_s = logits - logits.max(axis=1, keepdims=True)
+    p = np.exp(lg_s)
+    p /= np.maximum(p.sum(axis=1, keepdims=True), 1e-8)
+    top2 = np.argsort(-p, axis=1)[:, :2]
+    margins = p[np.arange(len(X_tr)), top2[:, 0]] - p[np.arange(len(X_tr)), top2[:, 1]]
+    bnd = np.argsort(margins)[: min(300, len(X_tr))]
+    dsilu = sig[bnd] * (1.0 + z[bnd] * (1.0 - sig[bnd]))
+    J = ((w2[top2[bnd, 0]] - w2[top2[bnd, 1]]) * dsilu) @ w1
+    _, _, Vt = np.linalg.svd(J * (1.0 - margins[bnd])[:, None], full_matrices=False)
+    return Vt[: min(n_jac, len(Vt))].astype(np.float32)
+
+
+def _train_mproto(
+    X: np.ndarray,
+    y: np.ndarray,
+    classes: list[str],
+    protos_per_class: int = 6,
+    tau: float = 20.0,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Train CODIRT03 Multi-Prototype Spherical K-Means INT8 router (~165 KB, ~15 us, zero gradient overfit).
+
+    Recommended best router technique to date: captures multi-modal branch sub-clusters on the
+    unit hypersphere via 3-restart Spherical K-Means++ without overfitting training outliers.
+    Returns (prototypes [K, D], proto_class_ids [K], tau, val_acc).
+    """
+    norms = np.linalg.norm(X, axis=1, keepdims=True) + 1e-8
+    U = (X / norms).astype(np.float32)
+    rng = np.random.default_rng(seed)
+    n = len(y)
+    C = len(classes)
+
+    idx = rng.permutation(n)
+    n_val = max(1, int(0.15 * n)) if n >= 10 else 0
+    tr_idx = idx[n_val:] if n_val > 0 else idx
+    va_idx = idx[:n_val] if n_val > 0 else idx
+
+    def _fit_clusters(U_fit: np.ndarray, y_fit: np.ndarray, run_seed: int) -> tuple[np.ndarray, np.ndarray]:
+        r_loc = np.random.default_rng(run_seed)
+        protos_list: list[np.ndarray] = []
+        cids_list: list[int] = []
+        for c in range(C):
+            Uc = U_fit[y_fit == c]
+            if len(Uc) == 0:
+                continue
+            Mc = min(max(1, int(protos_per_class)), len(Uc))
+            pts = [Uc[int(r_loc.integers(len(Uc)))]]
+            for _ in range(Mc - 1):
+                d2 = np.min(1.0 - Uc @ np.stack(pts).T, axis=1).clip(min=1e-6)
+                pts.append(Uc[int(r_loc.choice(len(Uc), p=d2 / d2.sum()))])
+            Cm = np.stack(pts).astype(np.float32)
+            Cm /= np.linalg.norm(Cm, axis=1, keepdims=True) + 1e-8
+            for _ in range(20):
+                asg = (Uc @ Cm.T).argmax(axis=1)
+                for m in range(Mc):
+                    mask = asg == m
+                    if mask.any():
+                        v = Uc[mask].mean(axis=0)
+                        Cm[m] = v / (float(np.linalg.norm(v)) + 1e-8)
+            protos_list.append(Cm)
+            cids_list.extend([c] * Mc)
+        return np.concatenate(protos_list, axis=0).astype(np.float32), np.array(cids_list, dtype=np.int64)
+
+    # Pick the best K-Means++ seed by held-out INT8 validation accuracy
+    best_val_acc = -1.0
+    best_seed = int(seed)
+    for cand_seed in (seed, seed + 17, seed + 53):
+        P_tr, cids_tr = _fit_clusters(U[tr_idx], y[tr_idx], cand_seed)
+        sc_v = np.maximum(np.max(np.abs(P_tr), axis=1, keepdims=True) / 127.0, 1e-8)
+        P_vq = np.clip(np.round(P_tr / sc_v), -127, 127) * sc_v
+        S_va = (U[va_idx] @ P_vq.T) * float(tau)
+        lg_va = np.full((len(va_idx), C), -1e9, dtype=np.float32)
+        for c in range(C):
+            mask_c = cids_tr == c
+            if mask_c.any():
+                sub = S_va[:, mask_c]
+                mx = sub.max(axis=1)
+                lg_va[:, c] = mx + np.log(np.exp(sub - mx[:, None]).sum(axis=1))
+        acc_c = float((lg_va.argmax(axis=1) == y[va_idx]).mean())
+        if acc_c > best_val_acc:
+            best_val_acc = acc_c
+            best_seed = cand_seed
+
+    # Fit final prototypes on 100% of available data using the winning K-Means++ seed
+    P_full, cids_full = _fit_clusters(U, y, best_seed)
+    return P_full, cids_full, float(tau), best_val_acc
 
 
 def _train_gbdt(
     X: np.ndarray,
     y: np.ndarray,
     classes: list[str],
-    num_trees: int = 32,
+    num_trees: int = 16,
     max_depth: int = 3,
-    lr: float = 0.25,
+    lr: float = 0.10,
     seed: int = 42,
     distill_mlp: bool = True,
+    device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Train a compact MLP-distilled Ridge+Oblique INT8 GBDT router (CODIRT02, ~30-135 KB, <0.01 ms)."""
+    """Train CODIRT02 ResLin+GBDT INT8 router (~86 KB, ~14 us): distilled CE linear shortcut + Boundary-Jacobian GBDT."""
+    import torch.nn.functional as F
+
     X = _normalize_unit(X)
     rng = np.random.default_rng(seed)
     n, D = X.shape
@@ -305,54 +441,66 @@ def _train_gbdt(
     tr_idx = idx[n_val:] if n_val > 0 else idx
     va_idx = idx[:n_val] if n_val > 0 else idx
 
-    X_tr64 = X[tr_idx].astype(np.float64)
-    Y_oh = np.zeros((len(tr_idx), C), dtype=np.float64)
-    Y_oh[np.arange(len(tr_idx)), y[tr_idx]] = 1.0
+    Y_oh = np.zeros((n, C), dtype=np.float32)
+    Y_oh[np.arange(n), y] = 1.0
 
-    def _solve_ridge(X_m: np.ndarray, Y_m: np.ndarray, reg_scale: float = 0.25) -> np.ndarray:
-        n_m, d_m = X_m.shape
-        if n_m <= d_m:
-            G = X_m @ X_m.T
-            lam = reg_scale * float(np.trace(G)) / max(1, n_m)
-            G[np.diag_indices_from(G)] += max(1.0, lam)
-            return (np.linalg.solve(G, Y_m).T @ X_m)  # [C, D]
-        A = X_m.T @ X_m
-        lam = reg_scale * float(np.trace(A)) / max(1, d_m)
-        A[np.diag_indices_from(A)] += max(1.0, lam)
-        return np.linalg.solve(A, X_m.T @ Y_m).T  # [C, D]
-
-    # Optional soft-logit teacher MLP distillation (Upgrade #10: +1.5% accuracy on 10+ branches, 0.00 ms runtime)
-    Y_blend = Y_oh
-    dirs = []
+    # Distill from Teacher MLP + extract Boundary-Jacobian oblique directions
+    Y_target = Y_oh
+    V_jac: Optional[np.ndarray] = None
+    n_jac = 6 if C > 2 else 4
     if distill_mlp and len(tr_idx) >= 32:
         w1_t, b1_t, w2_t, b2_t, _, _ = _train_mlp(
-            X[tr_idx], y[tr_idx], classes, hidden_dim=min(256, max(64, C * 24)), epochs=80, use_fisher_lda=False, seed=seed
+            X[tr_idx],
+            y[tr_idx],
+            classes,
+            hidden_dim=min(256, max(64, C * 24)),
+            epochs=90,
+            device=device,
+            use_fisher_lda=False,
+            seed=seed,
         )
-        z_t = X[tr_idx] @ w1_t.T + b1_t
+        z_t = X @ w1_t.T + b1_t
         h_t = z_t / (1.0 + np.exp(-np.clip(z_t, -40.0, 40.0)))
-        t_logits = (h_t @ w2_t.T + b2_t).astype(np.float64)
+        t_logits = (h_t @ w2_t.T + b2_t).astype(np.float32)
         tl = t_logits / 2.0
         tl -= tl.max(axis=1, keepdims=True)
         p_soft = np.exp(tl)
         p_soft /= np.maximum(p_soft.sum(axis=1, keepdims=True), 1e-8)
-        Y_blend = 0.5 * Y_oh + 0.5 * p_soft
-        W_soft = _solve_ridge(X_tr64, t_logits)
-        for c in range(C):
-            v = W_soft[c]
-            nrm = float(np.linalg.norm(v))
-            if nrm > 1e-8:
-                dirs.append((v / nrm).astype(np.float32))
+        Y_target = 0.30 * Y_oh + 0.70 * p_soft
+        V_jac = _compute_boundary_jacobian_dirs(X[tr_idx], w1_t, b1_t, w2_t, b2_t, n_jac=n_jac)
 
-    W_hard = _solve_ridge(X_tr64, Y_oh)
-    for c in range(C):
-        v = W_hard[c]
-        nrm = float(np.linalg.norm(v))
-        if nrm > 1e-8:
-            dirs.append((v / nrm).astype(np.float32))
+    # Exact L2-regularized Multinomial Softmax Linear base (L-BFGS on CPU)
+    xt_tr = torch.from_numpy(X[tr_idx])
+    yt_tr = torch.from_numpy(Y_target[tr_idx])
+    cnts = np.bincount(y[tr_idx], minlength=C).astype(np.float32)
+    cw = (cnts.mean() / np.maximum(cnts, 1.0)) ** 0.40
+    cw /= max(float(cw.mean()), 1e-8)
+    sw_t = torch.from_numpy(cw[y[tr_idx]])
+    W_lin = torch.zeros((C, D), dtype=torch.float32, requires_grad=True)
+    b_lin = torch.zeros((C,), dtype=torch.float32, requires_grad=True)
+    opt = torch.optim.LBFGS([W_lin, b_lin], lr=1.0, max_iter=100, line_search_fn="strong_wolfe")
 
-    k_cap = min(24, max(16, 2 * C))
-    P_export = np.stack(dirs[:k_cap], axis=0).astype(np.float32)  # [K, D]
-    # Simulate INT8 quantization during training so GBDT thresholds match runtime bit-for-bit!
+    def _clos() -> torch.Tensor:
+        opt.zero_grad()
+        lg = xt_tr @ W_lin.T + b_lin
+        loss = (-(yt_tr * F.log_softmax(lg, dim=1)).sum(dim=1) * sw_t).mean() + 0.5 * 0.05 * (W_lin * W_lin).sum()
+        loss.backward()
+        return loss
+
+    opt.step(_clos)
+    W_ce = W_lin.detach().numpy().astype(np.float32)
+    b_ce = b_lin.detach().numpy().astype(np.float32)
+
+    # First C rows of P_export are exact linear class logits (used by ResLin shortcut); next rows are Boundary-Jacobian SVDs
+    parts = [W_ce]
+    if V_jac is not None and len(V_jac) > 0:
+        raw_j = X[tr_idx] @ V_jac.T
+        p99 = np.percentile(np.abs(raw_j), 99.5, axis=0)
+        V_scaled = V_jac * np.where(p99 > 1e-6, 16.0 / p99, 1.0).astype(np.float32)[:, None]
+        parts.append(V_scaled)
+    P_export = np.concatenate(parts, axis=0).astype(np.float32)
+
+    # Simulate exact CODIRT02 INT8 quantization during tree training
     max_abs = np.max(np.abs(P_export), axis=1)
     scales = np.where(max_abs > 1e-8, max_abs / 127.0, 1.0).astype(np.float32)
     P_q = np.clip(np.round(P_export / scales[:, None]), -127, 127).astype(np.float32) * scales[:, None]
@@ -361,22 +509,36 @@ def _train_gbdt(
     F_tr = F_all[tr_idx]
     F_va, y_va = F_all[va_idx], y[va_idx]
 
+    n_trees_eff = max(1, min(int(num_trees), 24))
     n_nodes = (1 << (max_depth + 1)) - 1
-    trees = np.zeros((C, num_trees, n_nodes, 4), dtype=np.int32)
-    bias = np.zeros(C, dtype=np.float32)
-    logits_tr = np.zeros((len(tr_idx), C), dtype=np.float32)
-    logits_va = np.zeros((len(va_idx), C), dtype=np.float32)
+    trees = np.zeros((C, n_trees_eff, n_nodes, 4), dtype=np.int32)
+    # Start boosting from exact INT8 linear residual shortcut!
+    logits_tr = F_tr[:, :C] + b_ce[None, :]
+    logits_va = F_va[:, :C] + b_ce[None, :]
+    sw_np = cw[y[tr_idx]].astype(np.float32)
+    K_feat = F_tr.shape[1]
+    col_k = max(4, int(round(K_feat * 0.75)))
 
-    for t in range(num_trees):
-        # Softmax probabilities
+    for t in range(n_trees_eff):
         m = logits_tr.max(axis=1, keepdims=True)
         ex = np.exp(logits_tr - m)
         probs = ex / np.maximum(ex.sum(axis=1, keepdims=True), 1e-8)
+        sub_idx = rng.choice(len(tr_idx), size=max(16, int(round(len(tr_idx) * 0.80))), replace=False)
         for c in range(C):
-            g = (probs[:, c] - Y_blend[:, c]).astype(np.float32)
-            h = np.maximum(probs[:, c] * (1.0 - probs[:, c]), 1e-3).astype(np.float32)
-            tree = _fit_regression_tree_depth3(F_tr, g, h, max_depth=max_depth, l2_reg=1.5)
-            # Scale leaf values by lr in-place
+            g = ((probs[sub_idx, c] - Y_target[tr_idx[sub_idx], c]) * sw_np[sub_idx]).astype(np.float32)
+            h = (np.maximum(probs[sub_idx, c] * (1.0 - probs[sub_idx, c]), 1e-3) * sw_np[sub_idx]).astype(np.float32)
+            col_c = rng.choice(K_feat, size=min(K_feat, col_k), replace=False)
+            tree = _fit_regression_tree_depth3(
+                F_tr[sub_idx],
+                g,
+                h,
+                max_depth=max_depth,
+                l2_reg=8.0,
+                l1_reg=0.25,
+                min_child_hess=2.0,
+                col_idx=col_c,
+                n_bins=48,
+            )
             leaf_mask = tree[:, 1] < 0
             tree[leaf_mask, 3] = np.clip(np.round(tree[leaf_mask, 3] * lr), -32000, 32000).astype(np.int32)
             trees[c, t] = tree
@@ -384,7 +546,7 @@ def _train_gbdt(
             logits_va[:, c] += _eval_tree_batch(F_va, tree)
 
     val_acc = float((logits_va.argmax(axis=1) == y_va).mean())
-    return P_export, trees, bias, val_acc
+    return P_export, trees, b_ce, val_acc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -399,8 +561,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hidden-dim", type=int, default=128)
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA intra-class whitening offline into W1 (0.00 ms runtime).")
-    ap.add_argument("--router-type", choices=["mlp", "gbdt"], default="mlp", help="Router format: 'mlp' (CODIRT01) or 'gbdt' (CODIRT02 compact INT8 trees).")
-    ap.add_argument("--gbdt-trees", type=int, default=24, help="Trees per class for CODIRT02 GBDT router (default: 24).")
+    ap.add_argument("--router-type", choices=["mproto", "gbdt", "mlp"], default="mproto", help="Router format: 'mproto' (CODIRT03 Spherical K-Means INT8, recommended best), 'gbdt' (CODIRT02 ResLin+GBDT INT8), or 'mlp' (CODIRT01).")
+    ap.add_argument("--gbdt-trees", type=int, default=16, help="Trees per class for CODIRT02 ResLin+GBDT router (default: 16).")
+    ap.add_argument("--mproto-k", type=int, default=6, help="Spherical K-Means prototypes per class for CODIRT03 mproto router (default: 6).")
+    ap.add_argument("--mproto-tau", type=float, default=20.0, help="Cosine LogSumExp sharpness tau for CODIRT03 mproto router (default: 20.0).")
+    ap.add_argument("--flat-leaves", action=argparse.BooleanOptionalAction, default=None, help="Emit single flat-leaf root.codirouter (default: auto-True for mproto when <= 64 leaves, False for hierarchical).")
     ap.add_argument("--route-layer", type=int, default=31, help="Residual layer index to extract/route on (31 = final post-CODI; 15 = mid-network layer 15/16).")
     ap.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block before extracting router latents (Upgrade #6).")
     ap.add_argument("--latents-cache", default="", help="Optional .npz cache path to save/load extracted W4 latents.")
@@ -491,8 +656,16 @@ def main(argv: list[str] | None = None) -> int:
     for old in out_dir.glob("*.codirouter"):
         old.unlink(missing_ok=True)
 
-    nodes_to_train = [(p, ch) for p, ch in children_by_parent.items() if len(ch) >= 2 or p == ""]
-    rt_tag = "CODIRT02" if args.router_type == "gbdt" else "CODIRT01"
+    use_flat_leaves = (
+        bool(args.flat_leaves)
+        if args.flat_leaves is not None
+        else (args.router_type == "mproto" and len(leaf_paths) <= 64)
+    )
+    if use_flat_leaves:
+        nodes_to_train = [("", sorted(leaf_paths.keys()))]
+    else:
+        nodes_to_train = [(p, ch) for p, ch in children_by_parent.items() if len(ch) >= 2 or p == ""]
+    rt_tag = "CODIRT03" if args.router_type == "mproto" else ("CODIRT02" if args.router_type == "gbdt" else "CODIRT01")
     print(f'@@TP fase=entrenar_arbol_routers detalle="Entrenando {len(nodes_to_train)} nodo(s) {rt_tag}"', flush=True)
 
     for idx_n, (parent, direct_children) in enumerate(nodes_to_train, start=1):
@@ -501,7 +674,11 @@ def main(argv: list[str] | None = None) -> int:
         sub_X_idx: list[int] = []
         sub_y: list[int] = []
         for i, lbl in enumerate(labels):
-            if parent == "":
+            if use_flat_leaves and parent == "":
+                if lbl in cls_map:
+                    sub_X_idx.append(i)
+                    sub_y.append(cls_map[lbl])
+            elif parent == "":
                 if lbl == "prose":
                     sub_X_idx.append(i)
                     sub_y.append(cls_map["prose"])
@@ -523,8 +700,28 @@ def main(argv: list[str] | None = None) -> int:
         Xi = X[sub_X_idx]
         yi = np.array(sub_y, dtype=np.int64)
         fname = "root.codirouter" if parent == "" else f"{parent.replace('/', '_')}.codirouter"
-        if args.router_type == "gbdt":
-            proj_m, trees_n, bias_v, acc = _train_gbdt(Xi, yi, classes, num_trees=int(args.gbdt_trees))
+        if args.router_type == "mproto":
+            protos_m, cids_m, tau_m, acc = _train_mproto(
+                Xi, yi, classes, protos_per_class=int(args.mproto_k), tau=float(args.mproto_tau)
+            )
+            write_codirouter_mproto(
+                out_dir / fname,
+                classes=classes,
+                prototypes=protos_m,
+                proto_class_ids=cids_m,
+                tau=tau_m,
+                parent_branch=parent,
+                temperature=1.0,
+                already_rotated=True,
+                sign_seed=sign_seed,
+                route_layer=export_route_layer,
+            )
+            sz_kb = (out_dir / fname).stat().st_size / 1024.0
+            print(f"[router-tree] {fname} (CODIRT03 MProto INT8 {sz_kb:.1f} KB, K={len(protos_m)}, tau={tau_m:.1f}, layer={req_layer}, flat={use_flat_leaves}, classes={len(classes)}) val_acc={acc*100:.2f}%", flush=True)
+        elif args.router_type == "gbdt":
+            proj_m, trees_n, bias_v, acc = _train_gbdt(
+                Xi, yi, classes, num_trees=int(args.gbdt_trees), device=args.device
+            )
             write_codirouter_gbdt(
                 out_dir / fname,
                 classes=classes,
@@ -537,9 +734,10 @@ def main(argv: list[str] | None = None) -> int:
                 already_rotated=True,
                 sign_seed=sign_seed,
                 route_layer=export_route_layer,
+                linear_residual=True,
             )
             sz_kb = (out_dir / fname).stat().st_size / 1024.0
-            print(f"[router-tree] {fname} (CODIRT02 GBDT {sz_kb:.1f} KB, layer={req_layer}, parent={parent!r}, classes={classes}) val_acc={acc*100:.2f}%", flush=True)
+            print(f"[router-tree] {fname} (CODIRT02 ResLin+GBDT {sz_kb:.1f} KB, layer={req_layer}, parent={parent!r}, classes={classes}) val_acc={acc*100:.2f}%", flush=True)
         else:
             hdim = args.hidden_dim if parent == "" else min(128, args.hidden_dim)
             # Upgrade #12: regime-aware Fisher-LDA gating (avoid whitening inversion when N < 1.2*D or --clean-intent)

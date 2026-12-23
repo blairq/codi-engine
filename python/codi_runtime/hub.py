@@ -290,16 +290,26 @@ def inspect_codirouter(path: str | Path) -> dict[str, Any]:
             _reserved,
         ) = struct.unpack(_CODIROUTER_HEADER_FMT, hdr_raw)
 
-        if magic != _CODIROUTER_MAGIC:
-            raise ValueError(f"Invalid .codirouter magic {magic!r} in {p} (expected {_CODIROUTER_MAGIC!r})")
+        if magic not in (b"CODIRT01", b"CODIRT02", b"CODIRT03"):
+            raise ValueError(f"Invalid .codirouter magic {magic!r} in {p} (expected CODIRT01/02/03)")
         if version != SUPPORTED_ROUTER_VERSION:
             raise ValueError(f"Unsupported .codirouter version {version} in {p}")
         if mlp_hidden == 0 or num_classes < 2:
             raise ValueError(f"Invalid .codirouter dimensions (H={mlp_hidden}, C={num_classes}) in {p}")
 
-        expected_weights_bytes = (
-            mlp_hidden * hidden_size + mlp_hidden + num_classes * mlp_hidden + num_classes
-        ) * 4
+        if magic == b"CODIRT01":
+            expected_weights_bytes = (
+                mlp_hidden * hidden_size + mlp_hidden + num_classes * mlp_hidden + num_classes
+            ) * 4
+        elif magic == b"CODIRT02":
+            _rl, n_nodes, n_proj = struct.unpack_from("<IHH", _reserved, 0)
+            expected_weights_bytes = (
+                n_proj * hidden_size + n_proj * 4 + num_classes * mlp_hidden * n_nodes * 8 + num_classes * 4
+            )
+        else:
+            expected_weights_bytes = (
+                mlp_hidden * hidden_size + mlp_hidden * 4 + mlp_hidden * 2 + mlp_hidden * 4 + num_classes * 4
+            )
         expected_min_size = 64 + meta_json_bytes + expected_weights_bytes
         if size_bytes < expected_min_size:
             raise ValueError(
@@ -313,6 +323,7 @@ def inspect_codirouter(path: str | Path) -> dict[str, Any]:
     classes = [str(c) for c in (meta_obj.get("classes") or [])]
 
     return {
+        "router_format": magic.decode("ascii"),
         "router_version": int(version),
         "hidden_size": int(hidden_size),
         "mlp_hidden": int(mlp_hidden),

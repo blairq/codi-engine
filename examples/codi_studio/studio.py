@@ -1455,8 +1455,8 @@ class StudioApp:
         cmd.extend(["--lora-plus-ratio", str(lora_plus_ratio)])
         cmd.append("--exact-w4-quant" if bool(params.get("exact_w4_quant", True)) else "--no-exact-w4-quant")
         cmd.append("--clean-intent" if bool(params.get("clean_intent", True)) else "--no-clean-intent")
-        router_type = str(params.get("router_type") or "mlp").strip()
-        if router_type in ("mlp", "gbdt"):
+        router_type = str(params.get("router_type") or "mproto").strip()
+        if router_type in ("mproto", "gbdt", "mlp"):
             cmd.extend(["--router-type", router_type])
         route_layer = int(params.get("route_layer") or 31)
         cmd.extend(["--route-layer", str(route_layer)])

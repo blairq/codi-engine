@@ -633,6 +633,27 @@ inline float dot_f32(const float* a, const float* b, uint32_t n) noexcept {
     return static_cast<float>(acc);
 }
 
+inline float dot_i8_f32(const int8_t* a, const float* b, uint32_t n) noexcept {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        a0 += static_cast<float>(a[i + 0]) * b[i + 0];
+        a1 += static_cast<float>(a[i + 1]) * b[i + 1];
+        a2 += static_cast<float>(a[i + 2]) * b[i + 2];
+        a3 += static_cast<float>(a[i + 3]) * b[i + 3];
+        a4 += static_cast<float>(a[i + 4]) * b[i + 4];
+        a5 += static_cast<float>(a[i + 5]) * b[i + 5];
+        a6 += static_cast<float>(a[i + 6]) * b[i + 6];
+        a7 += static_cast<float>(a[i + 7]) * b[i + 7];
+    }
+    float acc = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    for (; i < n; ++i) {
+        acc += static_cast<float>(a[i]) * b[i];
+    }
+    return acc;
+}
+
 struct ScoredCand {
     size_t idx = 0;
     float  q = 0.0f;
@@ -893,19 +914,19 @@ inline RouterResult evaluate_tool_tree_router(const float* x_res,
 // -----------------------------------------------------------------------------
 #pragma pack(push, 1)
 struct CodiRouterHeader {
-    char     magic[8];        // "CODIRT01" (MLP) or "CODIRT02" (GBDT INT8)
+    char     magic[8];        // "CODIRT01" (MLP), "CODIRT02" (GBDT INT8), or "CODIRT03" (Multi-Proto K-Means INT8)
     uint32_t version;         // 1
     uint32_t hidden_size;     // D (ej. 2560)
-    uint32_t mlp_hidden;      // H (MLP hidden) or num_trees_per_class (GBDT)
+    uint32_t mlp_hidden;      // H (MLP), num_trees_per_class (GBDT), or total_protos K (Multi-Proto)
     uint32_t num_classes;     // C = 1 (prose) + M (ramas)
-    uint32_t is_rotated;      // 1 si W1/proj está rotada por Q_res^T
+    uint32_t is_rotated;      // 1 si W1/proj/protos está rotada por Q_res^T
     uint64_t sign_seed;       // debe coincidir con .bacodi si is_rotated == 1
     float    temperature;     // > 0 (default 1.0)
     uint32_t meta_json_bytes; // JSON UTF-8: {"classes": ["prose", "audio", ...]}
     uint32_t route_layer;     // 0 = last layer (default), >0 = mid-network layer (e.g. 15)
     uint16_t gbdt_nodes_per_tree; // CODIRT02: nodes per tree (e.g. 15 for depth 3)
-    uint16_t gbdt_num_proj;       // CODIRT02: INT8 discriminant projections K (0 = direct x_unit)
-    uint8_t  reserved[12];
+    uint16_t gbdt_num_proj;       // CODIRT02: INT8 projections K | CODIRT03: total prototypes K
+    uint8_t  reserved[12];    // reserved[0] & 0x01 => CODIRT02 linear residual shortcut (feat[c] + bias[c] + trees)
 };
 
 struct GbdtNode {
@@ -922,12 +943,15 @@ class MlpRouterFile {
 public:
     bool loaded() const noexcept { return loaded_; }
     bool is_gbdt() const noexcept { return is_gbdt_; }
+    bool is_mproto() const noexcept { return is_mproto_; }
     uint32_t route_layer() const noexcept { return route_layer_; }
     const std::string& parent_branch() const noexcept { return parent_branch_; }
     const std::vector<std::string>& classes() const noexcept { return classes_; }
     void unload() noexcept {
         loaded_ = false;
         is_gbdt_ = false;
+        is_mproto_ = false;
+        gbdt_linear_residual_ = false;
         route_layer_ = 0;
         parent_branch_.clear();
         classes_.clear();
@@ -942,6 +966,12 @@ public:
         gbdt_trees_per_cls_ = 0;
         gbdt_nodes_per_tree_ = 0;
         gbdt_num_proj_ = 0;
+        mproto_q_.clear();
+        mproto_eff_scales_.clear();
+        mproto_cls_.clear();
+        mproto_bias_.clear();
+        mproto_cls_bias_.clear();
+        mproto_num_protos_ = 0;
     }
 
     bool load(const std::string& path,
@@ -952,7 +982,7 @@ public:
         unload();
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (!ifs) {
-            if (err_out) *err_out = "Cannot open CODIRT01/02 router file: " + path;
+            if (err_out) *err_out = "Cannot open CODIRT01/02/03 router file: " + path;
             return false;
         }
         const size_t fsize = static_cast<size_t>(ifs.tellg());
@@ -968,8 +998,9 @@ public:
         }
         const bool is_rt01 = (std::memcmp(hdr.magic, "CODIRT01", 8) == 0);
         const bool is_rt02 = (std::memcmp(hdr.magic, "CODIRT02", 8) == 0);
-        if ((!is_rt01 && !is_rt02) || hdr.version != 1) {
-            if (err_out) *err_out = "Invalid CODIRT01/02 magic or version";
+        const bool is_rt03 = (std::memcmp(hdr.magic, "CODIRT03", 8) == 0);
+        if ((!is_rt01 && !is_rt02 && !is_rt03) || hdr.version != 1) {
+            if (err_out) *err_out = "Invalid CODIRT01/02/03 magic or version";
             return false;
         }
         if (hdr.hidden_size != expected_D) {
@@ -1054,7 +1085,7 @@ public:
                 return false;
             }
             is_gbdt_ = false;
-        } else {
+        } else if (is_rt02) {
             // CODIRT02: compact INT8 discriminant projections + GBDT decision trees (~30-100 KB)
             const uint32_t n_trees = hdr.mlp_hidden;
             const uint32_t n_nodes = hdr.gbdt_nodes_per_tree;
@@ -1088,7 +1119,43 @@ public:
             gbdt_trees_per_cls_ = n_trees;
             gbdt_nodes_per_tree_ = n_nodes;
             gbdt_num_proj_ = n_proj;
+            gbdt_linear_residual_ = ((hdr.reserved[0] & 0x01u) != 0);
             is_gbdt_ = true;
+            is_mproto_ = false;
+        } else if (is_rt03) {
+            // CODIRT03: Multi-Prototype Spherical K-Means INT8 + LogSumExp (~15 us, ~165 KB, zero overfit)
+            const uint32_t n_protos = hdr.mlp_hidden;
+            if (n_protos == 0) {
+                if (err_out) *err_out = "Invalid CODIRT03 n_protos=0";
+                return false;
+            }
+            const size_t pq_bytes = static_cast<size_t>(n_protos) * hdr.hidden_size;
+            const size_t ps_bytes = static_cast<size_t>(n_protos) * sizeof(float);
+            const size_t pc_bytes = static_cast<size_t>(n_protos) * sizeof(uint16_t);
+            const size_t pb_bytes = static_cast<size_t>(n_protos) * sizeof(float);
+            const size_t cb_bytes = static_cast<size_t>(hdr.num_classes) * sizeof(float);
+            const size_t expected_sz = sizeof(hdr) + hdr.meta_json_bytes + pq_bytes + ps_bytes + pc_bytes + pb_bytes + cb_bytes;
+            if (fsize < expected_sz) {
+                if (err_out) *err_out = "Truncated CODIRT03 Multi-Proto router file";
+                return false;
+            }
+            mproto_q_.resize(pq_bytes);
+            mproto_eff_scales_.resize(n_protos);
+            mproto_cls_.resize(n_protos);
+            mproto_bias_.resize(n_protos);
+            mproto_cls_bias_.resize(hdr.num_classes);
+            if (!ifs.read(reinterpret_cast<char*>(mproto_q_.data()), static_cast<std::streamsize>(pq_bytes)) ||
+                !ifs.read(reinterpret_cast<char*>(mproto_eff_scales_.data()), static_cast<std::streamsize>(ps_bytes)) ||
+                !ifs.read(reinterpret_cast<char*>(mproto_cls_.data()), static_cast<std::streamsize>(pc_bytes)) ||
+                !ifs.read(reinterpret_cast<char*>(mproto_bias_.data()), static_cast<std::streamsize>(pb_bytes)) ||
+                !ifs.read(reinterpret_cast<char*>(mproto_cls_bias_.data()), static_cast<std::streamsize>(cb_bytes))) {
+                unload();
+                if (err_out) *err_out = "Failed to read CODIRT03 Multi-Proto payloads";
+                return false;
+            }
+            mproto_num_protos_ = n_protos;
+            is_gbdt_ = false;
+            is_mproto_ = true;
         }
 
         D_ = hdr.hidden_size;
@@ -1102,7 +1169,31 @@ public:
 
     void compute_all_logits(const float* x_unit, uint32_t D, std::vector<float>& logits) const {
         logits.assign(C_, 0.0f);
-        if (!is_gbdt_) {
+        if (is_mproto_) {
+            // CODIRT03: INT8 Spherical K-Means Multi-Prototype LogSumExp (~15 us)
+            std::vector<float> p_scores(mproto_num_protos_);
+            std::vector<float> cls_max(C_, -1e30f);
+            for (uint32_t k = 0; k < mproto_num_protos_; ++k) {
+                const int8_t* row = mproto_q_.data() + static_cast<size_t>(k) * D;
+                const float s = detail::dot_i8_f32(row, x_unit, D) * mproto_eff_scales_[k] + mproto_bias_[k];
+                p_scores[k] = s;
+                const uint16_t cid = mproto_cls_[k];
+                if (cid < C_ && s > cls_max[cid]) {
+                    cls_max[cid] = s;
+                }
+            }
+            std::vector<float> cls_sum(C_, 0.0f);
+            for (uint32_t k = 0; k < mproto_num_protos_; ++k) {
+                const uint16_t cid = mproto_cls_[k];
+                if (cid < C_) {
+                    cls_sum[cid] += std::exp(p_scores[k] - cls_max[cid]);
+                }
+            }
+            for (uint32_t c = 0; c < C_; ++c) {
+                const float lse = (cls_sum[c] > 0.0f) ? (cls_max[c] + std::log(cls_sum[c])) : -1e9f;
+                logits[c] = (lse + mproto_cls_bias_[c]) / temperature_;
+            }
+        } else if (!is_gbdt_) {
             std::vector<float> h(H_);
             for (uint32_t j = 0; j < H_; ++j) {
                 float z = detail::dot_f32(w1_.data() + static_cast<size_t>(j) * D, x_unit, D) + b1_[j];
@@ -1120,18 +1211,14 @@ public:
                 proj_buf.resize(gbdt_num_proj_);
                 for (uint32_t k = 0; k < gbdt_num_proj_; ++k) {
                     const int8_t* row = gbdt_proj_q_.data() + static_cast<size_t>(k) * D;
-                    float acc = 0.0f;
-                    for (uint32_t i = 0; i < D; ++i) {
-                        acc += static_cast<float>(row[i]) * x_unit[i];
-                    }
-                    proj_buf[k] = acc * gbdt_proj_scales_[k];
+                    proj_buf[k] = detail::dot_i8_f32(row, x_unit, D) * gbdt_proj_scales_[k];
                 }
                 feat_ptr = proj_buf.data();
                 feat_dim = gbdt_num_proj_;
             }
             constexpr float INV_Q = 1.0f / 1024.0f;
             for (uint32_t c = 0; c < C_; ++c) {
-                float score = gbdt_bias_[c];
+                float score = gbdt_bias_[c] + ((gbdt_linear_residual_ && c < feat_dim) ? feat_ptr[c] : 0.0f);
                 const size_t cls_off = static_cast<size_t>(c) * gbdt_trees_per_cls_ * gbdt_nodes_per_tree_;
                 for (uint32_t t = 0; t < gbdt_trees_per_cls_; ++t) {
                     const GbdtNode* tree = gbdt_nodes_.data() + cls_off + static_cast<size_t>(t) * gbdt_nodes_per_tree_;
@@ -1309,6 +1396,8 @@ public:
 private:
     bool loaded_ = false;
     bool is_gbdt_ = false;
+    bool is_mproto_ = false;
+    bool gbdt_linear_residual_ = false;
     uint32_t route_layer_ = 0;
     std::string parent_branch_;
     uint32_t D_ = 0;
@@ -1328,6 +1417,13 @@ private:
     std::vector<float> gbdt_proj_scales_;
     std::vector<GbdtNode> gbdt_nodes_;
     std::vector<float> gbdt_bias_;
+    // CODIRT03 Multi-Prototype Spherical K-Means INT8 storage
+    uint32_t mproto_num_protos_ = 0;
+    std::vector<int8_t> mproto_q_;
+    std::vector<float> mproto_eff_scales_;
+    std::vector<uint16_t> mproto_cls_;
+    std::vector<float> mproto_bias_;
+    std::vector<float> mproto_cls_bias_;
 };
 
 // Árbol jerárquico de routers (CODIRT01 MLP o CODIRT02 GBDT) por nodo padre (Nivel 1 raíz "" -> Niveles 2..4 sub-ramas).

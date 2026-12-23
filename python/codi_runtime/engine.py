@@ -1565,7 +1565,7 @@ class CodiRuntime:
             return found
 
     def load_router(self, router_path: str | Path | None) -> None:
-        """Carga (o descarga si router_path es None/'') un router sidecar CODIRT01 (MLP) o CODIRT02 (GBDT)."""
+        """Carga (o descarga si router_path es None/'') un router sidecar CODIRT01 (MLP), CODIRT02 (GBDT) o CODIRT03 (Multi-Proto INT8)."""
         if not router_path:
             self._router_route_layer = 0
             self._router_format = ""
@@ -1575,7 +1575,7 @@ class CodiRuntime:
                 if len(raw_hdr) >= 48:
                     magic = raw_hdr[:8].decode("ascii", errors="ignore")
                     rl = int.from_bytes(raw_hdr[44:48], "little", signed=False)
-                    if magic in ("CODIRT01", "CODIRT02"):
+                    if magic in ("CODIRT01", "CODIRT02", "CODIRT03"):
                         self._router_format = magic
                         if rl > 0:
                             self._router_route_layer = rl

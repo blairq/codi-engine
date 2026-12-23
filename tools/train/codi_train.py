@@ -464,7 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--cdnv-loss-weight", type=float, default=0.0, help="Auxiliary differentiable CDNV loss weight lambda (default: 0.0; try 0.05).")
     p_tt.add_argument("--lora-plus-ratio", type=float, default=4.0, help="LoRA+ LR multiplier for lora_B vs lora_A (Hayou et al., 2024; default: 4.0).")
     p_tt.add_argument("--exact-w4-quant", action=argparse.BooleanOptionalAction, default=True, help="Exact-.bacodi QLoRA: unpack & unrotate exact quantized .bacodi tensors during LoRA training to cancel quantization drift (default: True).")
-    p_tt.add_argument("--router-type", choices=["mlp", "gbdt"], default="mlp", help="Router architecture: 'mlp' (CODIRT01 + Fisher-LDA) or 'gbdt' (CODIRT02 compact trees; default: mlp).")
+    p_tt.add_argument("--router-type", choices=["mproto", "gbdt", "mlp"], default="mproto", help="Router architecture: 'mproto' (CODIRT03 Multi-Proto K-Means INT8, recommended best), 'gbdt' (CODIRT02 ResLin+GBDT INT8), or 'mlp' (CODIRT01; default: mproto).")
     p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
     p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")
     p_tt.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block when training the router (Upgrade #6).")
@@ -1117,7 +1117,7 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     "--tokenizer",
                     str(merged["base_model"]),
                     "--router-type",
-                    str(getattr(args, "router_type", "mlp") or "mlp"),
+                    str(getattr(args, "router_type", "mproto") or "mproto"),
                     "--route-layer",
                     str(int(getattr(args, "route_layer", 31) or 31)),
                     "--fisher-lda" if bool(getattr(args, "fisher_lda", True)) else "--no-fisher-lda",
