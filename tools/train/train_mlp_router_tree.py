@@ -355,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--router-type", choices=["mlp", "gbdt"], default="mlp", help="Router format: 'mlp' (CODIRT01) or 'gbdt' (CODIRT02 compact INT8 trees).")
     ap.add_argument("--gbdt-trees", type=int, default=24, help="Trees per class for CODIRT02 GBDT router (default: 24).")
     ap.add_argument("--route-layer", type=int, default=31, help="Residual layer index to extract/route on (31 = final post-CODI; 15 = mid-network layer 15/16).")
+    ap.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block before extracting router latents (Upgrade #6).")
+    ap.add_argument("--latents-cache", default="", help="Optional .npz cache path to save/load extracted W4 latents.")
     args = ap.parse_args(argv)
 
     print("@@TP pasos=extraer_latentes_w4,entrenar_arbol_routers", flush=True)
@@ -363,6 +365,19 @@ def main(argv: list[str] | None = None) -> int:
     tree_spec = json.loads(Path(args.tree_spec).read_text(encoding="utf-8"))
     children_by_parent, leaf_paths = _build_hierarchy(tree_spec)
 
+    from codi_runtime.state_filter import split_state_and_intent as _split_si
+    import re as _re
+
+    def _maybe_clean(prompt_str: str) -> str:
+        if not args.clean_intent:
+            return prompt_str
+        m = _re.search(r"<\|im_start\|>user\n(.*?)<\|im_end\|>", prompt_str, flags=_re.S)
+        if not m:
+            return prompt_str
+        _, _, intent = _split_si(m.group(1))
+        ic = intent.strip() or m.group(1).strip()
+        return f"<|im_start|>user\n{ic}<|im_end|>\n<|im_start|>assistant\n"
+
     rows: list[tuple[str, str]] = []
     with Path(args.data).open("r", encoding="utf-8") as f:
         for line in f:
@@ -370,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
             if not line:
                 continue
             r = json.loads(line)
-            p = str(r.get("prompt") or "")
+            p = _maybe_clean(str(r.get("prompt") or ""))
             b = str(r.get("branch") or r.get("rama") or "prose")
             if p and (b == "prose" or b in leaf_paths):
                 rows.append((p, b))
@@ -382,33 +397,45 @@ def main(argv: list[str] | None = None) -> int:
         dev_idx = int(args.device.split(":", 1)[1])
 
     print(f'@@TP fase=extraer_latentes_w4 detalle="Extrayendo {len(rows)} latentes W4 nativos"', flush=True)
-    rt = CodiRuntime(
-        model_path=args.bacodi,
-        tokenizer=args.tokenizer,
-        backend=args.backend,
-        device_index=dev_idx,
-        max_slots=1,
-        enable_trie=False,
-    )
-    D = rt.info.hidden_size
-    K = max(1, rt.info.codi_k)
-    num_layers = int(getattr(rt.info, "num_layers", 32) or 32)
+    num_layers = int(mf.get("num_layers", 32) or 32)
     req_layer = int(args.route_layer)
-    use_mid_layer = (0 < req_layer < num_layers - 1) and hasattr(rt, "copy_slot_x_res_layer")
     export_route_layer = req_layer if (0 < req_layer < num_layers - 1) else 0
-    Z = np.empty((len(rows), D), dtype=np.float32)
+    D = int(mf.get("hidden_size", 2560))
     labels = [b for _, b in rows]
-    try:
-        for i, (p, _) in enumerate(rows):
-            ids = rt.tokenizer.encode(p, add_special_tokens=False)
-            rt.reset_slot(0, restore_prefix=False)
-            rt.prefill_slot(0, ids)
-            rt.step_codi_batch([0], num_steps=K)
-            Z[i] = rt.copy_slot_x_res_layer(0, req_layer) if use_mid_layer else rt.copy_slot_x_res(0)
-            if (i + 1) % 25 == 0 or (i + 1) == len(rows):
-                print(f'@@TP hecho={i+1} total={len(rows)} unidad=prompts detalle="latentes W4 (layer={req_layer})"', flush=True)
-    finally:
-        rt.close()
+    cache_p = Path(args.latents_cache) if args.latents_cache else None
+    if cache_p and cache_p.is_file():
+        npz = np.load(cache_p, allow_pickle=True)
+        Z = npz["Z"].astype(np.float32)
+        labels = [str(x) for x in npz["labels"]]
+        D = int(Z.shape[1])
+        print(f'@@TP hecho={len(labels)} total={len(labels)} unidad=prompts detalle="latentes cargados de cache"', flush=True)
+    else:
+        rt = CodiRuntime(
+            model_path=args.bacodi,
+            tokenizer=args.tokenizer,
+            backend=args.backend,
+            device_index=dev_idx,
+            max_slots=1,
+            enable_trie=False,
+        )
+        D = rt.info.hidden_size
+        K = max(1, rt.info.codi_k)
+        use_mid_layer = (0 < req_layer < num_layers - 1) and hasattr(rt, "copy_slot_x_res_layer")
+        Z = np.empty((len(rows), D), dtype=np.float32)
+        try:
+            for i, (p, _) in enumerate(rows):
+                ids = rt.tokenizer.encode(p, add_special_tokens=False)
+                rt.reset_slot(0, restore_prefix=False)
+                rt.prefill_slot(0, ids)
+                rt.step_codi_batch([0], num_steps=K)
+                Z[i] = rt.copy_slot_x_res_layer(0, req_layer) if use_mid_layer else rt.copy_slot_x_res(0)
+                if (i + 1) % 25 == 0 or (i + 1) == len(rows):
+                    print(f'@@TP hecho={i+1} total={len(rows)} unidad=prompts detalle="latentes W4 (layer={req_layer})"', flush=True)
+        finally:
+            rt.close()
+        if cache_p:
+            cache_p.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(cache_p, Z=Z, labels=np.array(labels))
 
     X = _normalize_unit(Z)
     out_dir = Path(args.out_dir)
@@ -418,7 +445,8 @@ def main(argv: list[str] | None = None) -> int:
         old.unlink(missing_ok=True)
 
     nodes_to_train = [(p, ch) for p, ch in children_by_parent.items() if len(ch) >= 2 or p == ""]
-    print(f'@@TP fase=entrenar_arbol_routers detalle="Entrenando {len(nodes_to_train)} nodo(s) CODIRT01"', flush=True)
+    rt_tag = "CODIRT02" if args.router_type == "gbdt" else "CODIRT01"
+    print(f'@@TP fase=entrenar_arbol_routers detalle="Entrenando {len(nodes_to_train)} nodo(s) {rt_tag}"', flush=True)
 
     for idx_n, (parent, direct_children) in enumerate(nodes_to_train, start=1):
         classes = (["prose"] + sorted(direct_children)) if parent == "" else sorted(direct_children)

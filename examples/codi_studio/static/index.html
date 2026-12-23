@@ -3381,6 +3381,13 @@ function renderCorpusChart(summary) {
 }
 
 /* ---------- Step 4: CDNV ---------- */
+state.cdnvFilter = state.cdnvFilter || "all";
+
+function setCdnvFilter(f) {
+  state.cdnvFilter = f;
+  renderCdnv(state.workspace && state.workspace.cdnv);
+}
+
 function renderCdnv(report) {
   const el = document.getElementById("cdnv-results");
   if (!report || !report.summary) {
@@ -3388,35 +3395,88 @@ function renderCdnv(report) {
     return;
   }
   const s = report.summary;
-  const maxCls = s.max_cdnv_dir > 0.15 ? "err" : (s.max_cdnv_dir >= 0.08 ? "warn" : "ok");
-  const pairs = (report.worst_pairs || []).slice(0, 20);
+  const es = state.lang === "es";
+  const meanRaw = Number(s.mean_cdnv_dir || 0);
+  const maxRaw = Number(s.max_cdnv_dir || 0);
+  const meanClean = s.mean_cdnv_clean !== undefined ? Number(s.mean_cdnv_clean) : meanRaw;
+  const maxClean = s.max_cdnv_clean !== undefined ? Number(s.max_cdnv_clean) : maxRaw;
+  const nNoise = Number(s.num_noise_only_pairs || 0);
+  const nSem = Number(s.num_semantic_collisions !== undefined ? s.num_semantic_collisions : (s.num_high_pairs || 0));
+  const noiseRatio = meanClean > 1e-6 ? (meanRaw / meanClean) : 1.0;
+
+  const allPairs = (report.worst_pairs || []);
+  const filt = state.cdnvFilter || "all";
+  const pairs = allPairs.filter(p => {
+    const v = Number(p.cdnv_dir || 0);
+    const dg = p.diagnosis || (v > 0.15 ? "semantic_collision" : (v >= 0.08 ? "noise_only" : "ok"));
+    if (filt === "semantic") return dg === "semantic_collision";
+    if (filt === "noise") return dg === "noise_only";
+    if (filt === "ok") return dg === "ok";
+    return true;
+  }).slice(0, 40);
+
+  let diagBanner = "";
+  if (nSem === 0 && nNoise > 0) {
+    diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);font-size:12.5px;">
+      <strong>⚡ ${es ? "Diagnóstico: Ruido de Estado/Contexto (0 choques semánticos reales)" : "Diagnosis: State/Context Noise Only (0 true semantic collisions)"}</strong><br/>
+      <span style="color:var(--text-2);">${es
+        ? `Tus ramas se separan muy bien (CDNV_clean máx = ${maxClean.toFixed(4)} < 0.10), pero el ruido intra-clase infla CDNV_raw ${noiseRatio.toFixed(1)}×. No hace falta rearmar el árbol: en Paso 5 elegí Router GBDT (CODIRT02) o Fisher-LDA, y en Paso 6 activá "Filtrar Estado".`
+        : `Branches are cleanly separable (max CDNV_clean = ${maxClean.toFixed(4)} < 0.10), while prompt/state noise inflates CDNV_raw by ${noiseRatio.toFixed(1)}×. No tree restructuring needed: pick GBDT (CODIRT02) or Fisher-LDA in Step 5 and enable State Filtering in Step 6.`}</span>
+    </div>`;
+  } else if (nSem > 0) {
+    diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(248,113,113,0.45);background:rgba(248,113,113,0.08);font-size:12.5px;">
+      <strong>⚠ ${es ? `Atención: ${nSem} choque(s) semántico(s) real(es) detectado(s)` : `Warning: ${nSem} true semantic collision(s) detected`}</strong><br/>
+      <span style="color:var(--text-2);">${es
+        ? "Incluso después de blanquear ruido (CDNV_clean > 0.15), estos pares se solapan. Hacé clic en «Arreglar →» para reescribir descripciones con el Teacher o agruparlos bajo una rama padre."
+        : "Even after intra-class whitening (CDNV_clean > 0.15), these pairs overlap. Click 'Fix →' to rewrite descriptions with the Teacher or group under a parent branch."}</span>
+    </div>`;
+  } else {
+    diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(52,211,153,0.45);background:rgba(52,211,153,0.08);font-size:12.5px;">
+      <strong>✅ ${es ? "Geometría limpia: todas las ramas están bien separadas" : "Clean geometry: all branches are cleanly separated"}</strong>
+    </div>`;
+  }
+
+  const maxBar = Math.max(0.25, maxRaw);
   el.innerHTML = `
-    <div class="kpi-strip" style="margin-bottom:16px;">
-      <div class="kpi-cell"><div class="kpi-label">Mean CDNV (raw / clean)</div><div class="kpi-val">${s.mean_cdnv_dir}${s.mean_cdnv_clean !== undefined ? ` / <span style="color:#34d399;">${s.mean_cdnv_clean}</span>` : ""}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">Max CDNV (raw / clean)</div><div class="kpi-val ${maxCls}">${s.max_cdnv_dir}${s.max_cdnv_clean !== undefined ? ` / ${s.max_cdnv_clean}` : ""}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">Nearest-Centroid Acc</div><div class="kpi-val ok">${(100 * (s.nearest_centroid_accuracy || 0)).toFixed(1)}%</div></div>
-      <div class="kpi-cell"><div class="kpi-label">High Collisions (&gt;0.15)</div><div class="kpi-val ${s.num_high_pairs > 0 ? "err" : "ok"}">${s.num_high_pairs}</div></div>
+    <div class="kpi-strip" style="margin-bottom:14px;">
+      <div class="kpi-cell"><div class="kpi-label">CDNV_raw (media / máx)</div><div class="kpi-val ${maxRaw > 0.15 ? "warn" : "ok"}">${meanRaw.toFixed(4)} / ${maxRaw.toFixed(4)}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">CDNV_clean (media / máx)</div><div class="kpi-val ${maxClean > 0.15 ? "err" : "ok"}">${meanClean.toFixed(4)} / ${maxClean.toFixed(4)}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">${es ? "Factor Ruido" : "Noise Ratio"}</div><div class="kpi-val">${noiseRatio.toFixed(1)}×</div></div>
+      <div class="kpi-cell"><div class="kpi-label">${es ? "Solo Ruido" : "Noise-Only"}</div><div class="kpi-val ${nNoise > 0 ? "warn" : "ok"}">${nNoise}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">${es ? "Choques Reales" : "Semantic Collisions"}</div><div class="kpi-val ${nSem > 0 ? "err" : "ok"}">${nSem}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Nearest-Centroid</div><div class="kpi-val ok">${(100 * (s.nearest_centroid_accuracy || 0)).toFixed(1)}%</div></div>
+    </div>
+    ${diagBanner}
+    <div class="toolbar" style="margin-bottom:10px;gap:6px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-sm ${filt === "all" ? "btn-primary" : ""}" onclick="setCdnvFilter('all')">${es ? "Todos" : "All"} (${allPairs.length})</button>
+      <button type="button" class="btn btn-sm ${filt === "semantic" ? "btn-primary" : ""}" onclick="setCdnvFilter('semantic')">${es ? "Choques reales" : "Semantic"} (${nSem})</button>
+      <button type="button" class="btn btn-sm ${filt === "noise" ? "btn-primary" : ""}" onclick="setCdnvFilter('noise')">${es ? "Solo ruido" : "Noise-only"} (${nNoise})</button>
+      <button type="button" class="btn btn-sm ${filt === "ok" ? "btn-primary" : ""}" onclick="setCdnvFilter('ok')">OK</button>
     </div>
     <div class="panel-box">
       <table class="data-table">
-        <thead><tr><th>Pair</th><th>CDNV_raw</th><th>CDNV_clean</th><th>Diagnóstico</th><th>Action</th></tr></thead>
+        <thead><tr><th>${es ? "Par de ramas" : "Branch Pair"}</th><th>CDNV_raw → CDNV_clean</th><th>${es ? "Diagnóstico" : "Diagnosis"}</th><th>${es ? "Acción" : "Action"}</th></tr></thead>
         <tbody>
-          ${pairs.map(p => {
+          ${pairs.length ? pairs.map(p => {
             const v = Number(p.cdnv_dir || 0);
             const vc = p.cdnv_clean !== undefined ? Number(p.cdnv_clean) : v;
-            const cls = v > 0.15 ? "err" : (v >= 0.08 ? "warn" : "ok");
             const dg = p.diagnosis || (v > 0.15 ? "semantic_collision" : (v >= 0.08 ? "noise_only" : "ok"));
-            const dgLbl = dg === "noise_only" ? "Ruido (Fisher-LDA OK)" : (dg === "semantic_collision" ? "Choque semántico" : "OK");
+            const dgLbl = dg === "noise_only" ? (es ? "Ruido (GBDT/LDA OK)" : "Noise (GBDT/LDA OK)") : (dg === "semantic_collision" ? (es ? "Choque semántico" : "Semantic collision") : "OK");
             const dgCls = dg === "semantic_collision" ? "err" : (dg === "noise_only" ? "warn" : "ok");
-            const showFix = v >= 0.08;
+            const wRaw = Math.min(100, Math.max(2, (v / maxBar) * 100));
+            const wClean = Math.min(100, Math.max(2, (vc / maxBar) * 100));
+            const showFix = (dg === "semantic_collision") || (v >= 0.08);
             return `<tr>
               <td class="mono">${esc(p.class_a)} ↔ ${esc(p.class_b)}</td>
-              <td class="mono">${v.toFixed(4)}</td>
-              <td class="mono" style="color:${vc < 0.10 ? "#34d399" : "#fbbf24"};">${vc.toFixed(4)}</td>
+              <td style="min-width:210px;">
+                <div class="mono" style="font-size:11.5px;margin-bottom:4px;">${v.toFixed(4)} → <span style="color:${vc < 0.10 ? "#34d399" : "#fbbf24"};font-weight:700;">${vc.toFixed(4)}</span></div>
+                <div style="height:5px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;margin-bottom:2px;"><div style="height:100%;width:${wRaw.toFixed(1)}%;background:#fbbf24;"></div></div>
+                <div style="height:5px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;"><div style="height:100%;width:${wClean.toFixed(1)}%;background:${vc < 0.10 ? "#34d399" : "#f87171"};"></div></div>
+              </td>
               <td><span class="chip ${dgCls}">${dgLbl}</span></td>
-              <td>${showFix ? `<button type="button" class="btn btn-sm" onclick="openCdnvFix('${esc(p.class_a)}','${esc(p.class_b)}',${v.toFixed(4)})">Arreglar →</button>` : `<span style="color:var(--muted);font-size:11px;">—</span>`}</td>
+              <td>${showFix ? `<button type="button" class="btn btn-sm" onclick="openCdnvFix('${esc(p.class_a)}','${esc(p.class_b)}',${v.toFixed(4)})">${es ? "Arreglar →" : "Fix →"}</button>` : `<span style="color:var(--muted);font-size:11px;">—</span>`}</td>
             </tr>`;
-          }).join("")}
+          }).join("") : `<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:16px;">${es ? "Sin pares en este filtro." : "No pairs in this filter."}</td></tr>`}
         </tbody>
       </table>
     </div>

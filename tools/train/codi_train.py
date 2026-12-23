@@ -465,6 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--router-type", choices=["mlp", "gbdt"], default="mlp", help="Router architecture: 'mlp' (CODIRT01 + Fisher-LDA) or 'gbdt' (CODIRT02 compact trees; default: mlp).")
     p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
     p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")
+    p_tt.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block when training the router (Upgrade #6).")
     p_tt.add_argument("--device", default=None, help="CUDA device (default: cuda:0).")
 
     # toolpack
@@ -1083,6 +1084,7 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     "--route-layer",
                     str(int(getattr(args, "route_layer", 31) or 31)),
                     "--fisher-lda" if bool(getattr(args, "fisher_lda", True)) else "--no-fisher-lda",
+                    "--clean-intent" if bool(getattr(args, "clean_intent", False)) else "--no-clean-intent",
                     "--device",
                     str(merged["device"]),
                 ]
