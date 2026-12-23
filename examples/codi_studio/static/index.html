@@ -1233,11 +1233,12 @@
 
           <div class="field-grid">
             <div class="field">
-              <label data-i18n="language">Idioma del corpus</label>
-              <select id="c-lang" class="mono" onchange="state._cLangTouched=true">
-                <option value="es" selected>es (Español)</option>
-                <option value="en">en (English)</option>
-              </select>
+              <label data-i18n="language">Idiomas del corpus (multilingüe)</label>
+              <div id="c-lang-group" style="display:flex;gap:10px;flex-wrap:wrap;padding:7px 10px;border-radius:6px;background:var(--bg,#0b1017);border:1px solid var(--border);">
+                <label class="checkbox-row" style="font-size:12.5px;margin:0;"><input type="checkbox" id="c-lang-es" value="es" checked onchange="onCorpusLangChange()" /><span>ES (Español)</span></label>
+                <label class="checkbox-row" style="font-size:12.5px;margin:0;"><input type="checkbox" id="c-lang-en" value="en" onchange="onCorpusLangChange()" /><span>EN (English)</span></label>
+                <label class="checkbox-row" style="font-size:12.5px;margin:0;"><input type="checkbox" id="c-lang-pt" value="pt" onchange="onCorpusLangChange()" /><span>PT (Português)</span></label>
+              </div>
             </div>
             <div class="field">
               <label data-i18n="per_tool">Ejemplos por herramienta</label>
@@ -1895,13 +1896,47 @@ async function api(url, opts = {}) {
   return data;
 }
 
+function getSelectedCorpusLangs() {
+  const codes = ["es", "en", "pt"].filter(c => {
+    const el = document.getElementById(`c-lang-${c}`);
+    return el && el.checked;
+  });
+  if (!codes.length) {
+    const esEl = document.getElementById("c-lang-es");
+    if (esEl) esEl.checked = true;
+    return "es";
+  }
+  return codes.join(",");
+}
+
+function setSelectedCorpusLangs(csvStr) {
+  const picked = new Set(String(csvStr || "es").toLowerCase().split(/[,;\s]+/).map(s => s.trim()).filter(Boolean));
+  if (!picked.size) picked.add("es");
+  ["es", "en", "pt"].forEach(c => {
+    const el = document.getElementById(`c-lang-${c}`);
+    if (el) el.checked = picked.has(c);
+  });
+}
+
+function onCorpusLangChange() {
+  state._cLangTouched = true;
+  const anyChecked = ["es", "en", "pt"].some(c => {
+    const el = document.getElementById(`c-lang-${c}`);
+    return el && el.checked;
+  });
+  if (!anyChecked) {
+    const esEl = document.getElementById("c-lang-es");
+    if (esEl) esEl.checked = true;
+    showToast(state.lang === "es" ? "Debe quedar al menos 1 idioma seleccionado." : "At least 1 language must stay selected.", "err");
+  }
+}
+
 function setLang(lang) {
   state.lang = lang;
   document.documentElement.lang = lang;
   document.getElementById("lang-es").classList.toggle("active", lang === "es");
   document.getElementById("lang-en").classList.toggle("active", lang === "en");
-  const cLangEl = document.getElementById("c-lang");
-  if (cLangEl && !state._cLangTouched) cLangEl.value = lang;
+  if (!state._cLangTouched) setSelectedCorpusLangs(lang);
   const dict = I18N[lang];
   document.querySelectorAll("[data-i18n]").forEach(el => {
     const k = el.getAttribute("data-i18n");
@@ -2190,6 +2225,7 @@ function renderWorkspace() {
   if (ws.state) {
     if (ws.state.repo_id) document.getElementById("hf-repo").value = ws.state.repo_id;
     if (ws.state.version) document.getElementById("hf-version").value = ws.state.version;
+    if (ws.state.language && !state._cLangTouched) setSelectedCorpusLangs(ws.state.language);
   }
   if (ws.manifest) {
     if (ws.manifest.readme && !document.getElementById("hf-readme").value) {
@@ -3159,7 +3195,7 @@ async function rewriteAndRetestCdnv(ba, bb, oldCdnv) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         mode: state.corpusMode,
-        language: document.getElementById("c-lang").value,
+        language: getSelectedCorpusLangs(),
         per_tool: Number(document.getElementById("c-per-tool").value),
         missing_per_tool: Number(document.getElementById("c-missing").value),
         escalate_count: Number(document.getElementById("c-escalate").value),
@@ -3668,7 +3704,7 @@ function runGenCorpus() {
   }
   launchJob("gen-corpus", {
     mode: state.corpusMode,
-    language: document.getElementById("c-lang").value,
+    language: getSelectedCorpusLangs(),
     per_tool: Number(document.getElementById("c-per-tool").value),
     missing_per_tool: Number(document.getElementById("c-missing").value),
     escalate_count: Number(document.getElementById("c-escalate").value),

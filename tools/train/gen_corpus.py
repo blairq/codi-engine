@@ -482,17 +482,25 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             "Pode cuidar de {action} para {kv_text}?",
             "Pedido rápido: {action} com {kv_text}.",
             "Atualize via {action} definindo {kv_text}.",
+            "Configure {action} deixando {kv_text}.",
+            "Realize {action} com os parâmetros {kv_text}.",
+            "Me ajude a {action}: {kv_text}.",
+            "Rode {action} imediatamente com {kv_text}.",
         ],
         "missing_phrasings": [
             "Por favor {action} com {kv_text}.",
             "Pode fazer {action} ({kv_text})?",
             "Quero {action} agora usando {kv_text}.",
             "Execute {action} para {kv_text}.",
+            "Me ajude a {action} usando {kv_text}.",
+            "Tarefa rápida: {action} com {kv_text}.",
         ],
         "missing_no_other": [
             "Por favor execute {action}.",
             "Pode rodar {action} agora?",
             "Preciso fazer {action}.",
+            "Dispare {action} por favor.",
+            "Pode cuidar de {action}?",
         ],
         "missing_question": "Qual valor devo usar para '{param}' em {tool}?",
         "escalate_prompts": [
@@ -502,6 +510,10 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             ("Escreva um post-mortem formal com causa raiz, linha do tempo e ações por equipe.", "sintese_extensa"),
             ("Analise tendências trimestrais de capacidade e projete compras de hardware.", "projecao_capacidade"),
             ("Prepare um RFC comparando soluções zero-trust com latência e custo operacional.", "redacao_rfc"),
+            ("Avalie vantagens e desvantagens entre event sourcing e CRUD para nosso sistema financeiro.", "tradeoff_arquitectura"),
+            ("Monte um checklist multi-equipe de deploy com feature flags, métricas canary e rollback.", "plano_transversal"),
+            ("Investigue por que a latência aumenta no fechamento mensal e proponha correções.", "investigacao_causa_raiz"),
+            ("Crie um plano de treinamento de quatro semanas para novos engenheiros backend.", "plano_treinamento"),
         ],
         "prose_pairs": [
             ("Qual é a diferença entre TCP e UDP?", "TCP é orientado a conexão e garante entrega ordenada e confiável; UDP não tem conexão e prioriza baixa latência."),
@@ -510,6 +522,12 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             ("Quantos bytes existem em um kibibyte?", "Um kibibyte equivale a 1.024 bytes."),
             ("Explique brevemente o que é um deadlock.", "Um deadlock ocorre quando dois ou mais processos aguardam indefinidamente recursos retidos uns pelos outros."),
             ("O que é uma API RESTful?", "Uma API RESTful expõe recursos via HTTP usando requisições sem estado e verbos como GET, POST, PUT e DELETE."),
+            ("Por que o céu é azul em um dia limpo?", "Os comprimentos de onda curtos (azuis) da luz solar sofrem mais espalhamento Rayleigh nas moléculas do ar do que os vermelhos."),
+            ("O que é idempotência em APIs?", "Uma operação é idempotente quando executá-la várias vezes produz o mesmo estado final que executá-la uma única vez."),
+            ("Por que usamos controle de versão como o Git?", "O controle de versão registra o histórico, permite trabalho paralelo em branches e facilita reverter mudanças com segurança."),
+            ("Qual é a diferença entre concorrência e paralelismo?", "Concorrência organiza várias tarefas em intervalos sobrepostos; paralelismo executa tarefas simultaneamente em núcleos distintos."),
+            ("Para que serve um índice em SQL?", "Um índice mantém uma estrutura auxiliar que acelera consultas e joins ao custo de espaço extra."),
+            ("O que é um webhook?", "Um webhook é uma chamada HTTP automática disparada por um evento em um sistema para notificar outro em tempo real."),
         ],
     },
 }
@@ -1065,6 +1083,24 @@ def _generate_with_teacher_api(
 # ---------------------------------------------------------------------------
 
 
+def _parse_languages(language: str) -> list[str]:
+    langs: list[str] = []
+    for part in re.split(r"[,;\s]+", str(language or "en")):
+        code = part.strip().lower().split("-")[0]
+        if code and code not in langs:
+            langs.append(code)
+    return langs or ["en"]
+
+
+def _split_count(total: int, n_parts: int) -> list[int]:
+    if n_parts <= 0:
+        return []
+    if total <= 0:
+        return [0] * n_parts
+    base, rem = divmod(int(total), n_parts)
+    return [base + (1 if i < rem else 0) for i in range(n_parts)]
+
+
 def generate_corpus(
     *,
     tools_schema_path: str | Path,
@@ -1091,33 +1127,69 @@ def generate_corpus(
     dedup_mode: str = "char",
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Generate a balanced, deduplicated JSONL corpus for any `tools_schema.json`."""
+    """Generate a balanced, deduplicated JSONL corpus for any `tools_schema.json`.
+
+    Supports single (`es`) or multi-language (`es,en,pt`) generation by splitting
+    per-category budgets evenly across all selected languages.
+    """
     rng = random.Random(int(seed))
+    langs = _parse_languages(language)
+    lang_str = ",".join(langs)
     _tp("pasos=cargar_schema,generar_tools,generar_missing,generar_escalate,generar_prosa,deduplicar,escribir")
 
     # Stage 1: Load schema
-    _tp(f'fase=cargar_schema detalle="Loading {Path(tools_schema_path).name}"')
+    _tp(f'fase=cargar_schema detalle="Loading {Path(tools_schema_path).name} (langs={lang_str})"')
     tools = load_tools_schema(tools_schema_path)
-    _tp(f'hecho=1 total=1 unidad=archivos detalle="{len(tools)} tools loaded"')
-    _tp(f'resultado="ok cargar_schema: {len(tools)} tools"')
+    _tp(f'hecho=1 total=1 unidad=archivos detalle="{len(tools)} tools loaded ({lang_str})"')
+    _tp(f'resultado="ok cargar_schema: {len(tools)} tools ({lang_str})"')
 
-    # Stages 2..5: Generate categories
+    pt_splits = _split_count(per_tool, len(langs))
+    mp_splits = _split_count(missing_per_tool, len(langs))
+    esc_splits = _split_count(escalate_count, len(langs))
+    pr_splits = _split_count(prose_count, len(langs))
+
+    tool_rows: list[dict[str, Any]] = []
+    missing_rows: list[dict[str, Any]] = []
+    escalate_rows: list[dict[str, Any]] = []
+    prose_rows: list[dict[str, Any]] = []
+
+    # Stages 2..5: Generate categories across all selected languages
     if offline_template:
-        _tp(f'fase=generar_tools detalle="Synthesizing {len(tools) * per_tool} exact tool examples (offline)"')
-        tool_rows = _generate_tool_examples_offline(tools, per_tool, language, rng)
-        _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples"')
+        _tp(f'fase=generar_tools detalle="Synthesizing {len(tools) * per_tool} exact tool examples ({lang_str})"')
+        for lcode, n_pt in zip(langs, pt_splits):
+            if n_pt > 0:
+                rows = _generate_tool_examples_offline(tools, n_pt, lcode, rng)
+                for r in rows:
+                    r["language"] = lcode
+                tool_rows.extend(rows)
+        _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples ({lang_str})"')
 
-        _tp(f'fase=generar_missing detalle="Synthesizing missing-param examples ({missing_param_fn})"')
-        missing_rows = _generate_missing_examples_offline(tools, missing_per_tool, missing_param_fn, language, rng)
-        _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples"')
+        _tp(f'fase=generar_missing detalle="Synthesizing missing-param examples ({missing_param_fn}, {lang_str})"')
+        for lcode, n_mp in zip(langs, mp_splits):
+            if n_mp > 0:
+                rows = _generate_missing_examples_offline(tools, n_mp, missing_param_fn, lcode, rng)
+                for r in rows:
+                    r["language"] = lcode
+                missing_rows.extend(rows)
+        _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples ({lang_str})"')
 
-        _tp(f'fase=generar_escalate detalle="Synthesizing {escalate_count} escalation examples ({escalate_fn})"')
-        escalate_rows = _generate_escalate_examples_offline(tools, escalate_count, escalate_fn, language, rng)
-        _tp(f'resultado="ok generar_escalate: {len(escalate_rows)} examples"')
+        _tp(f'fase=generar_escalate detalle="Synthesizing {escalate_count} escalation examples ({escalate_fn}, {lang_str})"')
+        for lcode, n_esc in zip(langs, esc_splits):
+            if n_esc > 0:
+                rows = _generate_escalate_examples_offline(tools, n_esc, escalate_fn, lcode, rng)
+                for r in rows:
+                    r["language"] = lcode
+                escalate_rows.extend(rows)
+        _tp(f'resultado="ok generar_escalate: {len(escalate_rows)} examples ({lang_str})"')
 
-        _tp(f'fase=generar_prosa detalle="Synthesizing {prose_count} prose negative examples"')
-        prose_rows = _generate_prose_examples_offline(tools, prose_count, language, rng)
-        _tp(f'resultado="ok generar_prosa: {len(prose_rows)} examples"')
+        _tp(f'fase=generar_prosa detalle="Synthesizing {prose_count} prose negative examples ({lang_str})"')
+        for lcode, n_pr in zip(langs, pr_splits):
+            if n_pr > 0:
+                rows = _generate_prose_examples_offline(tools, n_pr, lcode, rng)
+                for r in rows:
+                    r["language"] = lcode
+                prose_rows.extend(rows)
+        _tp(f'resultado="ok generar_prosa: {len(prose_rows)} examples ({lang_str})"')
     else:
         resolved_key = api_key or os.environ.get("OPENAI_API_KEY", "")
         is_local = any(h in api_base for h in ("127.0.0.1", "localhost", "0.0.0.0"))
@@ -1125,23 +1197,28 @@ def generate_corpus(
             raise SystemExit(
                 "Missing --api-key (or OPENAI_API_KEY). Pass --offline-template to generate without an API key."
             )
-        tool_rows, missing_rows, escalate_rows, prose_rows = _generate_with_teacher_api(
-            tools=tools,
-            per_tool=per_tool,
-            missing_per_tool=missing_per_tool,
-            escalate_count=escalate_count,
-            prose_count=prose_count,
-            missing_param_fn=missing_param_fn,
-            escalate_fn=escalate_fn,
-            language=language,
-            api_base=api_base,
-            api_key=resolved_key,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
-            retries=retries,
-        )
+        for lcode, n_pt, n_mp, n_esc, n_pr in zip(langs, pt_splits, mp_splits, esc_splits, pr_splits):
+            tr, mr, er, pr = _generate_with_teacher_api(
+                tools=tools,
+                per_tool=n_pt,
+                missing_per_tool=n_mp,
+                escalate_count=n_esc,
+                prose_count=n_pr,
+                missing_param_fn=missing_param_fn,
+                escalate_fn=escalate_fn,
+                language=lcode,
+                api_base=api_base,
+                api_key=resolved_key,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                retries=retries,
+            )
+            for grp, dest in ((tr, tool_rows), (mr, missing_rows), (er, escalate_rows), (pr, prose_rows)):
+                for r in grp:
+                    r["language"] = lcode
+                dest.extend(grp)
 
     combined = tool_rows + missing_rows + escalate_rows + prose_rows
 
@@ -1172,7 +1249,7 @@ def generate_corpus(
         eff_ratio = eval_ratio if eval_ratio > 0.0 else 0.2
         buckets: dict[str, list[dict[str, Any]]] = {}
         for r in kept:
-            key = f"{r.get('category', 'other')}::{r.get('tool', r.get('branch', ''))}"
+            key = f"{r.get('category', 'other')}::{r.get('tool', r.get('branch', ''))}::{r.get('language', '')}"
             buckets.setdefault(key, []).append(r)
         train_out_rows = []
         for bkey in sorted(buckets.keys()):
@@ -1241,7 +1318,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--output", required=True, help="Output JSONL file path (e.g. train.jsonl).")
     ap.add_argument("--eval-out", default=None, help="Optional disjoint stratified eval JSONL file path.")
     ap.add_argument("--eval-ratio", type=float, default=0.2, help="Eval split fraction when --eval-out is set (default: 0.2).")
-    ap.add_argument("--language", default="en", help="Language code: es, en, pt, etc. (default: en).")
+    ap.add_argument("--language", default="en", help="Language code(s), comma-separated: es, en, pt, es,en,pt (default: en).")
     ap.add_argument(
         "--offline-template",
         action="store_true",
