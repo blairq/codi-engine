@@ -1469,35 +1469,30 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             if state == "syntax":
                 if "<function=" in buf:
                     rem = buf.split("<function=", 1)[-1]
+                    # BPE-merge symmetry invariant: the token completing `<function=` is ALWAYS
+                    # the first branching token (whether `=` or `=f` / `=get`), so it MUST get
+                    # full fn weight (4.0) and enter dec_idx identically for every tool!
+                    weights[ti] = 4.0
+                    dec_idx.append(ti)
+                    dec_w.append(4.0)
                     if ">" in rem:
                         cur_fn_str = rem.split(">", 1)[0].strip()
-                        if cur_fn_str:
-                            weights[ti] = 4.0
-                            dec_idx.append(ti)
-                            dec_w.append(4.0)
                         state = "syntax"
                         buf = ""
                     else:
                         cur_fn_str = rem
-                        if rem.strip():
-                            weights[ti] = 4.0
-                            dec_idx.append(ti)
-                            dec_w.append(4.0)
                         state = "fn"
                         buf = rem
                 elif "<parameter=" in buf:
                     rem = buf.split("<parameter=", 1)[-1]
+                    weights[ti] = 2.0
                     if ">" in rem:
                         cur_pk_str = rem.split(">", 1)[0].strip()
-                        if cur_pk_str:
-                            weights[ti] = 2.0
                         cur_val_w = 0.50 if (cur_fn_str.strip(), cur_pk_str) in open_prose_slots else 4.0
                         state = "pval"
                         buf = ""
                     else:
                         cur_pk_str = rem
-                        if rem.strip():
-                            weights[ti] = 2.0
                         state = "pname"
                         buf = rem
             elif state == "fn":
@@ -1621,37 +1616,25 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             if state == "syntax":
                 if "<function=" in buf:
                     rem = buf.split("<function=", 1)[-1]
-                    cur_fn = []
+                    cur_fn = [ti]
                     if ">" in rem:
-                        pre_gt = rem.split(">", 1)[0]
-                        if pre_gt.strip():
-                            cur_fn.append(ti)
-                        if cur_fn:
-                            fn_slots.append(cur_fn)
+                        fn_slots.append(cur_fn)
                         cur_fn = []
                         state = "syntax"
                         buf = ""
                     else:
-                        if rem.strip():
-                            cur_fn.append(ti)
                         state = "fn"
                         buf = rem
                 elif "<parameter=" in buf:
                     rem = buf.split("<parameter=", 1)[-1]
-                    cur_pkey = []
+                    cur_pkey = [ti]
                     if ">" in rem:
-                        pre_gt = rem.split(">", 1)[0]
-                        if pre_gt.strip():
-                            cur_pkey.append(ti)
-                        if cur_pkey:
-                            pkey_slots.append(cur_pkey)
+                        pkey_slots.append(cur_pkey)
                         cur_pkey = []
                         cur_pval = []
                         state = "pval"
                         buf = ""
                     else:
-                        if rem.strip():
-                            cur_pkey.append(ti)
                         state = "pname"
                         buf = rem
             elif state == "fn":

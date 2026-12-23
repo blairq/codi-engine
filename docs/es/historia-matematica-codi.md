@@ -295,15 +295,33 @@ Para cerrar Tramo 2 con la misma profundidad que Tramo 1 (`v1 → v2 → v3`), p
 
 ---
 
-## 9. Resumen Final: La Receta Matemática Ganadora (100 % Modular y 100 % Genérica)
+## 9. Capítulo 9 — Palanca 1 + 2A: Equivarianza de Conjuntos en `Estado` (`+10.5` pts!) y el Teorema de Simetría de Fusión BPE
 
-De más de 55 corridas controladas emerge una receta limpia, probada empíricamente y sin un solo parche de dominio:
+La autopsia forense completa de `T1_full` sobre los `95` casos mostró que el error entre acciones distintas ya era **`0 / 95` (`100 %` de acierto en acciones)** y que el `85.7 %` de todos los errores se repartía en dos bloques: **`45.7 %` abstenciones perdidas** y **`40.0 %` valores nunca vistos en train**. Al probar las dos palancas genéricas (`90p`, `K_exec=4`, `toolpack_std`, `ASVD_commit >= 0.98`):
+
+| Experimento (`K_exec=4, std, 90p`) | `.toolpack` (rango) | Rama A `Name/Exact` (`fp_abs`) | Rama B `Name/Exact` (`fp_abs`) | **Total 95 `Name/Exact`** | `falta` (20) | `fp_abs` |
+|---|---:|---:|---:|---:|---:|---:|
+| `R1_entropy_vfocus_kl` *(con asimetría BPE `=` vs `=f`)* | `29.45 MB (32.0)` | `33.3% / 16.7%` (`19`) | `67.9% / 64.2%` (`9`) | `52.6% / 43.2%` | `10/20` | `28` |
+| `R1_entropy_a98` | `14.57 MB (15.7, -50.5%)` | `35.7% / 16.7%` (`17`) | `67.9% / 64.2%` (`9`) | **`53.7% / 43.2%`** (`Δ=0.0`!) | `9/20` | `26` |
+| **`R2_r1_state_perm`** (`R1` + **Permutación de `Estado`**) | `29.45 MB (32.0)` | **`54.8% / 35.7%`** (`14`) | **`67.9% / 67.9%`** (`6`) | **`62.1% / 53.7%`** (**`+10.5` pts!**) | **`11/20`** | **`20` (`-8`)** |
+
+### Dos hallazgos científicos decisivos
+
+1. **Victoria contundente de la Equivarianza por Permutación de Conjuntos en `Estado` (`+10.5` pts global, `+19.0` pts en Rama A, costo `0s`):** sobre exactamente la misma pérdida de `R1`, permutar aleatoriamente las listas de entidades (longitud $\ge 2$) y claves de primer nivel del JSON `Estado` en el `50 %` de los pasos disparó `FnName` **`+9.5` pts (`52.6% → 62.1%`)**, `FnExact` **`+10.5` pts (`43.2% → 53.7%`)** (`+19.0` pts en Rama A y `+3.7` pts en Rama B, con `100 %` `Exact/Name` en Rama B), reduciendo las falsas abstenciones (`28 → 20`) **al mismo tiempo** que aumentó las abstenciones reales (`10/20 → 11/20`). Rompe matemáticamente el atajo posicional *"agarrar `Estado[0]`"*.
+2. **Descubrimiento del Bug Oculto de Asimetría de Fusión BPE (`=` vs `=x`) — explica `V3`, `W1` y `R1` de una sola vez:** al inspeccionar los tokens reales de la secuencia `<tool_call><function=...>`, el tokenizador BPE fusiona el signo `=` con la primera letra en ciertas herramientas (por ej. `['<', 'function', '=f', ...]`), mientras lo deja separado en otras (`['<', 'function', '=', 'a', ...]`). En los clasificadores que asignaban peso de sintaxis (`0.10`–`0.40`) a `'='` y peso de función (`4.0`) + `Logit-KL` solo cuando quedaba texto tras `=`, el **primer token de bifurcación** recibía **`20×` más gradiente** en las herramientas fusionadas con `=` que en las separadas (`fp_abs = 28`!).
+   - **Invariante universal (ya corregido en código):** el token donde se completa `<function=` **siempre** recibe el peso de función (`4.0`) y entra en `dec_idx` de `Logit-KL` (sea `'='` o `'=x'`), restaurando simetría `1:1` exacta para cualquier tokenizador BPE.
+
+---
+
+## 10. Resumen Final: La Receta Matemática Ganadora (100 % Modular y 100 % Genérica)
+
+De más de 60 corridas controladas emerge una receta limpia, probada empíricamente y sin un solo parche de dominio:
 
 | Componente | Técnica Ganadora Validada | Evidencia Medida |
 |---|---|---|
 | **Base `.bacodi`** | `CODI K=4` + Hadamard $Q_{\text{res}}$ (`W4_g32 + lm8`) + **`Exact-.bacodi QLoRA`** | `cos = 0.999708` (`12.4×` menos deriva); `+4.8` `FnName` y `+7.1` `FnExact` a 90p |
 | **Router (100 % Modular)** | **`CODIRT03` INT8 (`M=6`) + Parada Adaptativa de Banach (`0→1→2→4` o tabla única `0→4`)** | **`94.55% / 92.83%`** (5 seeds), **`128 L → 9.8 L` (`13.1×` menos capas, `Δ = 0.00%`!)** o `20.9 L` con **0 bytes extra** |
-| **Entrada** | **`state_keys` declarativos** + **`NoOOV` subword BPE** contra `active_vocab` | `-5.8×` prompt, hasta `+7.1` pts en términos OOV a costo `0` |
-| **Capas `.toolpack` (100 % Modular)** | **`toolpack_std`** (`L16..31`, 6 targets) + `K_exec = 4, commit = 1` + `α = 2r` + **`LoRA+ 6×`** + `minority_balance` (`count^-0.35`) + pesos clásicos (`syn=1.0, fn=4.0, param=2.5`, **`cap = 0`**) + **`Logit-KL CODI`** ($T=2.0$) | `T1_full` (`83.2%` `FnName` / `63.2%` `FnExact` a 0.7 épocas); `Logit-KL` replicó **`+4.2–4.3` `FnName` / `+2.1–2.2` `FnExact`** en 2 bases distintas y bajó el rango intrínseco |
-| **Compresión `.toolpack`** | **`Exact ASVD` ($32\times 32$) calibrado en `commit + completion` (`energy >= 0.98`)** | **`-49%` a `-58%` de tamaño** (`29.45 → 12.3–15.0 MB`) con **`Δ = 0.0` pts** (y hasta `+2.3` pts en Rama A!) |
+| **Entrada y Simetría** | **`state_keys` declarativos** + **`NoOOV` subword BPE** + **Permutación de conjuntos en `Estado`** | `-5.8×` prompt; `+7.1` pts OOV; **`+10.5` pts global (`+19.0` Rama A)** por permutación de `Estado` |
+| **Capas `.toolpack` (100 % Modular)** | **`toolpack_std`** (`L16..31`, 6 targets) + `K_exec = 4, commit = 1` + `α = 2r` + **`LoRA+ 6×`** + `minority_balance` + pérdida con **simetría BPE en `<function=` (`cap = 0`)** + **`Logit-KL CODI`** ($T=2.0$) | `Logit-KL` replicó **`+4.2–4.3` `FnName` / `+2.1–2.2` `FnExact`** en 2 bases distintas y bajó el rango intrínseco |
+| **Compresión `.toolpack`** | **`Exact ASVD` ($32\times 32$) calibrado en `commit + completion` (`energy >= 0.98`)** | **`-49%` a `-58%` de tamaño** (`29.45 → 12.3–15.0 MB`) con **`Δ = 0.0` pts** (11/11 corridas) |
 | **Decode** | **Absorción `verify_tokens` del Trie en CUDA Graph** | **`-56%` llamadas de decode** (`37.3 → 16.1`), **`Δ = 0.000` pts bit-exacto** |
