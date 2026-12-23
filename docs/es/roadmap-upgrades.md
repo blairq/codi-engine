@@ -112,21 +112,32 @@ En vez de mantener dos APIs o túneles de terceros (`ngrok` / `cloudflared`), **
 
 ---
 
-## 6. Próxima Ola de Optimizaciones (Pendientes — Descubiertas en Benchmark de 100+ Tools)
+## 6. Próxima Ola de Optimizaciones (Ola 2 — Benchmark de 109 Tools / 10 Ramas + Prosa)
 
-Hallazgos concretos detectados al escalar a **100+ herramientas (10 ramas + prosa, ~10k ejemplos)** en 2× RTX 3090:
+Hallazgos concretos detectados y validados al escalar a **109 herramientas (10 ramas + prosa, ~10k ejemplos)** en 2× RTX 3090:
 
-| # | Mejora Pendiente | Componente | Impacto Esperado | Prioridad |
+| # | Mejora | Componente | Impacto Medido / Esperado | Estado |
 |---|---|---|---|---|
-| **9** | **`state_keys` declarativos por rama en `tree_spec.json`** | `state_filter.py`, `codi_server`, `codi-studio` | Recorta el prefill del `.toolpack` **`8×–10×`** (`~940 → ~100` tokens) y acelera el entrenamiento de cada rama de ~30 min a ~4 min | **P0** |
-| **10** | **Proyecciones supervisadas (MLP-distilled / pairwise) para `CODIRT02` GBDT** | `train_mlp_router_tree.py` | Sube `CODIRT02` (`~120–150 KB`, `42×` menor que el MLP) para igualar o superar el techo del MLP FP32 en 10+ ramas | **P0** |
-| **11** | **Paralelismo Multi-GPU nativo (`--devices 0,1,...`)** | `codi_train.py train-tree`, `train_mlp_router_tree.py`, `codi-studio` | Escala linealmente la extracción de latentes y el entrenamiento de ramas en máquinas con 2+ GPUs (`2×` más rápido out-of-the-box) | **P1** |
-| **12** | **Auto-selección de Fisher-LDA según régimen ($N$ vs $D$ y `--clean-intent`)** | `train_mlp_router_tree.py` | Desactiva o atenúa automáticamente Fisher-LDA cuando `--clean-intent` ya eliminó el ruido de estado o cuando $N < D$ | **P1** |
-| **13** | **Backward conjunto sin `retain_graph=True` en `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Acumula el grafo de latentes por micro-batch y hace un único `backward()`, ahorrando ~20% de VRAM y tiempo de GPU | **P1** |
-| **14** | **Ponderación automática de clases minoritarias / aclaración + estado multi-turno** | `train_toolpack.py`, `state_filter.py` | Balancea automáticamente tools minoritarias (p. ej. solicitudes de dato faltante) desde la ronda 1 y soporta historial multi-turno con bloques de estado | **P2** |
-| **15** | **Ruteo adaptativo `max_k=2` por margen (`p1 - p2 < 0.25`)** | `toolpack.hpp`, `scheduler.py` | Cuando el router duda entre 2 ramas hermanas, activa ambos `.toolpack` con Trie unido para rescatar fallos de borde en ruteo | **P0** |
-| **16** | **Ratio LoRA `alpha = 2 × r` + chequeo de entropía en valores de parámetro (Trie)** | `train_toolpack.py`, `codi_runtime` | Maximiza `FnExact` en 4B (`arXiv:2606.08051`, 91.67% Exact Match en Qwen 3.5 4B) y evita alucinación forzada por el Trie cuando falta un dato | **P1** |
-| **17** | **Destilación CODI multi-paso completa ($K = 4\text{--}6$ en el base + `commit_steps = 2..3`)** | `codi_train.py train`, `prepare-base`, `train_toolpack.py` | Hoy se usa CODI minimalista (`codi_k=1` congelado + `commit_steps=1` con LoRA) sin destilación previa de CoT largo; destilar CoT multi-paso en el `.bacodi` base ($K=4\text{--}6$) y probar `commit_steps=2..3` por rama habilita razonamiento latente profundo sin `<think>` | **P0** |
+| **9** | **`state_keys` declarativos por rama en `tree_spec.json`** | `state_filter.py`, `codi_server`, `codi-studio` | Recortó el prompt **`5.82×`** y bajó la latencia total en vivo **`3.87×`** (`1,393 ms → 360 ms`) subiendo `FnExact` `+5.2` pts (`56.4% → 61.6%`) | **✅ Implementado** |
+| **10** | **Proyecciones supervisadas + destilación soft-logits MLP → `CODIRT02` GBDT** | `train_mlp_router_tree.py` | Subió `CODIRT02` (`132.2 KB`, `38.8×` menor que el MLP de `5.1 MB`) de `79.76% → 81.30%` en 1,171 casos de eval | **✅ Implementado** |
+| **11** | **Paralelismo Multi-GPU nativo (`--devices 0,1,...`)** | `codi_train.py train-tree`, `train_mlp_router_tree.py`, `codi-studio` | Escala linealmente la extracción de latentes y el entrenamiento de ramas en máquinas con 2+ GPUs (`2×` más rápido out-of-the-box) | **Pendiente (P1)** |
+| **12** | **Auto-selección de Fisher-LDA según régimen ($N$ vs $D$ y `--clean-intent`)** | `train_mlp_router_tree.py` | Desactiva automáticamente Fisher-LDA cuando `--clean-intent` está activo o $N < 1.2 D$ (evita inversión espectral por *whitening*) | **✅ Implementado** |
+| **13** | **Backward conjunto sin `retain_graph=True` en `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Acumula el grafo de latentes por micro-batch y hace un único `backward()`, ahorrando ~20% de VRAM y tiempo de GPU | **Pendiente (P1)** |
+| **14** | **Ponderación automática de clases minoritarias / aclaración desde ronda 1** | `train_toolpack.py`, `state_filter.py` | Balanceo inverso `count^(-0.35)` desde paso 1 + soporte `Estado: [{...}]`; subió aclaración/dato faltante de `0% → 48.5%` | **✅ Implementado** |
+| **15** | **Ruteo adaptativo `max_k=2` por margen (`--route-margin 0.25`)** | `scheduler.py`, `codi_server` | Activa 2 `.toolpack` solo cuando `p1 - p2 < margin` (`+2.7%` recall de ruteo en 1,171 casos) | **✅ Implementado** |
+| **16** | **Ratio LoRA `alpha = 2 × r` + chequeo de entropía bajo Trie** | `train_toolpack.py`, `codi_runtime` | `alpha = 2r` (`arXiv:2606.08051`) verificado en `v4` (`91.1%` `FnName` y `80.2%` `FnExact` condicional al buen ruteo); chequeo de entropía en Trie pendiente | **🟡 Parcial (P1)** |
+| **17** | **Destilación CODI multi-paso completa ($K = 4\text{--}6$ en el base + `commit_steps = 2..3`)** | `codi_train.py train`, `prepare-base`, `train_toolpack.py` | Destilar CoT largo a $K=4\text{--}6$ pasos latentes en el `.bacodi` base y probar `commit_steps=2..3` por rama para superar el techo actual de ruteo (~80% con `codi_k=1`) | **Pendiente (P0)** |
+
+### Evolución Medida en Benchmark de 109 Herramientas (290 Casos Reales W4, RTX 3090)
+
+| Métrica | Baseline (`v2`) | Ola 1 (`v3`: Boost `3×` + CDNV + Clean-Intent) | Ola 2 (`v4`: + `state_keys` + `alpha=2r` + Minority + Margin `0.25`) | Ganancia Total |
+|---|---:|---:|---:|---:|
+| **Route accuracy** | `75.2%` | `79.3%` | **`79.7%`** | **`+4.5` pts** |
+| **`FnName` global (condicional al ruteo)** | `44.4%` | `66.0%` | **`70.0%` (`91.1%` cond.)** | **`+25.6` pts** |
+| **`FnExact` global (condicional al ruteo)** | `36.0%` | `56.4%` | **`61.6%` (`80.2%` cond.)** | **`+25.6` pts** |
+| **Aclaración / dato faltante** | `0.0%` | `39.4%` | **`48.5%`** | **`+48.5` pts** |
+| **Route TTFT** | `1,227.1 ms` | `47.9 ms` | **`47.2 ms`** | **`26.0×` más rápido** |
+| **Latencia total end-to-end** | `1,392.9 ms` | `1,276.6 ms` | **`360.1 ms`** | **`3.87×` más rápido** |
 
 ### Notas de Literatura (arXiv) Aplicables a Cada Mejora
 - **#9 Poda de Contexto (TSCG, DTOC, SWE-Pruner / LaMR):** podar tokens sueltos rompe JSON y parámetros en modelos 4B; funciona la **compilación determinista preservando estructura** (`state_keys` declarativos por rama) más filtrado de listas largas dentro del JSON conservando los ítems mencionados en la intención.

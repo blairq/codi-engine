@@ -112,21 +112,32 @@ Instead of maintaining a separate remote worker API or third-party tunnels (`ngr
 
 ---
 
-## 6. Next Wave of Optimizations (Pending — Discovered in 100+ Tools Benchmark)
+## 6. Next Wave of Optimizations (Wave 2 — 109-Tool / 10-Branch + Prose Benchmark)
 
-Concrete engineering opportunities surfaced while scaling to **100+ tools (10 branches + prose, ~10k examples)** on 2× RTX 3090:
+Concrete engineering improvements discovered and validated while scaling to **109 tools (10 branches + prose, ~10k examples)** on 2× RTX 3090:
 
-| # | Pending Upgrade | Target Component | Expected Impact | Priority |
+| # | Upgrade | Target Component | Measured / Expected Impact | Status |
 |---|---|---|---|---|
-| **9** | **Declarative per-branch `state_keys` in `tree_spec.json`** | `state_filter.py`, `codi_server`, `codi-studio` | Cuts `.toolpack` prefill by **`8×–10×`** (`~940 → ~100` tokens) and speeds up per-branch LoRA training from ~30 min to ~4 min | **P0** |
-| **10** | **Supervised (MLP-distilled / pairwise) projections for `CODIRT02` GBDT** | `train_mlp_router_tree.py` | Lifts compact `CODIRT02` (`~120–150 KB`, `42×` smaller than MLP) to match or beat FP32 MLP accuracy on 10+ branches | **P0** |
-| **11** | **Native Multi-GPU parallelism (`--devices 0,1,...`)** | `codi_train.py train-tree`, `train_mlp_router_tree.py`, `codi-studio` | Linearly scales latent extraction and branch training across 2+ GPUs out of the box (`2×` speedup) | **P1** |
-| **12** | **Regime-aware Fisher-LDA auto-gating ($N$ vs $D$ & `--clean-intent`)** | `train_mlp_router_tree.py` | Automatically disables or shrinks Fisher-LDA when `--clean-intent` already removed state noise or when $N < D$ | **P1** |
-| **13** | **Joint backward without `retain_graph=True` for `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Accumulates latent representations per micro-batch for a single joint backward pass, saving ~20% VRAM and training time | **P1** |
-| **14** | **Automatic minority/clarification tool weighting + multi-turn state slicing** | `train_toolpack.py`, `state_filter.py` | Balances rare clarification/fallback tools from round 1 and handles multi-turn conversation histories carrying state blocks | **P2** |
-| **15** | **Margin-adaptive `max_k=2` routing (`p1 - p2 < 0.25`)** | `toolpack.hpp`, `scheduler.py` | When the router is uncertain between two sibling branches, activates both `.toolpack`s with their merged Trie to recover borderline routing misses | **P0** |
-| **16** | **LoRA `alpha = 2 × r` ratio + parameter-value entropy check under Trie** | `train_toolpack.py`, `codi_runtime` | Boosts `FnExact` on 4B models (`arXiv:2606.08051`, 91.67% Exact Match on Qwen 3.5 4B) and prevents Trie-forced hallucination on missing parameters | **P1** |
-| **17** | **Full multi-step CODI CoT distillation ($K = 4\text{--}6$ base + `commit_steps = 2..3`)** | `codi_train.py train`, `prepare-base`, `train_toolpack.py` | Currently uses minimalist CODI (`codi_k=1` frozen + `commit_steps=1` LoRA) without prior long-CoT distillation; distilling multi-step CoT into the base `.bacodi` ($K=4\text{--}6$) and testing `commit_steps=2..3` per branch unlocks deep silent latent reasoning without `<think>` | **P0** |
+| **9** | **Declarative per-branch `state_keys` in `tree_spec.json`** | `state_filter.py`, `codi_server`, `codi-studio` | Cut prompt size **`5.82×`**, sped up live end-to-end latency **`3.87×`** (`1,393 ms → 360 ms`), and lifted `FnExact` `+5.2` pts (`56.4% → 61.6%`) | **✅ Implemented** |
+| **10** | **Supervised projections + soft-logit MLP → `CODIRT02` GBDT distillation** | `train_mlp_router_tree.py` | Lifted `CODIRT02` (`132.2 KB`, `38.8×` smaller than `5.1 MB` MLP) from `79.76% → 81.30%` on 1,171 eval cases | **✅ Implemented** |
+| **11** | **Native Multi-GPU parallelism (`--devices 0,1,...`)** | `codi_train.py train-tree`, `train_mlp_router_tree.py`, `codi-studio` | Linearly scales latent extraction and branch training across 2+ GPUs out of the box (`2×` speedup) | **Pending (P1)** |
+| **12** | **Regime-aware Fisher-LDA auto-gating ($N$ vs $D$ & `--clean-intent`)** | `train_mlp_router_tree.py` | Automatically disables Fisher-LDA when `--clean-intent` is active or $N < 1.2 D$ (avoids whitening spectral inversion) | **✅ Implemented** |
+| **13** | **Joint backward without `retain_graph=True` for `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Accumulates latent representations per micro-batch for a single joint backward pass, saving ~20% VRAM and training time | **Pending (P1)** |
+| **14** | **Automatic round-1 minority/clarification tool weighting** | `train_toolpack.py`, `state_filter.py` | Inverse-frequency `count^(-0.35)` balancing from step 1 + `Estado: [{...}]` support; lifted clarification/missing-data tool from `0% → 48.5%` | **✅ Implemented** |
+| **15** | **Margin-adaptive `max_k=2` routing (`--route-margin 0.25`)** | `scheduler.py`, `codi_server` | Activates 2 `.toolpack`s only when `p1 - p2 < margin` (`+2.7%` routing recall on 1,171 eval cases) | **✅ Implemented** |
+| **16** | **LoRA `alpha = 2 × r` ratio + parameter-value entropy check under Trie** | `train_toolpack.py`, `codi_runtime` | `alpha = 2r` (`arXiv:2606.08051`) verified in `v4` (`91.1%` `FnName` and `80.2%` `FnExact` conditioned on correct route); Trie entropy check pending | **🟡 Partial (P1)** |
+| **17** | **Full multi-step CODI CoT distillation ($K = 4\text{--}6$ base + `commit_steps = 2..3`)** | `codi_train.py train`, `prepare-base`, `train_toolpack.py` | Distill multi-step CoT into the base `.bacodi` ($K=4\text{--}6$) and test `commit_steps=2..3` per branch to break the ~80% routing ceiling of `codi_k=1` | **Pending (P0)** |
+
+### Measured Progression on 109-Tool Benchmark (290 Live W4 Cases, RTX 3090)
+
+| Metric | Baseline (`v2`) | Wave 1 (`v3`: Boost `3×` + CDNV + Clean-Intent) | Wave 2 (`v4`: + `state_keys` + `alpha=2r` + Minority + Margin `0.25`) | Total Gain |
+|---|---:|---:|---:|---:|
+| **Route accuracy** | `75.2%` | `79.3%` | **`79.7%`** | **`+4.5` pts** |
+| **Global `FnName` (conditional on route)** | `44.4%` | `66.0%` | **`70.0%` (`91.1%` cond.)** | **`+25.6` pts** |
+| **Global `FnExact` (conditional on route)** | `36.0%` | `56.4%` | **`61.6%` (`80.2%` cond.)** | **`+25.6` pts** |
+| **Clarification / missing-data tool** | `0.0%` | `39.4%` | **`48.5%`** | **`+48.5` pts** |
+| **Route TTFT** | `1,227.1 ms` | `47.9 ms` | **`47.2 ms`** | **`26.0×` faster** |
+| **Total end-to-end latency** | `1,392.9 ms` | `1,276.6 ms` | **`360.1 ms`** | **`3.87×` faster** |
 
 ### Applicable Literature Notes (arXiv)
 - **#9 Structure-Preserving Context Pruning (TSCG, DTOC, SWE-Pruner / LaMR):** token-dropping compressors break JSON and parameter fidelity in 4B models; use **deterministic schema-preserving slicing** (declarative per-branch `state_keys`) plus entity-aware filtering of long JSON arrays.
