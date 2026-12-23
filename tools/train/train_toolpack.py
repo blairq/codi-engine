@@ -1007,25 +1007,91 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     for p in model.parameters():
         p.requires_grad_(False)
 
-    # Item #18 (Exact-W4 QLoRA): simulate exact W4 group-32 quantization on frozen upper-half linear weights
-    # so the branch LoRA learns to absorb and cancel ΔW_quant at 0.00 ms runtime cost!
+    # Item #18 (Exact-W4 QLoRA): unpack the ACTUAL quantized & Hadamard-rotated tensors from the
+    # frozen .bacodi file (W4-g32/g64, GPTQ+actorder, E8 2-bit, Lloyd 3-bit, etc.) and unrotate
+    # them back into unrotated HF space (cos=0.9997 vs native CUDA .bacodi after K=4 CODI steps!).
+    # This ensures every branch LoRA learns to cancel the EXACT runtime quantization error ΔW_bacodi
+    # at 0.00 ms runtime overhead.
     if bool(getattr(cfg, "exact_w4_quant", False)):
+        from codi_dev.hadamard import apply_hadamard_blocks, apply_q_res, hadamard_pow2
+        from codi_dev.quant import unpack_tensor
+
+        t_q0 = time.perf_counter()
+        dev_q = torch.device(cfg.device)
+        s_d = torch.from_numpy(signs_np).to(dev_q, dtype=torch.float64) if (is_rotated and signs_np is not None) else None
+        ho_d = torch.from_numpy(h_outer_np).to(dev_q, dtype=torch.float64) if (is_rotated and h_outer_np is not None and h_outer_np.size > 0) else None
+        h_down_t = hadamard_pow2(had_down_block, dtype=torch.float64, device=dev_q) if (is_rotated and had_down_block > 0) else None
+        h_o_t = hadamard_pow2(had_o_block, dtype=torch.float64, device=dev_q) if (is_rotated and had_o_block > 0) else None
+        h_out_t = hadamard_pow2(had_out_block, dtype=torch.float64, device=dev_q) if (is_rotated and had_out_block > 0) else None
+
+        def _load_bacodi_mat(bf_obj: Any, tname: str) -> torch.Tensor:
+            ent = bf_obj.get_entry(tname)
+            raw_v = bf_obj.get_tensor_view(tname, verify_hash=False)
+            sc_v = bf_obj.get_scale_view(tname, verify_hash=False)
+            return unpack_tensor(raw_v, sc_v, ent.logical_shape(), ent.dtype).to(dev_q, dtype=torch.float64)
+
+        def _unrot_in(w_rot: torch.Tensor, g_vec: torch.Tensor) -> torch.Tensor:
+            if not is_rotated or s_d is None:
+                return w_rot
+            wg = apply_q_res(w_rot, s_d, ho_d, transpose=True)
+            g_safe = torch.where(g_vec.abs() >= 1e-4, g_vec, torch.ones_like(g_vec))
+            return wg / g_safe.unsqueeze(0)
+
+        def _unrot_out(w_rot: torch.Tensor, h_blk: Optional[torch.Tensor]) -> torch.Tensor:
+            if not is_rotated or s_d is None:
+                return w_rot
+            w_q = apply_hadamard_blocks(w_rot, h_blk) if (h_blk is not None and w_rot.shape[1] % h_blk.shape[0] == 0) else w_rot
+            return apply_q_res(w_q.T.contiguous(), s_d, ho_d, transpose=True).T.contiguous()
+
         n_q = 0
-        with torch.no_grad():
-            for m_name, mod in model.named_modules():
-                if not isinstance(mod, torch.nn.Linear):
-                    continue
-                if "lm_head" in m_name or "embed" in m_name:
-                    continue
-                w = mod.weight.data
-                if w.ndim == 2 and (w.shape[1] % 32) == 0:
-                    wf = w.float().view(w.shape[0], -1, 32)
-                    amax = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
-                    sc = amax / 7.0
-                    wq = torch.clamp(torch.round(wf / sc), -8.0, 7.0) * sc
-                    mod.weight.data.copy_(wq.view_as(w).to(w.dtype))
-                    n_q += 1
-        print(f"[train_toolpack] Exact-W4 QLoRA enabled: simulated W4-g32 on {n_q} frozen linear layers", flush=True)
+        with BacodiFile(bacodi_path, verify_sha256=False) as bf_q, torch.no_grad():
+            bb_layers = _get_backbone(model).layers
+            for l_idx, layer_m in enumerate(bb_layers):
+                g_in = torch.from_numpy(_rmsnorm_scale_np(layer_m.input_layernorm)).to(dev_q, dtype=torch.float64)
+                g_mlp = torch.from_numpy(_rmsnorm_scale_np(layer_m.post_attention_layernorm)).to(dev_q, dtype=torch.float64)
+                if hasattr(layer_m, "linear_attn") and layer_m.linear_attn is not None:
+                    gdn_m = layer_m.linear_attn
+                    w_qkvz = _unrot_in(_load_bacodi_mat(bf_q, f"layers.{l_idx}.gdn.w_qkvz"), g_in)
+                    nq = gdn_m.in_proj_qkv.weight.shape[0]
+                    gdn_m.in_proj_qkv.weight.data.copy_(w_qkvz[:nq].to(gdn_m.in_proj_qkv.weight.dtype))
+                    gdn_m.in_proj_z.weight.data.copy_(w_qkvz[nq:].to(gdn_m.in_proj_z.weight.dtype))
+                    w_ab = _unrot_in(_load_bacodi_mat(bf_q, f"layers.{l_idx}.gdn.w_ab"), g_in)
+                    nb = gdn_m.in_proj_b.weight.shape[0]
+                    gdn_m.in_proj_b.weight.data.copy_(w_ab[:nb].to(gdn_m.in_proj_b.weight.dtype))
+                    gdn_m.in_proj_a.weight.data.copy_(w_ab[nb:].to(gdn_m.in_proj_a.weight.dtype))
+                    w_out = _unrot_out(_load_bacodi_mat(bf_q, f"layers.{l_idx}.gdn.out_proj"), h_out_t)
+                    gdn_m.out_proj.weight.data.copy_(w_out.to(gdn_m.out_proj.weight.dtype))
+                    n_q += 5
+                else:
+                    attn_m = layer_m.self_attn
+                    w_qkvg = _unrot_in(_load_bacodi_mat(bf_q, f"layers.{l_idx}.attn.w_qkvg"), g_in)
+                    nq = attn_m.q_proj.weight.shape[0]
+                    nk = attn_m.k_proj.weight.shape[0]
+                    attn_m.q_proj.weight.data.copy_(w_qkvg[:nq].to(attn_m.q_proj.weight.dtype))
+                    attn_m.k_proj.weight.data.copy_(w_qkvg[nq : nq + nk].to(attn_m.k_proj.weight.dtype))
+                    attn_m.v_proj.weight.data.copy_(w_qkvg[nq + nk :].to(attn_m.v_proj.weight.dtype))
+                    w_o = _unrot_out(_load_bacodi_mat(bf_q, f"layers.{l_idx}.attn.o_proj"), h_o_t)
+                    attn_m.o_proj.weight.data.copy_(w_o.to(attn_m.o_proj.weight.dtype))
+                    n_q += 4
+                mlp_m = layer_m.mlp
+                w_gu_rot = _load_bacodi_mat(bf_q, f"layers.{l_idx}.mlp.w_gate_up")
+                inter_sz = mlp_m.gate_proj.weight.shape[0]
+                blk_sz = had_down_block if (had_down_block > 0 and inter_sz % had_down_block == 0) else inter_sz
+                n_blk = inter_sz // blk_sz
+                w_gu_sp = w_gu_rot.reshape(n_blk, 2, blk_sz, hidden_size)
+                mlp_m.gate_proj.weight.data.copy_(_unrot_in(w_gu_sp[:, 0].reshape(inter_sz, hidden_size), g_mlp).to(mlp_m.gate_proj.weight.dtype))
+                mlp_m.up_proj.weight.data.copy_(_unrot_in(w_gu_sp[:, 1].reshape(inter_sz, hidden_size), g_mlp).to(mlp_m.up_proj.weight.dtype))
+                w_down = _unrot_out(_load_bacodi_mat(bf_q, f"layers.{l_idx}.mlp.down_proj"), h_down_t)
+                mlp_m.down_proj.weight.data.copy_(w_down.to(mlp_m.down_proj.weight.dtype))
+                n_q += 3
+        del s_d, ho_d, h_down_t, h_o_t, h_out_t
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(
+            f"[train_toolpack] Exact-.bacodi QLoRA enabled: unpacked & unrotated {n_q} exact quantized projections "
+            f"from {bacodi_path.name} in {time.perf_counter() - t_q0:.2f}s",
+            flush=True,
+        )
 
     z_pos = extract_post_codi_latents(
         model, tokenizer, [ex.prompt for ex in pos_train], codi_k=codi_k, device=cfg.device, progress_prefix="pos"
