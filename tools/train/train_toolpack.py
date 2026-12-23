@@ -168,6 +168,10 @@ class ToolpackTrainConfig:
     param_weight: float = 2.5
     per_example_norm: bool = True
     neg_mix_ratio: float = 0.12
+    boost_hard_examples: bool = False
+    hard_boost_weight: float = 3.0
+    hard_boost_fraction: float = 0.30
+    cdnv_loss_weight: float = 0.0
     commit_steps: int = 1
     codi_k_override: Optional[int] = None
     tree_depth: int = 1
@@ -1191,9 +1195,76 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     step = 0
     pool_idx = 0
     rng_shuf = random.Random(cfg.seed)
-    rng_shuf.shuffle(train_pool)
+    # Track per-example weights & losses for round-1 minority balancing (#14) + round-2 Hard-Example Boosting (#3)
+    fn_counts: dict[str, int] = {}
+    ex_fn_tags: list[str] = []
+    for ex_item in train_pool:
+        m_t = re.search(r"<function=([^>\s]+)>", ex_item.completion or "")
+        tag = m_t.group(1) if m_t else ("__prose__" if ex_item.kind == "prose" else "__other__")
+        ex_fn_tags.append(tag)
+        fn_counts[tag] = fn_counts.get(tag, 0) + 1
+    mean_cnt = float(len(train_pool)) / max(1.0, float(len(fn_counts)))
+    raw_init_w = [
+        min(2.0, max(0.75, (mean_cnt / max(1.0, float(fn_counts[tag]))) ** 0.35))
+        for tag in ex_fn_tags
+    ]
+    mean_init_w = sum(raw_init_w) / max(1.0, float(len(raw_init_w)))
+    ex_weights: list[float] = [w / max(mean_init_w, 1e-6) for w in raw_init_w]
+    ex_last_loss: list[float] = [0.0] * len(train_pool)
+    pool_order: list[int] = list(range(len(train_pool)))
+    rng_shuf.shuffle(pool_order)
+    boost_triggered = False
+    boost_step = max(1, total_steps // 2)
+
+    def _differentiable_cdnv_loss(zs: list[torch.Tensor], lbls: list[str]) -> Optional[torch.Tensor]:
+        """Differentiable pairwise directional CDNV loss (F_link) over commit latents."""
+        by_cls: dict[str, list[torch.Tensor]] = {}
+        for z_t, lb in zip(zs, lbls):
+            by_cls.setdefault(lb, []).append(z_t)
+        elig = [c for c, v in by_cls.items() if len(v) >= 2]
+        if len(elig) < 2:
+            return None
+        dim_f = float(zs[0].shape[-1])
+        unit_by_c: dict[str, torch.Tensor] = {}
+        mu_by_c: dict[str, torch.Tensor] = {}
+        for c in elig:
+            mat = torch.stack(by_cls[c], dim=0).float()  # [Nc, D]
+            mat = mat / mat.norm(dim=-1, keepdim=True).clamp_min(1e-6) * math.sqrt(dim_f)
+            unit_by_c[c] = mat
+            mu_by_c[c] = mat.mean(dim=0)
+        pair_losses: list[torch.Tensor] = []
+        for ci in range(len(elig)):
+            ca = elig[ci]
+            xa, mua = unit_by_c[ca], mu_by_c[ca]
+            for cj in range(ci + 1, len(elig)):
+                cb = elig[cj]
+                xb, mub = unit_by_c[cb], mu_by_c[cb]
+                diff = mub - mua
+                d2 = (diff * diff).sum().clamp_min(1e-4)
+                u = diff / d2.sqrt()
+                pa = ((xa - mua) * u).sum(dim=-1)
+                pb = ((xb - mub) * u).sum(dim=-1)
+                va = (pa * pa).mean()
+                vb = (pb * pb).mean()
+                pair_losses.append((va + vb) / (2.0 * d2))
+        return torch.stack(pair_losses).mean() if pair_losses else None
 
     while step < total_steps:
+        if cfg.boost_hard_examples and not boost_triggered and step >= boost_step and len(train_pool) >= 4:
+            boost_triggered = True
+            k_hard = max(1, int(round(len(train_pool) * float(cfg.hard_boost_fraction))))
+            ranked = sorted(range(len(train_pool)), key=lambda idx_e: ex_last_loss[idx_e], reverse=True)
+            hard_set = set(ranked[:k_hard])
+            raw_w = [float(cfg.hard_boost_weight) if i in hard_set else 1.0 for i in range(len(train_pool))]
+            mean_w = sum(raw_w) / float(len(raw_w))
+            ex_weights = [w / max(mean_w, 1e-6) for w in raw_w]
+            thr_loss = ex_last_loss[ranked[min(k_hard - 1, len(ranked) - 1)]]
+            print(
+                f"[train_toolpack] Hard-example boosting activated at step {step}/{total_steps}: "
+                f"{k_hard}/{len(train_pool)} hard examples weighted {cfg.hard_boost_weight:.1f}x (loss >= {thr_loss:.4f})",
+                flush=True,
+            )
+
         # Cosine LR schedule with 5% warmup
         warmup = max(1, int(0.05 * total_steps))
         if step < warmup:
@@ -1206,12 +1277,15 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
 
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
+        batch_z_cdnv: list[torch.Tensor] = []
+        batch_lbl_cdnv: list[str] = []
 
         for _ in range(grad_accum):
-            if pool_idx >= len(train_pool):
-                rng_shuf.shuffle(train_pool)
+            if pool_idx >= len(pool_order):
+                rng_shuf.shuffle(pool_order)
                 pool_idx = 0
-            ex = train_pool[pool_idx]
+            ex_idx = pool_order[pool_idx]
+            ex = train_pool[ex_idx]
             pool_idx += 1
 
             p_ids = tokenizer.encode(ex.prompt, add_special_tokens=False)
@@ -1243,6 +1317,11 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 )
                 pkv_grad = out_c.past_key_values
 
+            if cfg.cdnv_loss_weight > 0.0:
+                batch_z_cdnv.append(z_in.squeeze(0))
+                m_fn = re.search(r"<function=([^>\s]+)>", ex.completion or "")
+                batch_lbl_cdnv.append(m_fn.group(1) if m_fn else ("prose" if ex.kind == "prose" else "other"))
+
             # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
             logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
             if len(c_ids) > 1:
@@ -1264,8 +1343,16 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 loss_ex = (loss_tok * tok_w).sum() / tok_w.sum().clamp_min(1e-6)
             else:
                 loss_ex = (loss_tok * tok_w).sum() / float(max(1, len(c_ids)))
-            (loss_ex / float(grad_accum)).backward()
-            step_loss += float(loss_ex.detach().item()) / float(grad_accum)
+            raw_val = float(loss_ex.detach().item())
+            ex_last_loss[ex_idx] = raw_val
+            weighted_loss = loss_ex * float(ex_weights[ex_idx])
+            (weighted_loss / float(grad_accum)).backward(retain_graph=(cfg.cdnv_loss_weight > 0.0))
+            step_loss += raw_val / float(grad_accum)
+
+        if cfg.cdnv_loss_weight > 0.0 and len(batch_z_cdnv) >= 4:
+            loss_cdnv = _differentiable_cdnv_loss(batch_z_cdnv, batch_lbl_cdnv)
+            if loss_cdnv is not None and loss_cdnv.requires_grad:
+                (float(cfg.cdnv_loss_weight) * loss_cdnv).backward()
 
         if cfg.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(trainable_params, cfg.grad_clip)

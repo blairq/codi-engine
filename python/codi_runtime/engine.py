@@ -892,6 +892,28 @@ class CodiRuntime:
             ]
             L.codi_engine_copy_slot_x_res.restype = ctypes.c_size_t
 
+        if hasattr(L, "codi_engine_copy_slot_x_res_layer"):
+            L.codi_engine_copy_slot_x_res_layer.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+            ]
+            L.codi_engine_copy_slot_x_res_layer.restype = ctypes.c_size_t
+
+        if hasattr(L, "codi_engine_step_codi_mid_route"):
+            L.codi_engine_step_codi_mid_route.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            L.codi_engine_step_codi_mid_route.restype = ctypes.c_int
+
     def _load_prefix_text(self) -> None:
         if not self.model_path:
             return
@@ -1543,7 +1565,22 @@ class CodiRuntime:
             return found
 
     def load_router(self, router_path: str | Path | None) -> None:
-        """Carga (o descarga si router_path es None/'') un router MLP sidecar CODIRT01."""
+        """Carga (o descarga si router_path es None/'') un router sidecar CODIRT01 (MLP) o CODIRT02 (GBDT)."""
+        if not router_path:
+            self._router_route_layer = 0
+            self._router_format = ""
+        else:
+            try:
+                raw_hdr = Path(router_path).read_bytes()[:64]
+                if len(raw_hdr) >= 48:
+                    magic = raw_hdr[:8].decode("ascii", errors="ignore")
+                    rl = int.from_bytes(raw_hdr[44:48], "little", signed=False)
+                    if magic in ("CODIRT01", "CODIRT02"):
+                        self._router_format = magic
+                        if rl > 0:
+                            self._router_route_layer = rl
+            except Exception:
+                pass
         if self.mock or not self._lib or not self._handle:
             return
         if not hasattr(self._lib, "codi_engine_load_router"):
@@ -1553,6 +1590,19 @@ class CodiRuntime:
         rc = self._lib.codi_engine_load_router(self._handle, p_bytes, err, ctypes.sizeof(err))
         if rc != 0:
             raise RuntimeError(f"codi_engine_load_router falló: {err.value.decode('utf-8', errors='replace')}")
+
+    @property
+    def router_route_layer(self) -> int:
+        return int(getattr(self, "_router_route_layer", 0) or 0)
+
+    @property
+    def router_format(self) -> str:
+        return str(getattr(self, "_router_format", "") or "")
+
+    def uses_mid_layer_routing(self) -> bool:
+        rl = self.router_route_layer
+        nl = int(getattr(self.info, "num_layers", 32) or 32)
+        return (0 < rl < nl - 1) and (not self.mock) and bool(self._lib) and hasattr(self._lib, "codi_engine_step_codi_mid_route")
 
     def copy_slot_x_res(self, slot_id: int = 0):
         """Copia el vector latente residual z_{K-1} [D] del slot indicado (en espacio Q_res)."""
@@ -1570,6 +1620,51 @@ class CodiRuntime:
             ctypes.c_size_t(d),
         ))
         return buf[:got]
+
+    def copy_slot_x_res_layer(self, slot_id: int = 0, layer_idx: int = 15):
+        """Copia el vector latente residual tras la capa `layer_idx` (p. ej. 15 para ruteo a mitad de red)."""
+        import numpy as np
+        d = int(self.info.hidden_size)
+        if self.mock:
+            return np.zeros(d, dtype=np.float32)
+        if not hasattr(self._lib, "codi_engine_copy_slot_x_res_layer"):
+            return self.copy_slot_x_res(slot_id)
+        buf = np.empty(d, dtype=np.float32)
+        got = int(self._lib.codi_engine_copy_slot_x_res_layer(
+            self._handle,
+            ctypes.c_uint32(slot_id),
+            ctypes.c_uint32(layer_idx),
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_size_t(d),
+        ))
+        return buf[:got]
+
+    def step_codi_mid_route(self, slot_id: int = 0, num_steps: int = 4, max_k: int = 2) -> list[tuple[int, float]]:
+        """Ejecuta K pasos CODI fusionando ruteo a mitad de red (capa 15/16) si el router tiene route_layer > 0."""
+        if self.mock or not self._lib or not self._handle:
+            return []
+        if not hasattr(self._lib, "codi_engine_step_codi_mid_route"):
+            self.step_codi_batch([slot_id], num_steps=num_steps)
+            sel = self.route_slot(slot_id, max_k=max_k)
+            if sel:
+                self.set_slot_toolpacks(slot_id, sel)
+                self.step_codi_batch([slot_id], num_steps=1)
+            return sel
+        pids = (ctypes.c_uint32 * max_k)()
+        wts = (ctypes.c_float * max_k)()
+        n_sel = ctypes.c_size_t(0)
+        rc = int(self._lib.codi_engine_step_codi_mid_route(
+            self._handle,
+            ctypes.c_uint32(slot_id),
+            ctypes.c_uint32(num_steps),
+            pids,
+            wts,
+            ctypes.c_size_t(max_k),
+            ctypes.byref(n_sel),
+        ))
+        if rc != 0:
+            raise RuntimeError(f"codi_engine_step_codi_mid_route falló (rc={rc})")
+        return [(int(pids[i]), float(wts[i])) for i in range(int(n_sel.value))]
 
     def copy_last_logits(self):
         """Copia el vector de logits [V_act] del último decode/run_codi en slot 0."""

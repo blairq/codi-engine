@@ -459,6 +459,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--lora-alpha", type=float, default=None, help="LoRA alpha (default: lora_r).")
     p_tt.add_argument("--epochs", type=float, default=None, help="Training epochs per branch (default: 4.0).")
     p_tt.add_argument("--lr", type=float, default=None, help="Peak learning rate (default: 3e-4).")
+    p_tt.add_argument("--boost-hard-examples", action=argparse.BooleanOptionalAction, default=True, help="2-round hard-example boosting (3x weight on top-30%% hardest examples in 2nd half; default: True).")
+    p_tt.add_argument("--hard-boost-weight", type=float, default=3.0, help="Multiplier for hard examples during round 2 (default: 3.0).")
+    p_tt.add_argument("--cdnv-loss-weight", type=float, default=0.0, help="Auxiliary differentiable CDNV loss weight lambda (default: 0.0; try 0.05).")
+    p_tt.add_argument("--router-type", choices=["mlp", "gbdt"], default="mlp", help="Router architecture: 'mlp' (CODIRT01 + Fisher-LDA) or 'gbdt' (CODIRT02 compact trees; default: mlp).")
+    p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
+    p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")
+    p_tt.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block when training the router (Upgrade #6).")
     p_tt.add_argument("--device", default=None, help="CUDA device (default: cuda:0).")
 
     # toolpack
@@ -499,6 +506,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--param-weight", type=float, default=None, help="Loss multiplier for <parameter=...> tokens (default: 2.5).")
     p_tp.add_argument("--per-example-norm", action=argparse.BooleanOptionalAction, default=None, help="Normalize token weights per example (default: True).")
     p_tp.add_argument("--neg-mix-ratio", type=float, default=None, help="Fraction of negative/prose examples mixed into training (default: 0.12).")
+    p_tp.add_argument("--boost-hard-examples", action=argparse.BooleanOptionalAction, default=None, help="Enable 2-round hard-example boosting (default: False).")
+    p_tp.add_argument("--hard-boost-weight", type=float, default=None, help="Hard-example multiplier in round 2 (default: 3.0).")
+    p_tp.add_argument("--cdnv-loss-weight", type=float, default=None, help="Auxiliary differentiable CDNV loss weight lambda (default: 0.0).")
     p_tp.add_argument("--max-steps", type=int, default=None, help="Stop after N steps (0 = full epochs).")
     p_tp.add_argument("--tree-depth", type=int, default=None, help="Hierarchical Tool Tree depth 1..4 (default: 1).")
     p_tp.add_argument("--priority", type=int, default=None, help="Deterministic tie-break priority (default: 0).")
@@ -1029,6 +1039,9 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
             lora_alpha=lora_alpha,
             epochs=float(merged["epochs"]),
             lr=float(merged["lr"]),
+            boost_hard_examples=bool(getattr(args, "boost_hard_examples", True)),
+            hard_boost_weight=float(getattr(args, "hard_boost_weight", 3.0) or 3.0),
+            cdnv_loss_weight=float(getattr(args, "cdnv_loss_weight", 0.0) or 0.0),
             device=str(merged["device"]),
         )
         train_toolpack(tpcfg)
@@ -1066,6 +1079,12 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     str(routers_dir),
                     "--tokenizer",
                     str(merged["base_model"]),
+                    "--router-type",
+                    str(getattr(args, "router_type", "mlp") or "mlp"),
+                    "--route-layer",
+                    str(int(getattr(args, "route_layer", 31) or 31)),
+                    "--fisher-lda" if bool(getattr(args, "fisher_lda", True)) else "--no-fisher-lda",
+                    "--clean-intent" if bool(getattr(args, "clean_intent", False)) else "--no-clean-intent",
                     "--device",
                     str(merged["device"]),
                 ]

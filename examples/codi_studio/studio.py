@@ -456,6 +456,8 @@ class ManagedTestServer:
             cmd.extend(["--router", router_path])
         if no_prose:
             cmd.append("--no-prose")
+        if bool(cfg.get("filter_state", False)):
+            cmd.append("--filter-state")
 
         if not use_mock:
             stop_local_vllm_teacher(log_fn=lambda m: self._logs.append(m))
@@ -1442,6 +1444,19 @@ class StudioApp:
             cmd.append("--force")
         if not train_router:
             cmd.append("--skip-router")
+        if bool(params.get("boost_hard_examples", True)):
+            cmd.append("--boost-hard-examples")
+        else:
+            cmd.append("--no-boost-hard-examples")
+        cdnv_lw = float(params.get("cdnv_loss_weight") or 0.0)
+        if cdnv_lw > 0.0:
+            cmd.extend(["--cdnv-loss-weight", str(cdnv_lw)])
+        router_type = str(params.get("router_type") or "mlp").strip()
+        if router_type in ("mlp", "gbdt"):
+            cmd.extend(["--router-type", router_type])
+        route_layer = int(params.get("route_layer") or 31)
+        cmd.extend(["--route-layer", str(route_layer)])
+        cmd.append("--fisher-lda" if bool(params.get("fisher_lda", True)) else "--no-fisher-lda")
 
         rc = self._run_subprocess(job, cmd)
         if rc != 0 or job.cancelled:
@@ -2121,6 +2136,7 @@ def make_handler(app: StudioApp, api_token: str = ""):
                         "toolpacks_dir": str(body.get("toolpacks_dir") or (app.workdir / "toolpacks")),
                         "router": str(body.get("router") or ""),
                         "no_prose": bool(body.get("no_prose", False)),
+                        "filter_state": bool(body.get("filter_state", False)),
                         "mock": bool(body.get("mock", False)),
                     }
                     if not cfg["router"]:

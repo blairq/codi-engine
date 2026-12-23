@@ -33,6 +33,11 @@ from codi_runtime import (  # noqa: E402
     check_manifest_compatibility,
     inspect_bacodi,
 )
+from codi_runtime.state_filter import (  # noqa: E402
+    filter_state_for_branch,
+    rebuild_user_turn,
+    split_state_and_intent,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -260,6 +265,10 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     "level2_batching": hw["level2_batching"],
                     "auth_enabled": bool(self.server.api_key),
                     "mock": hw["mock"],
+                    "router_format": getattr(self.server.runtime, "router_format", ""),
+                    "router_route_layer": getattr(self.server.runtime, "router_route_layer", 0),
+                    "mid_layer_routing": bool(self.server.runtime.uses_mid_layer_routing()) if hasattr(self.server.runtime, "uses_mid_layer_routing") else False,
+                    "filter_state": bool(getattr(self.server, "filter_state", False)),
                 },
             )
             return
@@ -722,7 +731,21 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
         priority = int(body.get("priority", 1))
         use_prefix = bool(body.get("use_prefix_snapshot", True))
         include_telemetry = bool(body.get("include_telemetry", False))
+        filter_state = bool(body.get("filter_state", getattr(self.server, "filter_state", False)))
         model_id = str(body.get("model") or self.server.runtime.model_name)
+
+        if filter_state and messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "user":
+            st_obj, st_lbl, clean_intent = split_state_and_intent(str(messages[-1].get("content") or ""))
+            if st_obj and len(st_obj) > 2:
+                active_tps = self.server.runtime.list_toolpacks()
+                branch_names = [tp.branch_name for tp in active_tps]
+                merged_st: dict[str, Any] = {}
+                for bn in branch_names:
+                    merged_st.update(filter_state_for_branch(st_obj, bn))
+                if merged_st and len(merged_st) < len(st_obj):
+                    messages = list(messages[:-1]) + [
+                        {**messages[-1], "content": rebuild_user_turn(merged_st, st_lbl, clean_intent)}
+                    ]
 
         if not stream:
             try:
@@ -893,6 +916,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Block free-form prose at the root router (mask class 0; force tool/escalation branch)",
     )
+    ap.add_argument(
+        "--filter-state",
+        action="store_true",
+        help="Filter large Estado/State JSON blocks to active branch-relevant keys before prefill (-5x..-10x prefill)",
+    )
+    ap.add_argument(
+        "--route-margin",
+        type=float,
+        default=0.0,
+        help="Margin-adaptive top-2 routing threshold (e.g. 0.25): activates 2nd pack only when p1 - p2 < margin (default: 0.0).",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -928,10 +962,12 @@ def main(argv: list[str] | None = None) -> int:
         runtime.set_router_config(rcfg)
     metrics = PrometheusMetrics()
     scheduler = ContinuousBatchScheduler(runtime, metrics)
+    scheduler.route_margin = float(getattr(args, "route_margin", 0.0) or 0.0)
     scheduler.start()
 
     api_key = None if args.no_auth else args.api_key
     httpd = CodiHTTPServer((args.host, args.port), runtime, scheduler, metrics, api_key)
+    httpd.filter_state = bool(args.filter_state)
     for tp_p in args.toolpack:
         httpd.register_toolpack_path(tp_p)
     if args.toolpacks_dir:

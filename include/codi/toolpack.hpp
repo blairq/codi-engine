@@ -893,33 +893,55 @@ inline RouterResult evaluate_tool_tree_router(const float* x_res,
 // -----------------------------------------------------------------------------
 #pragma pack(push, 1)
 struct CodiRouterHeader {
-    char     magic[8];        // "CODIRT01"
+    char     magic[8];        // "CODIRT01" (MLP) or "CODIRT02" (GBDT INT8)
     uint32_t version;         // 1
     uint32_t hidden_size;     // D (ej. 2560)
-    uint32_t mlp_hidden;      // H (ej. 256 o 384)
+    uint32_t mlp_hidden;      // H (MLP hidden) or num_trees_per_class (GBDT)
     uint32_t num_classes;     // C = 1 (prose) + M (ramas)
-    uint32_t is_rotated;      // 1 si W1 está rotada por Q_res^T
+    uint32_t is_rotated;      // 1 si W1/proj está rotada por Q_res^T
     uint64_t sign_seed;       // debe coincidir con .bacodi si is_rotated == 1
     float    temperature;     // > 0 (default 1.0)
     uint32_t meta_json_bytes; // JSON UTF-8: {"classes": ["prose", "audio", ...]}
-    uint8_t  reserved[20];
+    uint32_t route_layer;     // 0 = last layer (default), >0 = mid-network layer (e.g. 15)
+    uint16_t gbdt_nodes_per_tree; // CODIRT02: nodes per tree (e.g. 15 for depth 3)
+    uint16_t gbdt_num_proj;       // CODIRT02: INT8 discriminant projections K (0 = direct x_unit)
+    uint8_t  reserved[12];
+};
+
+struct GbdtNode {
+    uint16_t feat;   // feature index in [0, K) or [0, D)
+    int16_t  left;   // < 0 => leaf node
+    int16_t  right;  // right child index
+    int16_t  val_q;  // fixed-point threshold or leaf value (value = val_q / 1024.0f)
 };
 #pragma pack(pop)
 static_assert(sizeof(CodiRouterHeader) == 64, "CodiRouterHeader must be 64 bytes");
+static_assert(sizeof(GbdtNode) == 8, "GbdtNode must be 8 bytes");
 
 class MlpRouterFile {
 public:
     bool loaded() const noexcept { return loaded_; }
+    bool is_gbdt() const noexcept { return is_gbdt_; }
+    uint32_t route_layer() const noexcept { return route_layer_; }
     const std::string& parent_branch() const noexcept { return parent_branch_; }
     const std::vector<std::string>& classes() const noexcept { return classes_; }
     void unload() noexcept {
         loaded_ = false;
+        is_gbdt_ = false;
+        route_layer_ = 0;
         parent_branch_.clear();
         classes_.clear();
         w1_.clear();
         b1_.clear();
         w2_.clear();
         b2_.clear();
+        gbdt_proj_q_.clear();
+        gbdt_proj_scales_.clear();
+        gbdt_nodes_.clear();
+        gbdt_bias_.clear();
+        gbdt_trees_per_cls_ = 0;
+        gbdt_nodes_per_tree_ = 0;
+        gbdt_num_proj_ = 0;
     }
 
     bool load(const std::string& path,
@@ -930,7 +952,7 @@ public:
         unload();
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (!ifs) {
-            if (err_out) *err_out = "Cannot open CODIRT01 router file: " + path;
+            if (err_out) *err_out = "Cannot open CODIRT01/02 router file: " + path;
             return false;
         }
         const size_t fsize = static_cast<size_t>(ifs.tellg());
@@ -944,8 +966,10 @@ public:
             if (err_out) *err_out = "Failed to read router header";
             return false;
         }
-        if (std::memcmp(hdr.magic, "CODIRT01", 8) != 0 || hdr.version != 1) {
-            if (err_out) *err_out = "Invalid CODIRT01 magic or version";
+        const bool is_rt01 = (std::memcmp(hdr.magic, "CODIRT01", 8) == 0);
+        const bool is_rt02 = (std::memcmp(hdr.magic, "CODIRT02", 8) == 0);
+        if ((!is_rt01 && !is_rt02) || hdr.version != 1) {
+            if (err_out) *err_out = "Invalid CODIRT01/02 magic or version";
             return false;
         }
         if (hdr.hidden_size != expected_D) {
@@ -965,23 +989,11 @@ public:
             return false;
         }
 
-        const size_t w1_elems = static_cast<size_t>(hdr.mlp_hidden) * hdr.hidden_size;
-        const size_t b1_elems = static_cast<size_t>(hdr.mlp_hidden);
-        const size_t w2_elems = static_cast<size_t>(hdr.num_classes) * hdr.mlp_hidden;
-        const size_t b2_elems = static_cast<size_t>(hdr.num_classes);
-        const size_t expected_sz = sizeof(hdr) + hdr.meta_json_bytes +
-                                   (w1_elems + b1_elems + w2_elems + b2_elems) * sizeof(float);
-        if (fsize < expected_sz) {
-            if (err_out) *err_out = "Truncated CODIRT01 router file";
-            return false;
-        }
-
         std::string meta_json(hdr.meta_json_bytes, '\0');
         if (hdr.meta_json_bytes > 0 && !ifs.read(meta_json.data(), hdr.meta_json_bytes)) {
             if (err_out) *err_out = "Failed to read router metadata JSON";
             return false;
         }
-        // Parsear "parent": "..." opcional (default "" = raíz) y "classes": [...]
         parent_branch_.clear();
         const size_t ppos = meta_json.find("\"parent\"");
         if (ppos != std::string::npos) {
@@ -1018,25 +1030,127 @@ public:
             return false;
         }
 
-        w1_.resize(w1_elems);
-        b1_.resize(b1_elems);
-        w2_.resize(w2_elems);
-        b2_.resize(b2_elems);
-        if (!ifs.read(reinterpret_cast<char*>(w1_.data()), static_cast<std::streamsize>(w1_elems * sizeof(float))) ||
-            !ifs.read(reinterpret_cast<char*>(b1_.data()), static_cast<std::streamsize>(b1_elems * sizeof(float))) ||
-            !ifs.read(reinterpret_cast<char*>(w2_.data()), static_cast<std::streamsize>(w2_elems * sizeof(float))) ||
-            !ifs.read(reinterpret_cast<char*>(b2_.data()), static_cast<std::streamsize>(b2_elems * sizeof(float)))) {
-            unload();
-            if (err_out) *err_out = "Failed to read router weight tensors";
-            return false;
+        if (is_rt01) {
+            const size_t w1_elems = static_cast<size_t>(hdr.mlp_hidden) * hdr.hidden_size;
+            const size_t b1_elems = static_cast<size_t>(hdr.mlp_hidden);
+            const size_t w2_elems = static_cast<size_t>(hdr.num_classes) * hdr.mlp_hidden;
+            const size_t b2_elems = static_cast<size_t>(hdr.num_classes);
+            const size_t expected_sz = sizeof(hdr) + hdr.meta_json_bytes +
+                                       (w1_elems + b1_elems + w2_elems + b2_elems) * sizeof(float);
+            if (fsize < expected_sz) {
+                if (err_out) *err_out = "Truncated CODIRT01 router file";
+                return false;
+            }
+            w1_.resize(w1_elems);
+            b1_.resize(b1_elems);
+            w2_.resize(w2_elems);
+            b2_.resize(b2_elems);
+            if (!ifs.read(reinterpret_cast<char*>(w1_.data()), static_cast<std::streamsize>(w1_elems * sizeof(float))) ||
+                !ifs.read(reinterpret_cast<char*>(b1_.data()), static_cast<std::streamsize>(b1_elems * sizeof(float))) ||
+                !ifs.read(reinterpret_cast<char*>(w2_.data()), static_cast<std::streamsize>(w2_elems * sizeof(float))) ||
+                !ifs.read(reinterpret_cast<char*>(b2_.data()), static_cast<std::streamsize>(b2_elems * sizeof(float)))) {
+                unload();
+                if (err_out) *err_out = "Failed to read CODIRT01 weight tensors";
+                return false;
+            }
+            is_gbdt_ = false;
+        } else {
+            // CODIRT02: compact INT8 discriminant projections + GBDT decision trees (~30-100 KB)
+            const uint32_t n_trees = hdr.mlp_hidden;
+            const uint32_t n_nodes = hdr.gbdt_nodes_per_tree;
+            const uint32_t n_proj = hdr.gbdt_num_proj;
+            if (n_nodes == 0) {
+                if (err_out) *err_out = "Invalid CODIRT02 gbdt_nodes_per_tree=0";
+                return false;
+            }
+            const size_t proj_q_bytes = static_cast<size_t>(n_proj) * hdr.hidden_size;
+            const size_t proj_s_bytes = static_cast<size_t>(n_proj) * sizeof(float);
+            const size_t total_nodes = static_cast<size_t>(hdr.num_classes) * n_trees * n_nodes;
+            const size_t nodes_bytes = total_nodes * sizeof(GbdtNode);
+            const size_t bias_bytes = static_cast<size_t>(hdr.num_classes) * sizeof(float);
+            const size_t expected_sz = sizeof(hdr) + hdr.meta_json_bytes + proj_q_bytes + proj_s_bytes + nodes_bytes + bias_bytes;
+            if (fsize < expected_sz) {
+                if (err_out) *err_out = "Truncated CODIRT02 GBDT router file";
+                return false;
+            }
+            gbdt_proj_q_.resize(proj_q_bytes);
+            gbdt_proj_scales_.resize(n_proj);
+            gbdt_nodes_.resize(total_nodes);
+            gbdt_bias_.resize(hdr.num_classes);
+            if ((proj_q_bytes > 0 && !ifs.read(reinterpret_cast<char*>(gbdt_proj_q_.data()), static_cast<std::streamsize>(proj_q_bytes))) ||
+                (proj_s_bytes > 0 && !ifs.read(reinterpret_cast<char*>(gbdt_proj_scales_.data()), static_cast<std::streamsize>(proj_s_bytes))) ||
+                !ifs.read(reinterpret_cast<char*>(gbdt_nodes_.data()), static_cast<std::streamsize>(nodes_bytes)) ||
+                !ifs.read(reinterpret_cast<char*>(gbdt_bias_.data()), static_cast<std::streamsize>(bias_bytes))) {
+                unload();
+                if (err_out) *err_out = "Failed to read CODIRT02 GBDT payloads";
+                return false;
+            }
+            gbdt_trees_per_cls_ = n_trees;
+            gbdt_nodes_per_tree_ = n_nodes;
+            gbdt_num_proj_ = n_proj;
+            is_gbdt_ = true;
         }
 
         D_ = hdr.hidden_size;
         H_ = hdr.mlp_hidden;
         C_ = hdr.num_classes;
+        route_layer_ = hdr.route_layer;
         temperature_ = (hdr.temperature > 1e-6f) ? hdr.temperature : 1.0f;
         loaded_ = true;
         return true;
+    }
+
+    void compute_all_logits(const float* x_unit, uint32_t D, std::vector<float>& logits) const {
+        logits.assign(C_, 0.0f);
+        if (!is_gbdt_) {
+            std::vector<float> h(H_);
+            for (uint32_t j = 0; j < H_; ++j) {
+                float z = detail::dot_f32(w1_.data() + static_cast<size_t>(j) * D, x_unit, D) + b1_[j];
+                h[j] = z * detail::sigmoid_f32(z);
+            }
+            for (uint32_t c = 0; c < C_; ++c) {
+                logits[c] = (detail::dot_f32(w2_.data() + static_cast<size_t>(c) * H_, h.data(), H_) + b2_[c]) / temperature_;
+            }
+        } else {
+            // Evaluate INT8 discriminant projections (if num_proj > 0) or direct x_unit
+            std::vector<float> proj_buf;
+            const float* feat_ptr = x_unit;
+            uint32_t feat_dim = D;
+            if (gbdt_num_proj_ > 0) {
+                proj_buf.resize(gbdt_num_proj_);
+                for (uint32_t k = 0; k < gbdt_num_proj_; ++k) {
+                    const int8_t* row = gbdt_proj_q_.data() + static_cast<size_t>(k) * D;
+                    float acc = 0.0f;
+                    for (uint32_t i = 0; i < D; ++i) {
+                        acc += static_cast<float>(row[i]) * x_unit[i];
+                    }
+                    proj_buf[k] = acc * gbdt_proj_scales_[k];
+                }
+                feat_ptr = proj_buf.data();
+                feat_dim = gbdt_num_proj_;
+            }
+            constexpr float INV_Q = 1.0f / 1024.0f;
+            for (uint32_t c = 0; c < C_; ++c) {
+                float score = gbdt_bias_[c];
+                const size_t cls_off = static_cast<size_t>(c) * gbdt_trees_per_cls_ * gbdt_nodes_per_tree_;
+                for (uint32_t t = 0; t < gbdt_trees_per_cls_; ++t) {
+                    const GbdtNode* tree = gbdt_nodes_.data() + cls_off + static_cast<size_t>(t) * gbdt_nodes_per_tree_;
+                    int32_t idx = 0;
+                    for (int depth = 0; depth < 16; ++depth) {
+                        const GbdtNode& nd = tree[idx];
+                        if (nd.left < 0) {
+                            score += static_cast<float>(nd.val_q) * INV_Q;
+                            break;
+                        }
+                        const float fv = (nd.feat < feat_dim) ? feat_ptr[nd.feat] : 0.0f;
+                        const float thr = static_cast<float>(nd.val_q) * INV_Q;
+                        idx = (fv <= thr) ? nd.left : nd.right;
+                        if (idx < 0 || static_cast<uint32_t>(idx) >= gbdt_nodes_per_tree_) break;
+                    }
+                }
+                logits[c] = score / temperature_;
+            }
+        }
     }
 
     // Evalúa este nodo MLP sobre un conjunto de nombres elegibles (hojas o sub-ramas con descendientes cargados).
@@ -1055,16 +1169,13 @@ public:
         out_prose_score = 0.0f;
         if (!loaded_ || !x_unit || D != D_ || eligible_names.empty()) return false;
 
-        std::vector<float> h(H_);
-        for (uint32_t j = 0; j < H_; ++j) {
-            float z = detail::dot_f32(w1_.data() + static_cast<size_t>(j) * D, x_unit, D) + b1_[j];
-            h[j] = z * detail::sigmoid_f32(z);
-        }
+        std::vector<float> logits;
+        compute_all_logits(x_unit, D, logits);
 
         const bool has_prose_class = (!classes_.empty() && classes_[0] == "prose");
         const bool include_prose = (has_prose_class && !disable_prose);
         const size_t start_c = has_prose_class ? 1 : 0;
-        float prose_logit = include_prose ? ((detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_) : -1e30f;
+        float prose_logit = include_prose ? logits[0] : -1e30f;
 
         struct RawC { std::string name; float logit; };
         std::vector<RawC> cands;
@@ -1072,7 +1183,7 @@ public:
         for (size_t c = start_c; c < C_; ++c) {
             const std::string& cname = classes_[c];
             if (std::find(eligible_names.begin(), eligible_names.end(), cname) != eligible_names.end()) {
-                float l = (detail::dot_f32(w2_.data() + c * H_, h.data(), H_) + b2_[c]) / temperature_;
+                float l = logits[c];
                 if (l > max_l) max_l = l;
                 cands.push_back({cname, l});
             }
@@ -1115,15 +1226,12 @@ public:
         std::vector<float> x_unit(D);
         for (uint32_t i = 0; i < D; ++i) x_unit[i] = x_res[i] * scale;
 
-        // 2. Hidden layer: h = SiLU(W1 @ x_unit + b1)
-        std::vector<float> h(H_);
-        for (uint32_t j = 0; j < H_; ++j) {
-            float z = detail::dot_f32(w1_.data() + static_cast<size_t>(j) * D, x_unit.data(), D) + b1_[j];
-            h[j] = z * detail::sigmoid_f32(z);
-        }
+        // 2. Compute class logits (MLP CODIRT01 or GBDT CODIRT02)
+        std::vector<float> logits;
+        compute_all_logits(x_unit.data(), D, logits);
 
         // 3. Output logits para prose (clase 0, enmascarada si cfg.disable_prose) y cada rama cargada
-        float prose_logit = cfg.disable_prose ? -1e30f : ((detail::dot_f32(w2_.data(), h.data(), H_) + b2_[0]) / temperature_);
+        float prose_logit = cfg.disable_prose ? -1e30f : logits[0];
         struct Cand {
             size_t pack_idx;
             float  logit;
@@ -1138,7 +1246,7 @@ public:
             // Buscar pack cargado con branch_name == classes_[c]
             for (size_t pi = 0; pi < packs.size(); ++pi) {
                 if (packs[pi].branch_name == classes_[c]) {
-                    float l = (detail::dot_f32(w2_.data() + c * H_, h.data(), H_) + b2_[c]) / temperature_;
+                    float l = logits[c];
                     if (l > max_l) max_l = l;
                     cands.push_back({pi, l, 0.0f, packs[pi].priority, packs[pi].pack_id});
                     break;
@@ -1200,6 +1308,8 @@ public:
 
 private:
     bool loaded_ = false;
+    bool is_gbdt_ = false;
+    uint32_t route_layer_ = 0;
     std::string parent_branch_;
     uint32_t D_ = 0;
     uint32_t H_ = 0;
@@ -1210,15 +1320,27 @@ private:
     std::vector<float> b1_;
     std::vector<float> w2_;
     std::vector<float> b2_;
+    // CODIRT02 GBDT INT8 storage
+    uint32_t gbdt_trees_per_cls_ = 0;
+    uint32_t gbdt_nodes_per_tree_ = 0;
+    uint32_t gbdt_num_proj_ = 0;
+    std::vector<int8_t> gbdt_proj_q_;
+    std::vector<float> gbdt_proj_scales_;
+    std::vector<GbdtNode> gbdt_nodes_;
+    std::vector<float> gbdt_bias_;
 };
 
-// Árbol jerárquico de routers MLP por nodo padre (Nivel 1 raíz "" -> Niveles 2..4 sub-ramas).
+// Árbol jerárquico de routers (CODIRT01 MLP o CODIRT02 GBDT) por nodo padre (Nivel 1 raíz "" -> Niveles 2..4 sub-ramas).
 // Permite re-entrenar únicamente el mini-router de una sub-rama sin tocar la raíz ni otras ramas.
 class MlpRouterTree {
 public:
     bool has_root() const noexcept {
         auto it = nodes_.find("");
         return it != nodes_.end() && it->second.loaded();
+    }
+    uint32_t route_layer() const noexcept {
+        auto it = nodes_.find("");
+        return (it != nodes_.end() && it->second.loaded()) ? it->second.route_layer() : 0u;
     }
     void clear() noexcept { nodes_.clear(); }
 

@@ -767,6 +767,45 @@ def compute_directional_cdnv(
 
     eligible = [c for c in all_classes if len(idx_by_class[c]) >= 2]
 
+    # Dual CDNV: compute intra-class whitened projection (CDNV_clean) to separate
+    # prompt/state noise from true semantic branch collisions (offline, <0.1s).
+    clean_class_mats: dict[str, np.ndarray] = {}
+    clean_centroids: dict[str, np.ndarray] = {}
+    if len(eligible) >= 2:
+        centered_parts = [class_mats[c] - centroids[c] for c in eligible]
+        x_centered = np.concatenate(centered_parts, axis=0)  # [N_elig, D]
+        n_elig = max(1, x_centered.shape[0])
+        try:
+            _, s_vals, vt = np.linalg.svd(x_centered, full_matrices=False)
+            eig_vals = (s_vals * s_vals) / float(n_elig)
+            lam = max(1e-6, 0.15 * float(np.mean(eig_vals)))
+            # Shrinkage whitening: dampens high intra-class variance directions while preserving unit gain elsewhere
+            scales = np.sqrt(lam / (eig_vals + lam)) - 1.0  # [R]
+            proj = (x_unit @ vt.T) * scales  # [N, R]
+            x_clean = x_unit + proj @ vt
+            c_norms = np.linalg.norm(x_clean, axis=1, keepdims=True)
+            x_clean_unit = x_clean / np.maximum(c_norms, 1e-12) * math.sqrt(float(dim))
+            for c in eligible:
+                cmat = x_clean_unit[idx_by_class[c]]
+                clean_class_mats[c] = cmat
+                clean_centroids[c] = cmat.mean(axis=0)
+        except Exception:
+            clean_class_mats = {}
+
+    def _pair_cdnv(xa_m: np.ndarray, mu_a_v: np.ndarray, xb_m: np.ndarray, mu_b_v: np.ndarray) -> tuple[float, float, float, float]:
+        diff_v = mu_b_v - mu_a_v
+        d2 = float(np.dot(diff_v, diff_v))
+        if d2 > 1e-12:
+            u_v = diff_v / math.sqrt(d2)
+            pa = (xa_m - mu_a_v) @ u_v
+            pb = (xb_m - mu_b_v) @ u_v
+            va = float(np.mean(pa * pa))
+            vb = float(np.mean(pb * pb))
+        else:
+            va = float(np.mean(np.sum((xa_m - mu_a_v) ** 2, axis=1))) / float(dim)
+            vb = float(np.mean(np.sum((xb_m - mu_b_v) ** 2, axis=1))) / float(dim)
+        return float((va + vb) / (2.0 * max(d2, 1e-12))), va, vb, d2
+
     def _severity(val: float) -> str:
         if val >= cdnv_high:
             return "high"
@@ -786,26 +825,25 @@ def compute_directional_cdnv(
             xb = class_mats[cb]
             mu_b = centroids[cb]
 
-            diff = mu_b - mu_a
-            dist_sq = float(np.dot(diff, diff))
-            if dist_sq > 1e-12:
-                u = diff / math.sqrt(dist_sq)
-                proj_a = (xa - mu_a) @ u
-                proj_b = (xb - mu_b) @ u
-                var_a = float(np.mean(proj_a * proj_a))
-                var_b = float(np.mean(proj_b * proj_b))
+            cdnv_dir, var_a, var_b, dist_sq = _pair_cdnv(xa, mu_a, xb, mu_b)
+            if ca in clean_class_mats and cb in clean_class_mats:
+                cdnv_clean, _, _, _ = _pair_cdnv(clean_class_mats[ca], clean_centroids[ca], clean_class_mats[cb], clean_centroids[cb])
             else:
-                # Identical centroids: use average radial variance along first coordinate / total variance
-                var_a = float(np.mean(np.sum((xa - mu_a) ** 2, axis=1))) / float(dim)
-                var_b = float(np.mean(np.sum((xb - mu_b) ** 2, axis=1))) / float(dim)
-
-            cdnv_dir = float((var_a + var_b) / (2.0 * max(dist_sq, 1e-12)))
+                cdnv_clean = cdnv_dir
             sev = _severity(cdnv_dir)
+            if cdnv_dir < cdnv_warn:
+                diag_kind = "ok"
+            elif cdnv_clean < 0.10:
+                diag_kind = "noise_only"
+            else:
+                diag_kind = "semantic_collision"
             pair_records.append(
                 {
                     "class_a": ca,
                     "class_b": cb,
                     "cdnv_dir": round(cdnv_dir, 6),
+                    "cdnv_clean": round(cdnv_clean, 6),
+                    "diagnosis": diag_kind,
                     "var_a": round(var_a, 6),
                     "var_b": round(var_b, 6),
                     "dist_sq": round(dist_sq, 6),
@@ -895,6 +933,14 @@ def compute_directional_cdnv(
         else 0.0
     )
     max_cdnv = worst_pairs[0]["cdnv_dir"] if worst_pairs else 0.0
+    mean_cdnv_clean = (
+        sum(p["cdnv_clean"] for p in worst_pairs) / float(len(worst_pairs))
+        if worst_pairs
+        else 0.0
+    )
+    max_cdnv_clean = max((p["cdnv_clean"] for p in worst_pairs), default=0.0)
+    num_noise_only = sum(1 for p in worst_pairs if p.get("diagnosis") == "noise_only")
+    num_semantic = sum(1 for p in worst_pairs if p.get("diagnosis") == "semantic_collision")
     valid_labeled = sum(len(v) for v in idx_by_class.values())
     nc_acc = (
         (valid_labeled - len(misplaced_examples)) / float(valid_labeled)
@@ -912,6 +958,10 @@ def compute_directional_cdnv(
             "num_pairs": len(worst_pairs),
             "mean_cdnv_dir": round(mean_cdnv, 6),
             "max_cdnv_dir": round(max_cdnv, 6),
+            "mean_cdnv_clean": round(mean_cdnv_clean, 6),
+            "max_cdnv_clean": round(max_cdnv_clean, 6),
+            "num_noise_only_pairs": num_noise_only,
+            "num_semantic_collisions": num_semantic,
             "num_warn_pairs": num_warn,
             "num_high_pairs": num_high,
             "num_misplaced": len(misplaced_examples),
@@ -931,17 +981,19 @@ def format_cdnv_report(report: dict[str, Any], *, top_k: int = 15) -> str:
     lines = [
         f"Directional CDNV Diagnostic (N={report['num_examples']}, D={report['dim']}, classes={report['num_classes']})",
         f"Thresholds         : warn={thr['warn']:.3f}, high={thr['high']:.3f}",
-        f"Pairs evaluated    : {s['num_pairs']} (high={s['num_high_pairs']}, warn={s['num_warn_pairs']})",
-        f"Mean / Max CDNV    : {s['mean_cdnv_dir']:.4f} / {s['max_cdnv_dir']:.4f}",
+        f"Pairs evaluated    : {s['num_pairs']} (high={s['num_high_pairs']}, warn={s['num_warn_pairs']}, noise_only={s.get('num_noise_only_pairs', 0)}, semantic={s.get('num_semantic_collisions', 0)})",
+        f"Mean / Max CDNV_raw: {s['mean_cdnv_dir']:.4f} / {s['max_cdnv_dir']:.4f}  |  CDNV_clean: {s.get('mean_cdnv_clean', 0.0):.4f} / {s.get('max_cdnv_clean', 0.0):.4f}",
         f"Nearest-centroid   : {s['nearest_centroid_accuracy'] * 100:.2f}% ({s['num_misplaced']} misplaced)",
     ]
     if report["worst_pairs"]:
-        lines.append("\nWorst Class Pairs (descending CDNV_dir):")
+        lines.append("\nWorst Class Pairs (descending CDNV_raw):")
         for p in report["worst_pairs"][: max(1, int(top_k))]:
             tag = p["severity"].upper().ljust(4)
+            cln = p.get("cdnv_clean", p["cdnv_dir"])
+            dg = p.get("diagnosis", "ok")
             lines.append(
                 f"  [{tag}] {p['class_a']} <-> {p['class_b']}  "
-                f"cdnv={p['cdnv_dir']:.4f}  (var_a={p['var_a']:.3f}, var_b={p['var_b']:.3f}, d2={p['dist_sq']:.3f})"
+                f"raw={p['cdnv_dir']:.4f} clean={cln:.4f} ({dg})  (var_a={p['var_a']:.3f}, var_b={p['var_b']:.3f}, d2={p['dist_sq']:.3f})"
             )
     if report["suggested_merges"]:
         lines.append("\nSuggested Actions (cdnv_dir >= high):")

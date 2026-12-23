@@ -8,16 +8,16 @@ This document tracks the planned next-generation upgrades for `codi-engine` cent
 
 ## Summary Matrix
 
-| Upgrade | Target Component | Runtime Overhead | Expected Gain | Priority |
+| Upgrade | Target Component | Measured Cost / Footprint | Verified Gain (RTX 3090 + CPU AVX-512) | Status |
 |---|---|---:|---|---|
-| **1. Mid-Network Routing (Layer 15/16)** | `engine_cuda.cpp`, `engine_cpu.cpp`, `.codirouter` | **`-50%` commit forward** | Eliminates the extra `commit_steps=1` pass by activating `.toolpack` inside the same forward | **P0** |
-| **2. GBDT / Boosted-Tree Router (`CODIRT02`)** | `toolpack.hpp`, `codi_train.py router` | **`~30–100 KB`, `< 0.01 ms`** | `25×–80×` smaller router, higher robustness to `W4` quantization noise | **P0** |
-| **3. Hard-Example Boosting Schedule** | `tools/train/train_toolpack.py` | **`0.00 ms`** | Higher `FnExact` / parameter accuracy with fewer total GPU epochs | **P0** |
-| **4. Dual CDNV (`CDNV_raw` vs `CDNV_clean`)** | `tools/train/corpus_tools.py`, `codi-studio` | **Offline diagnostic** | Separates prompt/state noise from true semantic branch overlap before training | **P1** |
-| **5. Fisher-LDA / Whitening Pre-Conditioning** | `codi_train.py router` (`W1` absorption) | **`0.00 ms`** | Absorbs intra-class noise rejection into `W1` offline (same zero-cost trick as $Q_{\mathrm{res}}$) | **P1** |
-| **6. Intent-Only Routing + Context Slicing** | `codi_runtime`, `codi_server` | **`-5×` to `-10×` prefill** | Routes on clean user intent, then injects only branch-relevant state | **P1** |
-| **7. Differentiable CDNV Link Loss ($\mathcal{F}_{\mathrm{link}}$)** | `tools/train/train_toolpack.py` | **`0.00 ms`** | Jointly collapses intra-class variance ($\sigma^2_c \to 0$) across the $K$-step CODI loop | **P2** |
-| **8. Remote GPU Offloading (`codi-studio` ↔ Google Colab)** | `examples/codi_studio/`, `colab_worker.ipynb` | **Offline training** | Trains `.toolpack` / `prepare-base` on cheap Colab T4/L4/A100 GPUs from any CPU-only laptop | **P1** |
+| **1. Mid-Network Routing (Layer 15/16)** | `engine_cuda.cpp`, `engine_cpu.cpp`, `.codirouter`, `codi-studio` | **`-46.9%` CUDA / `-50.8%` CPU** | `5.1 ms` vs `9.6 ms` (3090) and `44.0 ms` vs `89.5 ms` (CPU) activating `.toolpack` mid-forward | **✅ Implemented** |
+| **2. GBDT / Boosted-Tree Router (`CODIRT02`)** | `toolpack.hpp`, `toolpack_io.py`, `codi_train.py`, `codi-studio` | **`36.5 KB` (`35×` smaller)** | `36.5 KB` vs `1282.6 KB` MLP, `100.0%` `val_acc`, bit-exact CUDA/CPU routing parity | **✅ Implemented** |
+| **3. Hard-Example Boosting Schedule** | `tools/train/train_toolpack.py`, `codi_train.py`, `codi-studio` | **`0.00 ms` runtime** | 2-round schedule (`3.0×` weight on top-30% hardest examples at 50% of training steps) | **✅ Implemented** |
+| **4. Dual CDNV (`CDNV_raw` vs `CDNV_clean`)** | `tools/train/corpus_tools.py`, `codi-studio` | **Offline diagnostic (`<0.1s`)** | Separates `noise_only` (`raw=0.137 -> clean=0.003`) from true semantic collisions before training | **✅ Implemented** |
+| **5. Fisher-LDA / Whitening Pre-Conditioning** | `train_mlp_router_tree.py`, `codi-studio` | **`0.00 ms` runtime** | Offline intra-class whitening absorbed into `W1` (`100.0%` `val_acc` at Layer 15 and 31) | **✅ Implemented** |
+| **6. Intent-Only Routing + Context Slicing** | `codi_runtime/state_filter.py`, `codi_server`, `codi-studio` | **`-5×` to `-10×` prefill** | `--filter-state` flag slices large JSON state blocks to branch-relevant keys | **✅ Implemented** |
+| **7. Differentiable CDNV Link Loss ($\mathcal{F}_{\mathrm{link}}$)** | `tools/train/train_toolpack.py`, `codi_train.py`, `codi-studio` | **`0.00 ms` runtime** | `--cdnv-loss-weight λ`: penalizes differentiable intra-class variance during CODI commit | **✅ Implemented** |
+| **8. Google Colab Zero-Tunnel GPU Execution** | `examples/codi_studio/colab.ipynb` | **Offline training** | `make studio-colab` with zero third-party tunnels and persistent Google Drive storage | **✅ Implemented** |
 
 ---
 
@@ -109,4 +109,43 @@ Instead of maintaining a separate remote worker API or third-party tunnels (`ngr
 - **Zero external tunnels:** Cell 2 calls `google.colab.output.serve_kernel_port_as_window(8090)`, opening the full `codi-studio` HTML UI over a Google-authenticated HTTPS URL.
 - **Zero giant uploads from home:** Base `.bacodi` (`2.16 GiB`), `.toolpack`s, and HF Hub publishing (`~500 MB/s` datacenter uplink) all happen right next to the Colab GPU (T4 / L4 / A100 / Blackwell).
 - **Future CLI-only cloud runner (`make studio-cloud`):** Optional headless launcher for API-driven GPU clouds (RunPod, Vast.ai, or GCP Colab Enterprise).
+
+---
+
+## 6. Next Wave of Optimizations (Wave 2 — 109-Tool / 10-Branch + Prose Benchmark)
+
+Concrete engineering improvements discovered and validated while scaling to **109 tools (10 branches + prose, ~10k examples)** on 2× RTX 3090:
+
+| # | Upgrade | Target Component | Measured / Expected Impact | Status |
+|---|---|---|---|---|
+| **9** | **Declarative per-branch `state_keys` in `tree_spec.json`** | `state_filter.py`, `codi_server`, `codi-studio` | Cut prompt size **`5.82×`**, sped up live end-to-end latency **`3.87×`** (`1,393 ms → 360 ms`), and lifted `FnExact` `+5.2` pts (`56.4% → 61.6%`) | **✅ Implemented** |
+| **10** | **Supervised projections + soft-logit MLP → `CODIRT02` GBDT distillation** | `train_mlp_router_tree.py` | Lifted `CODIRT02` (`132.2 KB`, `38.8×` smaller than `5.1 MB` MLP) from `79.76% → 81.30%` on 1,171 eval cases | **✅ Implemented** |
+| **11** | **Native Multi-GPU parallelism (`--devices 0,1,...`)** | `codi_train.py train-tree`, `train_mlp_router_tree.py`, `codi-studio` | Linearly scales latent extraction and branch training across 2+ GPUs out of the box (`2×` speedup) | **Pending (P1)** |
+| **12** | **Regime-aware Fisher-LDA auto-gating ($N$ vs $D$ & `--clean-intent`)** | `train_mlp_router_tree.py` | Automatically disables Fisher-LDA when `--clean-intent` is active or $N < 1.2 D$ (avoids whitening spectral inversion) | **✅ Implemented** |
+| **13** | **Joint backward without `retain_graph=True` for `--cdnv-loss-weight`** | `tools/train/train_toolpack.py` | Accumulates latent representations per micro-batch for a single joint backward pass, saving ~20% VRAM and training time | **Pending (P1)** |
+| **14** | **Automatic round-1 minority/clarification tool weighting** | `train_toolpack.py`, `state_filter.py` | Inverse-frequency `count^(-0.35)` balancing from step 1 + `Estado: [{...}]` support; lifted clarification/missing-data tool from `0% → 48.5%` | **✅ Implemented** |
+| **15** | **Margin-adaptive `max_k=2` routing (`--route-margin 0.25`)** | `scheduler.py`, `codi_server` | Activates 2 `.toolpack`s only when `p1 - p2 < margin` (`+2.7%` routing recall on 1,171 eval cases) | **✅ Implemented** |
+| **16** | **LoRA `alpha = 2 × r` ratio + parameter-value entropy check under Trie** | `train_toolpack.py`, `codi_runtime` | `alpha = 2r` (`arXiv:2606.08051`) verified in `v4` (`91.1%` `FnName` and `80.2%` `FnExact` conditioned on correct route); Trie entropy check pending | **🟡 Partial (P1)** |
+| **17** | **Full multi-step CODI CoT distillation ($K = 4\text{--}6$ base + `commit_steps = 2..3`)** | `codi_train.py train`, `prepare-base`, `train_toolpack.py` | Distill multi-step CoT into the base `.bacodi` ($K=4\text{--}6$) and test `commit_steps=2..3` per branch to break the ~80% routing ceiling of `codi_k=1` | **Pending (P0)** |
+
+### Measured Progression on 109-Tool Benchmark (290 Live W4 Cases, RTX 3090)
+
+| Metric | Baseline (`v2`) | Wave 1 (`v3`: Boost `3×` + CDNV + Clean-Intent) | Wave 2 (`v4`: + `state_keys` + `alpha=2r` + Minority + Margin `0.25`) | Total Gain |
+|---|---:|---:|---:|---:|
+| **Route accuracy** | `75.2%` | `79.3%` | **`79.7%`** | **`+4.5` pts** |
+| **Global `FnName` (conditional on route)** | `44.4%` | `66.0%` | **`70.0%` (`91.1%` cond.)** | **`+25.6` pts** |
+| **Global `FnExact` (conditional on route)** | `36.0%` | `56.4%` | **`61.6%` (`80.2%` cond.)** | **`+25.6` pts** |
+| **Clarification / missing-data tool** | `0.0%` | `39.4%` | **`48.5%`** | **`+48.5` pts** |
+| **Route TTFT** | `1,227.1 ms` | `47.9 ms` | **`47.2 ms`** | **`26.0×` faster** |
+| **Total end-to-end latency** | `1,392.9 ms` | `1,276.6 ms` | **`360.1 ms`** | **`3.87×` faster** |
+
+### Applicable Literature Notes (arXiv)
+- **#9 Structure-Preserving Context Pruning (TSCG, DTOC, SWE-Pruner / LaMR):** token-dropping compressors break JSON and parameter fidelity in 4B models; use **deterministic schema-preserving slicing** (declarative per-branch `state_keys`) plus entity-aware filtering of long JSON arrays.
+- **#10 Soft-Logit Distillation MLP → Oblique GBDT (`CODIRT02`):** distill soft logits ($T=2$) from the teacher MLP (`5.1 MB`) into compact `CODIRT02` (`~120 KB`) using top $W_1$ directions as INT8 projections to close the accuracy gap at `< 0.01 ms`.
+- **#12 Whitening vs Ledoit-Wolf (*Whitening Not Recommended for Classification Tasks in LLMs*; *Whitening Inverts the Hierarchy*, 2026; *Exact Degeneracy Under Balanced k-Shot Sampling*, 2026):** full whitening inverts spectral hierarchy and amplifies degenerate noise when $N < D$; switch to **analytic Ledoit-Wolf shrinkage** or **centering-only** whenever `--clean-intent` is enabled.
+- **#13 Directional Neural Collapse (*Directional Neural Collapse*; *AnchorSim / Mental Simulation Collapse*; *CSCR*):** applying a **hard-negative directional CDNV** auxiliary loss in a single micro-batch `backward()` prevents latent step collapse without `retain_graph=True`.
+- **#14 Abstention Under Constrained Decoding (*Decomposing Constrained Decoding in Tool-Call Abstention*; *Uncertainty Quantification for Function-Calling*, 2026; *RLAAR*; *ClarifyMT-Bench*):** grammar/Trie constraints can force parameter guessing when required arguments are missing; add a **first-value-token entropy/confidence check** to trigger clarification/abstention instead of hallucinating.
+- **High-Leverage Acceptance Boosters (*How Small Can You Go? Qwen 3.5 4B LoRA*, `arXiv:2606.08051`):**
+  - **Margin-adaptive `max_k=2` routing (`p1 - p2 < 0.25`):** when the router is uncertain between two sibling branches, activate both `.toolpack`s with their merged Trie (already natively supported in `codi-engine`) to recover borderline routing errors.
+  - **LoRA `alpha = 2 × r` + clean structured state:** in `arXiv:2606.08051`, **Qwen 3.5 (4B)** reaches **96.60% F1 / 91.67% Exact Match** on structured parameter extraction using `alpha = 2r` and noise-free structured inputs.
 
