@@ -150,7 +150,20 @@ python3 tools/train/gen_corpus.py \
   --seed 42
 ```
 
+**Qué hace la ruta del teacher**
+
+- **Registros variados:** cada lote pide otra forma de hablar (mensajes cortos, coloquial, indirecto, amable, apurado, con contexto). `--language es_ar` usa voseo rioplatense.
+- **Etiquetas validadas:** se descarta toda fila con parámetros fuera del esquema, fechas relativas donde se pide `YYYY-MM-DD`, valores que el mensaje no dice o nombres internos de funciones en el texto.
+- **Segunda lectura a ciegas (`--teacher-verify`, activa por defecto):** el teacher vuelve a etiquetar cada mensaje sin ver la primera respuesta. Solo quedan los que coinciden. Consume más tokens; se apaga con `--no-teacher-verify`.
+- **Prosa en cuatro temas:** charla, preguntas generales, pedidos de escritura y frases parecidas a las herramientas que no piden ninguna acción. Conviene que la prosa sea entre 30% y 50% del corpus.
+- **Estado parcial (`--state-ratio 0.5`):** la mitad de los pedidos va sin `Estado`, como en un chat real.
+- `--concurrency` fija los pedidos simultáneos y `--teacher-extra-body` agrega campos propios del servidor, por ejemplo `'{"chat_template_kwargs": {"enable_thinking": false}}'` en vLLM con modelos que razonan.
+
+El resumen incluye `teacher_rejected` con la cantidad de descartes por motivo.
+
 ### Modo B — Modo Offline por Plantillas (Sin API Key, Scaffolding y CI)
+
+> **Solo para pruebas y scaffolding.** Este modo arma las frases con el nombre de la función, así que un modelo entrenado con ellas falla ante pedidos naturales. Para un corpus real usá el Modo A.
 
 Con `--offline-template`, el script sintetiza ejemplos deterministas y variados directamente a partir de los tipos JSON Schema (`enum`, `integer`, `number`, `boolean`, `string`, `array`) sin llamadas de red:
 

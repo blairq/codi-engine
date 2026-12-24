@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import json
 import math
 import os
@@ -28,11 +29,14 @@ import random
 import re
 import struct
 import sys
+import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Iterator, Optional, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -394,11 +398,6 @@ _STRING_POOLS: dict[str, dict[str, list[str]]] = {
             "2026-05-15",
             "2026-05-19",
             "2026-05-22",
-            "tomorrow",
-            "next Monday",
-            "next Thursday",
-            "Friday",
-            "today",
         ],
         "time": [
             "08:30",
@@ -443,11 +442,6 @@ _STRING_POOLS: dict[str, dict[str, list[str]]] = {
             "2026-05-15",
             "2026-05-19",
             "2026-05-22",
-            "mañana",
-            "el lunes",
-            "el próximo jueves",
-            "el viernes",
-            "hoy",
         ],
         "time": [
             "08:30",
@@ -489,11 +483,6 @@ _STRING_POOLS: dict[str, dict[str, list[str]]] = {
             "2026-05-04",
             "2026-05-08",
             "2026-05-12",
-            "amanhã",
-            "segunda-feira",
-            "próxima quinta",
-            "sexta-feira",
-            "hoje",
         ],
         "time": ["08:30", "09:00", "10:15", "11:00", "14:00", "15:30", "16:45", "18:00"],
         "channel": ["master", "music", "voice", "alerts", "ambient", "headphones"],
@@ -543,7 +532,7 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             "Help me execute {action}.",
         ],
         "missing_question": "Which value should I use for '{param}' in {tool}?",
-        "missing_state_question": "I could not find '{val}' for '{param}' in the current state. Which available option should I use?",
+        "missing_state_question": "I can't find '{val}' among the available options. Which one should I use?",
         "escalate_prompts": [
             ("Compare our last three architecture proposals and draft a risk mitigation plan.", "multi_step_analysis"),
             ("Design a complete disaster-recovery strategy across three cloud regions with cost estimates.", "complex_planning"),
@@ -647,7 +636,7 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             "Ayudame a ejecutar {action}.",
         ],
         "missing_question": "¿Qué valor querés usar para '{param}' en {tool}?",
-        "missing_state_question": "No encontré '{val}' para '{param}' en el estado actual. ¿Cuál opción disponible querés usar?",
+        "missing_state_question": "No encuentro '{val}' entre las opciones disponibles. ¿Cuál querés usar?",
         "escalate_prompts": [
             ("Compará nuestras últimas tres propuestas de arquitectura y redactá un plan de mitigación de riesgos.", "analisis_multietapa"),
             ("Diseñá una estrategia completa de recuperación ante desastres en tres regiones con estimación de costos.", "planificacion_compleja"),
@@ -744,7 +733,7 @@ _LANG_TEMPLATES: dict[str, dict[str, Any]] = {
             "Pode cuidar de {action}?",
         ],
         "missing_question": "Qual valor devo usar para '{param}' em {tool}?",
-        "missing_state_question": "Não encontrei '{val}' para '{param}' no estado atual. Qual opção disponível devo usar?",
+        "missing_state_question": "Não encontrei '{val}' entre as opções disponíveis. Qual devo usar?",
         "escalate_prompts": [
             ("Compare nossas três propostas de arquitetura e escreva um plano de mitigação de riscos.", "analise_multietapa"),
             ("Desenhe uma estratégia completa de recuperação de desastres em três regiões com custos.", "planejamento_complexo"),
@@ -878,6 +867,9 @@ def _synthesize_param_value(
     return f"{pname}_{rng.randint(10, 999)}"
 
 
+_DATE_OR_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{2}:\d{2}")
+
+
 def _synthesize_dynamic_state(
     tools: Sequence[dict[str, Any]],
     focus_tool: Optional[dict[str, Any]],
@@ -923,7 +915,7 @@ def _synthesize_dynamic_state(
                     if isinstance(synth, str) and synth.strip():
                         target_val = synth.strip()
 
-                if target_val is not None:
+                if target_val is not None and not _DATE_OR_TIME_RE.fullmatch(target_val):
                     list_size = rng.randint(2, 6)
                     candidates: list[str] = [target_val]
                     seen_low = {target_val.lower()}
@@ -1294,6 +1286,7 @@ def _call_openai_chat(
     max_tokens: int = 2048,
     timeout: float = 180.0,
     retries: int = 2,
+    extra_body: Optional[dict[str, Any]] = None,
 ) -> str:
     url = api_base.rstrip("/") + "/chat/completions"
     payload = {
@@ -1304,6 +1297,7 @@ def _call_openai_chat(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
+        **(extra_body or {}),
     }
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
@@ -1488,12 +1482,27 @@ def _match_entity_in_list(val: str, items: Sequence[Any]) -> Optional[int]:
     return None
 
 
+_FREE_TEXT_PARAM_RE = re.compile(r"(^|_)(title|text|message|body|description|notes?|version|revision|query|prompt)$")
+
+
+def _lookup_params(tool: dict[str, Any]) -> list[str]:
+    """Required parameters naming something that must already exist (an id, a service).
+
+    Enum values are valid by schema and free text is new by nature: "I can't find it" makes no sense for them.
+    """
+    return [
+        k for k in tool["required"]
+        if not (tool["properties"].get(k) or {}).get("enum") and not _FREE_TEXT_PARAM_RE.search(k)
+    ]
+
+
 def _generate_state_grounding_contrastive_pairs(
     tool_rows: Sequence[dict[str, Any]],
     missing_param_fn: str,
     language: str,
     rng: random.Random,
     ratio: float,
+    required_by_tool: Optional[dict[str, Sequence[str]]] = None,
 ) -> list[dict[str, Any]]:
     """Build entity-missing-from-state contrastive pairs without extra API calls (1B).
 
@@ -1526,6 +1535,9 @@ def _generate_state_grounding_contrastive_pairs(
                 continue
             for pk, pv in params.items():
                 if not isinstance(pv, str) or not pv.strip():
+                    continue
+                # Asking back about an optional extra is worse than running the call without it.
+                if required_by_tool is not None and pk not in required_by_tool.get(tname, ()):
                     continue
                 if pv.strip().lower() in ("true", "false"):
                     continue
@@ -1600,6 +1612,141 @@ def _generate_state_grounding_contrastive_pairs(
     return out_rows
 
 
+# Batches stay small so a truncated or malformed reply costs a few rows, not a whole tool.
+_TEACHER_BATCH = 12
+_TEACHER_ROUNDS = 4
+
+# One register per batch: a single generic prompt collapses into "Set X to Y" phrasing.
+_TEACHER_STYLES: tuple[str, ...] = (
+    "terse chat messages of 2 to 6 words, lowercase, no final punctuation",
+    "casual spoken requests to a colleague, colloquial verbs and fillers, sometimes no accents or punctuation",
+    "indirect requests: the user states a need or a problem and the action is clearly implied, with every value still stated",
+    "polite full sentences, phrased as questions or favours",
+    "someone in a hurry: abbreviations, a typo here and there, values first and verb last",
+    "requests with a short reason or context before or after the actual order",
+)
+
+_MAGNITUDE_WORDS_RE = re.compile(
+    r"\b(mitad|media|medio|cuarto|hora|horas|m[aá]xim\w*|m[ií]nim\w*|tope|cero|todo|un[ao]?|dos|tres|cuatro|cinco|seis|"
+    r"siete|ocho|nueve|diez|doce|quince|veinte|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|segundos?|"
+    r"half|quarter|hours?|max\w*|min\w*|full|zero|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|seconds?|metade|meia|zero|dois|dez|vinte)\b",
+    re.I,
+)
+
+
+def _fold(text: str) -> str:
+    """Lowercase, accent-free, separator-free text for tolerant value lookups."""
+    norm = unicodedata.normalize("NFKD", text.lower())
+    return re.sub(r"[\s_\-]+", " ", "".join(c for c in norm if not unicodedata.combining(c))).strip()
+
+
+def _validate_teacher_call(tool: dict[str, Any], utterance: str, params: dict[str, Any]) -> tuple[Optional[dict[str, Any]], str]:
+    """Return `(clean_params, "")`, or `(None, reason)` when the label is not supported by schema and text."""
+    props, required = tool["properties"], list(tool["required"])
+    params = {k: v for k, v in params.items() if v is not None and v != ""}
+    unknown = [k for k in params if k not in props]
+    if unknown:
+        return None, "unknown_param"
+    if any(k not in params for k in required):
+        return None, "missing_required"
+    text = _fold(utterance)
+    # Internal identifiers in the text mean the teacher described the API instead of speaking.
+    if tool["name"].lower() in utterance.lower() or any("_" in k and k.lower() in utterance.lower() for k in props):
+        return None, "leaks_api_name"
+
+    clean: dict[str, Any] = {}
+    for k, v in params.items():
+        spec = props[k]
+        ptype = str(spec.get("type") or "string").lower()
+        if isinstance(spec.get("enum"), list) and spec["enum"]:
+            if v not in spec["enum"]:
+                return None, "bad_enum"
+        elif ptype == "boolean":
+            if not isinstance(v, bool):
+                return None, "bad_type"
+        elif ptype in ("integer", "number"):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or (ptype == "integer" and float(v) != int(v)):
+                return None, "bad_type"
+            if v < spec.get("minimum", v) or v > spec.get("maximum", v):
+                return None, "out_of_range"
+            v = int(v) if float(v) == int(v) else v
+            digits = f"{abs(v):g}"
+            if not re.search(rf"(?<!\d){re.escape(digits)}(?!\d)", utterance.replace(",", ".")) and not _MAGNITUDE_WORDS_RE.search(utterance):
+                return None, "ungrounded_number"
+        elif ptype == "string":
+            v = str(v).strip()
+            desc = str(spec.get("description") or "")
+            if "YYYY-MM-DD" in desc:
+                m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", v)
+                if not m:
+                    return None, "bad_date"
+                try:
+                    datetime.date(*(int(g) for g in m.groups()))
+                except ValueError:
+                    return None, "bad_date"
+                if v not in utterance and not (m.group(1) in utterance and re.search(rf"(?<!\d)0?{int(m.group(3))}(?!\d)", utterance)):
+                    return None, "ungrounded_date"
+            elif "HH:MM" in desc:
+                m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", v)
+                if not m:
+                    return None, "bad_time"
+                hour = int(m.group(1))
+                if not re.search(rf"(?<!\d)0?({hour}|{hour % 12 or 12})(?!\d)", utterance) and not re.search(r"mediod[ií]a|medianoche|noon|midnight", utterance, re.I):
+                    return None, "ungrounded_time"
+            elif _fold(v) not in text:
+                return None, "ungrounded_string"
+        clean[k] = v
+    # Keep schema order so equal calls always serialize identically.
+    return {k: clean[k] for k in props if k in clean}, ""
+
+
+def _teacher_rounds(
+    label: str,
+    want: int,
+    make_prompt: Any,
+    accept: Any,
+    ask: Any,
+    concurrency: int,
+    judge: Any = None,
+) -> list[Any]:
+    """Collect `want` accepted items, re-asking for the shortfall.
+
+    `accept(item)` returns a row or None; `judge(rows)` returns the rows that survive a blind second reading.
+    """
+    kept: list[Any] = []
+    seen: set[str] = set()
+    for rnd in range(_TEACHER_ROUNDS):
+        short = want - len(kept)
+        if short <= 0:
+            break
+        n_batches = max(1, math.ceil(short * 1.25 / _TEACHER_BATCH))
+        avoid = [r["utterance"] for r in kept[-12:]]
+        prompts = [make_prompt(_TEACHER_BATCH, rnd * 7 + b, avoid) for b in range(n_batches)]
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
+            replies = list(ex.map(ask, prompts))
+        fresh: list[Any] = []
+        for raw in replies:
+            try:
+                items = _extract_json_array(raw)
+            except ValueError:
+                continue  # an unusable batch is re-asked in the next round
+            for item in items:
+                row = accept(item)
+                key = _fold(row["utterance"]) if row else ""
+                if row and key and key not in seen:
+                    seen.add(key)
+                    fresh.append(row)
+        if judge and fresh:
+            chunks = [fresh[i:i + _TEACHER_BATCH] for i in range(0, len(fresh), _TEACHER_BATCH)]
+            with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
+                fresh = [row for part in ex.map(judge, chunks) for row in part]
+        kept.extend(fresh)
+    if len(kept) < want:
+        print(f"[gen_corpus] WARNING {label}: only {len(kept)}/{want} valid examples after {_TEACHER_ROUNDS} rounds", flush=True)
+    return kept[:want]
+
+
 def _generate_with_teacher_api(
     *,
     tools: Sequence[dict[str, Any]],
@@ -1617,225 +1764,305 @@ def _generate_with_teacher_api(
     max_tokens: int,
     timeout: float,
     retries: int,
+    rng: random.Random,
+    state_ratio: float = 0.5,
+    concurrency: int = 6,
+    extra_body: Optional[dict[str, Any]] = None,
+    rejected: Optional[dict[str, int]] = None,
+    verify: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Ask the teacher for utterances and labels only; validation and `State` are done here."""
     sys_msg = (
-        "You generate diverse, realistic, high-quality synthetic training data in strict JSON array format. "
-        "Return ONLY a valid JSON array with no markdown commentary."
+        "You write realistic messages that real people type or dictate to an assistant. "
+        "You never describe an API. Return ONLY a valid JSON array with no markdown commentary."
     )
     lang = (language or "en_us").strip()
-    lang_guide = _language_instruction(lang)
+    persona = f"Target language & regional persona: {_language_instruction(lang)}\n"
     state_lbl = _state_label(lang)
+    _, _, base_pools = _lang_pack(lang)
+    rejected = rejected if rejected is not None else {}
+    lock = threading.Lock()
+    slots = threading.Semaphore(max(1, concurrency))  # tools run in parallel but share one request budget
+
+    def ask(prompt: str, temp: Optional[float] = None, system: str = sys_msg) -> str:
+        with slots:
+            return _call_openai_chat(
+                api_base=api_base, api_key=api_key, model=model, system_prompt=system, user_prompt=prompt,
+                temperature=temperature if temp is None else temp, max_tokens=max_tokens, timeout=timeout,
+                retries=retries, extra_body=extra_body,
+            )
+
+    catalog = "\n".join(
+        f"- {t['name']}: {t['description']} Schema: {json.dumps(t['properties'], ensure_ascii=False)}" for t in tools
+    )
+
+    def blind_read(rows: list[Any], agrees: Any) -> list[Any]:
+        """Label the bare messages again without showing the first label; keep only what both readings support."""
+        listing = "\n".join(f"{n}. {json.dumps(r['utterance'], ensure_ascii=False)}" for n, r in enumerate(rows, 1))
+        raw = ask(
+            f"Actions an assistant can execute:\n{catalog}\n\nMessages:\n{listing}\n\n"
+            "For each message decide which single action the user orders right now, or \"none\" when it is conversation, a question "
+            "about a topic, or anything no action covers. Extract only parameters the message states, using schema values "
+            "(dates YYYY-MM-DD, times HH:MM); leave out what is not stated, never assume a default. In evidence copy the exact words "
+            "of the message that state each parameter. Set natural=false when no real person would say it "
+            "or it makes no sense.\n"
+            'Return a JSON array with one object per message: {"n": 1, "action": "...", "parameters": {...}, "evidence": {"<param>": "<exact words>"}, "natural": true}.',
+            temp=0.0,
+            system="You are a strict annotator. Return ONLY a valid JSON array.",
+        )
+        try:
+            verdicts = {int(v["n"]): v for v in _extract_json_array(raw) if str(v.get("n", "")).isdigit()}
+        except ValueError:
+            verdicts = {}
+        out = []
+        for n, row in enumerate(rows, 1):
+            v = verdicts.get(n)
+            if v is None:
+                drop("judge_no_answer")
+            elif v.get("natural") is False:
+                drop("judge_unnatural")
+            elif not agrees(row, str(v.get("action") or "none"), v.get("parameters") if isinstance(v.get("parameters"), dict) else {}):
+                drop("judge_disagrees")
+            elif not has_evidence(row, v.get("evidence")):
+                drop("judge_no_evidence")
+            else:
+                out.append(row)
+        return out
+
+    def same_params(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        def norm(d: dict[str, Any]) -> dict[str, str]:
+            return {k: _fold(f"{v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v))
+                    for k, v in d.items() if v is not None and v != ""}
+        return norm(a) == norm(b)
+
+    def has_evidence(row: dict[str, Any], evidence: Any) -> bool:
+        """Every parameter must be backed by words of the message, each value by its own words."""
+        quotes = {k: _fold(str((evidence if isinstance(evidence, dict) else {}).get(k) or "")) for k in row.get("params", {})}
+        text = _fold(row["utterance"])
+        return all(q and q in text for q in quotes.values()) and len(set(quotes.values())) == len(quotes)
+
+    def judge_with(agrees: Any) -> Any:
+        return (lambda rows: blind_read(rows, agrees)) if verify else None
+
+    def per_tool_parallel(items: Sequence[dict[str, Any]], fn: Any) -> Iterator[tuple[int, dict[str, Any], list[Any]]]:
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
+            for n, (tool, got) in enumerate(zip(items, ex.map(fn, items)), start=1):
+                yield n, tool, got
+
+    def style_of(i: int) -> str:
+        return f"Register for this batch: {_TEACHER_STYLES[i % len(_TEACHER_STYLES)]}.\n"
+
+    def avoid_of(avoid: list[str]) -> str:
+        return f"Do not repeat or lightly reword any of these: {json.dumps(avoid, ensure_ascii=False)}\n" if avoid else ""
+
+    def drop(reason: str) -> None:
+        with lock:
+            rejected[reason] = rejected.get(reason, 0) + 1
+
+    def build_row(utt: str, state: Optional[dict[str, Any]], completion: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "prompt": format_chatml_prompt(utt, state, lang),
+            "completion": completion,
+            "kind": "tool",
+            **extra,
+            "user_text": f"{state_lbl}: {json.dumps(state, ensure_ascii=False)}\n{utt}" if state else utt,
+            "state": state or {},
+        }
+
+    speech_rules = (
+        "Rules:\n"
+        "- Never mention function names, parameter names or JSON; speak like a person.\n"
+        "- Refer to enum values the way people say them in the target language; use the raw value only occasionally.\n"
+        "- Every parameter value must be recoverable from the message alone. Omit optional parameters the message does not state.\n"
+        "- Copy names, titles, ids and versions verbatim into the parameters. Invent varied, believable ones.\n"
+        "- Calendar dates: always absolute with day, month and year (vary '3 de junio de 2026', '2026-06-03', '3/6/2026'); never relative.\n"
+        "- Use the verbs people really use for this action, not the persona's sample verbs; one plain request per message.\n"
+        "- Vary verbs, word order and length; no two messages may share the same opening.\n"
+    )
 
     # 1. Exact tool calls
     _tp(f'fase=generar_tools detalle="Generating {len(tools) * per_tool} exact tool examples ({lang}) via {model}"')
-    _tp(f'hecho=0 total={max(1, len(tools))} unidad=herramientas detalle="({lang}) starting"')
     tool_rows: list[dict[str, Any]] = []
     t_stage = time.time()
-    for idx, tool in enumerate(tools, start=1):
-        t0 = time.time()
-        print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) Pidiendo {per_tool} ejemplos para '{tool['name']}'...", flush=True)
-        coverage_hint = _build_teacher_coverage_hint(tool)
-        hint_block = f"Coverage requirements:\n{coverage_hint}\n" if coverage_hint else ""
-        prompt = (
-            f"Target language & regional persona: {lang_guide}\n"
-            f"Generate {per_tool} diverse, realistic user commands for tool `{tool['name']}` matching that exact regional style.\n"
-            f"Description: {tool['description']}\n"
-            f"Parameters schema: {json.dumps({'properties': tool['properties'], 'required': tool['required']}, ensure_ascii=False)}\n"
-            f"{hint_block}"
-            f"Keep parameter keys and enum values exact per the schema, while writing user_message naturally in the target regional style.\n"
-            f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"parameters\": {{...}}}}."
-        )
-        raw = _call_openai_chat(
-            api_base=api_base, api_key=api_key, model=model,
-            system_prompt=sys_msg, user_prompt=prompt,
-            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
-        )
-        added = 0
-        sample_preview = ""
-        for item in _extract_json_array(raw)[:per_tool]:
-            st = item.get("state") if isinstance(item.get("state"), dict) else {}
-            utt = str(item.get("user_message") or "").strip()
-            params = item.get("parameters") if isinstance(item.get("parameters"), dict) else {}
-            if not utt:
-                continue
-            tool_rows.append(
-                {
-                    "prompt": format_chatml_prompt(utt, st, lang),
-                    "completion": format_tool_call(tool["name"], params),
-                    "kind": "tool",
-                    "tool": tool["name"],
-                    "category": "tool",
-                    "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
-                    "state": st,
-                }
+    others = {t["name"]: "; ".join(f"{o['name']}: {o['description']}" for o in tools if o is not t) for t in tools}
+
+    def collect_calls(tool: dict[str, Any]) -> list[Any]:
+        hint = _build_teacher_coverage_hint(tool)
+
+        def tool_prompt(n: int, i: int, avoid: list[str]) -> str:
+            return (
+                f"{persona}{style_of(i)}"
+                f"Write {n} messages asking for this single action: {tool['description']}\n"
+                f"Parameters schema: {json.dumps({'properties': tool['properties'], 'required': tool['required']}, ensure_ascii=False)}\n"
+                f"Each message must be unmistakably about this action and not one of these: {others[tool['name']]}\n"
+                f"{speech_rules}{hint}\n{avoid_of(avoid)}"
+                f'Return a JSON array of objects: {{"user_message": "...", "parameters": {{...}}}}.'
             )
-            if not sample_preview:
-                p_str = ", ".join(f"{k}={v}" for k, v in list(params.items())[:3])
-                sample_preview = f'"{utt[:65]}" -> {tool["name"]}({p_str})'
-            added += 1
-        dt = time.time() - t0
-        eta = _fmt_eta(time.time() - t_stage, idx, len(tools))
-        print(
-            f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) '{tool['name']}' -> +{added}/{per_tool} en {dt:.1f}s "
-            f"(acum={len(tool_rows)}, ETA ~{eta}) | ej: {sample_preview}",
-            flush=True,
+
+        def tool_accept(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+            utt = str(item.get("user_message") or "").strip()
+            raw_params = item.get("parameters")
+            if not utt or not isinstance(raw_params, dict):
+                drop("malformed")
+                return None
+            params, why = _validate_teacher_call(tool, utt, raw_params)
+            if params is None:
+                drop(why)
+                return None
+            return {"utterance": utt, "params": params}
+
+        return _teacher_rounds(
+            f"{tool['name']} ({lang})", per_tool, tool_prompt, tool_accept, ask, concurrency,
+            judge_with(lambda row, action, params: action == tool["name"] and same_params(params, row["params"])),
         )
-        _tp(f'hecho={idx} total={len(tools)} unidad=herramientas detalle="({lang}) {tool["name"]} (+{added}, ETA ~{eta})"')
+
+    for idx, tool, items in per_tool_parallel(tools, collect_calls):
+        # Distractors in `State` come from values the teacher really used, not `service_430` fillers.
+        pools = {
+            **{k: sorted({str(r["params"][k]) for r in items if k in r["params"]}) for k, s in tool["properties"].items()
+               if str(s.get("type") or "string") == "string" and not s.get("enum")},
+        }
+        pools = {**{k: v for k, v in pools.items() if len(v) >= 3}, **base_pools}
+        for i, it in enumerate(items):
+            state = (
+                _synthesize_dynamic_state(tools, tool, rng, pools, i, selected_params=it["params"])
+                if rng.random() < state_ratio else None
+            )
+            tool_rows.append(build_row(
+                it["utterance"], state, format_tool_call(tool["name"], it["params"]), tool=tool["name"], category="tool",
+            ))
+        eta = _fmt_eta(time.time() - t_stage, idx, len(tools))
+        print(f"[gen_corpus] [{idx}/{len(tools)}] ({lang}) {tool['name']} +{len(items)}/{per_tool} | ej: {items[0]['utterance'][:80] if items else '-'}", flush=True)
+        _tp(f'hecho={idx} total={len(tools)} unidad=herramientas detalle="({lang}) {tool["name"]} (+{len(items)}, ETA ~{eta})"')
     _tp(f'resultado="ok generar_tools: {len(tool_rows)} examples ({lang}) in {time.time() - t_stage:.1f}s"')
 
     # 2. Missing parameter cases
     _tp(f'fase=generar_missing detalle="Generating missing-parameter examples ({missing_param_fn}, {lang})"')
     missing_rows: list[dict[str, Any]] = []
     eligible = [t for t in tools if t["required"]] if (missing_per_tool > 0 and missing_param_fn) else []
-    _tp(f'hecho=0 total={max(1, len(eligible))} unidad=herramientas detalle="({lang}) missing params"')
-    t_stage = time.time()
-    for idx, tool in enumerate(eligible, start=1):
-        t0 = time.time()
-        print(f"[gen_corpus] missing [{idx}/{len(eligible)}] ({lang}) Pidiendo {missing_per_tool} aclaraciones para '{tool['name']}'...", flush=True)
-        prompt = (
-            f"Target language & regional persona: {lang_guide}\n"
-            f"Generate {missing_per_tool} incomplete user requests for tool `{tool['name']}` where one required "
-            f"parameter from {tool['required']} is genuinely missing. Both user_message and question must use the target regional style.\n"
-            f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", "
-            f"\"missing\": \"<param_name>\", \"question\": \"<concise clarification question>\"}}."
-        )
-        raw = _call_openai_chat(
-            api_base=api_base, api_key=api_key, model=model,
-            system_prompt=sys_msg, user_prompt=prompt,
-            temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
-        )
-        added = 0
-        sample_preview = ""
-        for item in _extract_json_array(raw)[:missing_per_tool]:
-            st = item.get("state") if isinstance(item.get("state"), dict) else {}
-            utt = str(item.get("user_message") or "").strip()
-            miss = str(item.get("missing") or tool["required"][0]).strip()
-            q = str(item.get("question") or "").strip()
-            if not utt:
-                continue
-            missing_rows.append(
-                {
-                    "prompt": format_chatml_prompt(utt, st, lang),
-                    "completion": format_tool_call(missing_param_fn, {"missing": miss, "question": q}),
-                    "kind": "tool",
-                    "tool": tool["name"],
-                    "called_function": missing_param_fn,
-                    "category": "missing_param",
-                    "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
-                    "state": st,
-                }
+
+    def collect_missing(tool: dict[str, Any]) -> list[Any]:
+        quotas = _split_count(missing_per_tool, len(tool["required"]))
+        return [row for omit, n in zip(tool["required"], quotas) if n > 0 for row in collect_omitting(tool, omit, n)]
+
+    def collect_omitting(tool: dict[str, Any], omit: str, want: int) -> list[Any]:
+        def miss_prompt(n: int, i: int, avoid: list[str]) -> str:
+            # The caller decides what is left out: asked to choose, teachers state everything and mislabel it.
+            rest = {k: v for k, v in tool["properties"].items() if k != omit}
+            must = [k for k in tool["required"] if k != omit]
+            return (
+                f"{persona}{style_of(i)}"
+                f"Write {n} messages asking for this action: {tool['description']}\n"
+                f"In every message the user forgot to say the {omit} ({tool['properties'][omit].get('description') or omit}). "
+                f"The message must not contain it, imply it, or comment on its absence: the user does not notice.\n"
+                + (f"The user does state: {must}. Schema of what may be stated: {json.dumps(rest, ensure_ascii=False)}\n" if rest else "")
+                + "- Never mention function names, parameter names or JSON; speak like a person. Vary verbs and openings.\n"
+                "- Calendar dates: always absolute with day, month and year.\n"
+                f"{avoid_of(avoid)}"
+                f"'known' holds only what the message states, using exact schema types and enum values.\n"
+                f"'question' is the short, friendly question an assistant asks back to get the {omit}, in the target language, "
+                f"without internal names.\n"
+                f'Return a JSON array of objects: {{"user_message": "...", "known": {{...}}, "missing": "{omit}", "question": "..."}}.'
             )
-            if not sample_preview:
-                sample_preview = f'"{utt[:60]}" -> falta {miss}'
-            added += 1
-        eta = _fmt_eta(time.time() - t_stage, idx, len(eligible))
-        print(
-            f"[gen_corpus] missing [{idx}/{len(eligible)}] ({lang}) '{tool['name']}' -> +{added}/{missing_per_tool} "
-            f"en {time.time() - t0:.1f}s (ETA ~{eta}) | ej: {sample_preview}",
-            flush=True,
+
+        def miss_accept(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+            utt, miss, q = (str(item.get(k) or "").strip() for k in ("user_message", "missing", "question"))
+            known = item.get("known") if isinstance(item.get("known"), dict) else {}
+            if not utt or not q or miss != omit or known.get(miss) not in (None, ""):
+                drop("bad_missing")
+                return None
+            # The stated part must be as solid as a full call, minus the omitted parameter.
+            partial = {**tool, "required": [r for r in tool["required"] if r != miss]}
+            params, why = _validate_teacher_call(partial, utt, {k: v for k, v in known.items() if k != miss and k in tool["properties"]})
+            if params is None:
+                drop(f"missing_{why}")
+                return None
+            enum = tool["properties"][miss].get("enum") or []
+            if any(re.search(rf"\b{re.escape(_fold(str(e)))}\b", _fold(utt)) for e in enum):
+                drop("missing_is_stated")
+                return None
+            return {"utterance": utt, "missing": miss, "question": q}
+
+        return _teacher_rounds(
+            f"missing {omit} in {tool['name']} ({lang})", want, miss_prompt, miss_accept, ask, concurrency,
+            judge_with(lambda row, action, params: action == tool["name"] and params.get(row["missing"]) in (None, "")),
         )
-        _tp(f'hecho={idx} total={max(1, len(eligible))} unidad=herramientas detalle="({lang}) {tool["name"]} (ETA ~{eta})"')
+
+    for idx, tool, items in per_tool_parallel(eligible, collect_missing):
+        for it in items:
+            missing_rows.append(build_row(
+                it["utterance"], None,
+                format_tool_call(missing_param_fn, {"missing": it["missing"], "question": it["question"]}),
+                tool=tool["name"], called_function=missing_param_fn, category="missing_param",
+            ))
+        _tp(f'hecho={idx} total={len(eligible)} unidad=herramientas detalle="({lang}) {tool["name"]} (+{len(items)})"')
     if not eligible:
         _tp('hecho=1 total=1 unidad=herramientas detalle="Skipped"')
     _tp(f'resultado="ok generar_missing: {len(missing_rows)} examples ({lang})"')
 
-    # 3. Escalation cases (chunked <= 15 per call for fast progress & zero truncation)
+    # 3. Escalation cases
     _tp(f'fase=generar_escalate detalle="Generating {escalate_count} escalation examples ({escalate_fn}, {lang})"')
     escalate_rows: list[dict[str, Any]] = []
     if escalate_count > 0 and escalate_fn:
-        tool_names = [t["name"] for t in tools]
-        chunk_sz = 15
-        n_chunks = max(1, (escalate_count + chunk_sz - 1) // chunk_sz)
-        _tp(f'hecho=0 total={n_chunks} unidad=lotes detalle="({lang}) escalate"')
-        for ci in range(n_chunks):
-            want = min(chunk_sz, escalate_count - len(escalate_rows))
-            if want <= 0:
-                break
-            t0 = time.time()
-            print(f"[gen_corpus] escalate [{ci + 1}/{n_chunks}] ({lang}) Pidiendo {want} ejemplos de escalado...", flush=True)
-            prompt = (
-                f"Target language & regional persona: {lang_guide}\n"
-                f"Generate {want} complex, multi-step, or out-of-scope requests in that exact regional style that CANNOT be solved by "
-                f"any single tool in {tool_names} and should be escalated via `{escalate_fn}`.\n"
-                f"Return a JSON array of objects: {{\"state\": {{...}}, \"user_message\": \"...\", \"reason\": \"<short_snake_case_reason>\"}}."
+        def esc_prompt(n: int, i: int, avoid: list[str]) -> str:
+            return (
+                f"{persona}{style_of(i)}"
+                f"Write {n} complex, multi-step or out-of-scope requests that no single one of these actions can solve: "
+                f"{[t['description'] for t in tools]}\n{avoid_of(avoid)}"
+                f'Return a JSON array of objects: {{"user_message": "...", "reason": "<short_snake_case_reason>"}}.'
             )
-            raw = _call_openai_chat(
-                api_base=api_base, api_key=api_key, model=model,
-                system_prompt=sys_msg, user_prompt=prompt,
-                temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
-            )
-            sample_preview = ""
-            for item in _extract_json_array(raw)[:want]:
-                st = item.get("state") if isinstance(item.get("state"), dict) else {}
-                utt = str(item.get("user_message") or "").strip()
-                reason = str(item.get("reason") or "complex_request").strip()
-                if not utt:
-                    continue
-                escalate_rows.append(
-                    {
-                        "prompt": format_chatml_prompt(utt, st, lang),
-                        "completion": format_tool_call(escalate_fn, {"reason": reason}),
-                        "kind": "tool",
-                        "tool": escalate_fn,
-                        "called_function": escalate_fn,
-                        "category": "escalate",
-                        "user_text": f"{state_lbl}: {json.dumps(st, ensure_ascii=False)}\n{utt}" if st else utt,
-                        "state": st,
-                    }
-                )
-                if not sample_preview:
-                    sample_preview = f'"{utt[:60]}" -> {reason}'
-            print(f"[gen_corpus] escalate [{ci + 1}/{n_chunks}] ({lang}) acum={len(escalate_rows)} ({time.time() - t0:.1f}s) | ej: {sample_preview}", flush=True)
-            _tp(f'hecho={ci + 1} total={n_chunks} unidad=lotes detalle="({lang}) escalate={len(escalate_rows)}"')
-    else:
-        _tp('hecho=1 total=1 unidad=lotes detalle="Skipped"')
+
+        def esc_accept(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+            utt = str(item.get("user_message") or "").strip()
+            return {"utterance": utt, "reason": str(item.get("reason") or "complex_request").strip()} if utt else None
+
+        for it in _teacher_rounds(f"escalate ({lang})", escalate_count, esc_prompt, esc_accept, ask, concurrency):
+            escalate_rows.append(build_row(
+                it["utterance"], None, format_tool_call(escalate_fn, {"reason": it["reason"]}),
+                tool=escalate_fn, called_function=escalate_fn, category="escalate",
+            ))
+    _tp('hecho=1 total=1 unidad=etapas detalle="escalate"')
     _tp(f'resultado="ok generar_escalate: {len(escalate_rows)} examples ({lang})"')
 
-    # 4. General prose negatives (chunked <= 15 per call)
-    _tp(f'fase=generar_prosa detalle="Generating {prose_count} general prose negative examples ({lang})"')
+    # 4. Prose negatives: small talk, general questions, and look-alikes that mention the tools' world
+    _tp(f'fase=generar_prosa detalle="Generating {prose_count} prose negative examples ({lang})"')
     prose_rows: list[dict[str, Any]] = []
+    actions = [t["description"] for t in tools]
+    topics = (
+        ("small_talk", 3, "relaxed small talk: greetings, how is it going, jokes, teasing, mood, complaints, gossip, thanks, goodbyes, slang"),
+        ("general", 3, "everyday and general-knowledge questions: cooking, travel, history, science, sports, health, language, work"),
+        ("near_domain", 3, f"questions or comments that share vocabulary with these actions but ask for NO action, "
+                        f"such as definitions, opinions, anecdotes, how-to questions or past events: {actions}"),
+        ("writing", 1, "writing, coding, translation, summarizing and brainstorming favours"),
+    )
     if prose_count > 0:
-        chunk_sz = 15
-        n_chunks = max(1, (prose_count + chunk_sz - 1) // chunk_sz)
-        _tp(f'hecho=0 total={n_chunks} unidad=lotes detalle="({lang}) prose"')
-        for ci in range(n_chunks):
-            want = min(chunk_sz, prose_count - len(prose_rows))
-            if want <= 0:
-                break
-            t0 = time.time()
-            print(f"[gen_corpus] prose [{ci + 1}/{n_chunks}] ({lang}) Pidiendo {want} pares de prosa (clase 0)...", flush=True)
-            prompt = (
-                f"Target language & regional persona: {lang_guide}\n"
-                f"Generate {want} diverse general-knowledge or conversational Q&A pairs in that exact regional style, unrelated to tool calling.\n"
-                f"Return a JSON array of objects: {{\"user_message\": \"...\", \"answer\": \"<concise 1-2 sentence answer>\"}}."
-            )
-            raw = _call_openai_chat(
-                api_base=api_base, api_key=api_key, model=model,
-                system_prompt=sys_msg, user_prompt=prompt,
-                temperature=temperature, max_tokens=max_tokens, timeout=timeout, retries=retries,
-            )
-            sample_preview = ""
-            for item in _extract_json_array(raw)[:want]:
-                utt = str(item.get("user_message") or "").strip()
-                ans = str(item.get("answer") or "").strip()
-                if not utt or not ans:
-                    continue
-                prose_rows.append(
-                    {
-                        "prompt": format_chatml_prompt(utt, None, lang),
-                        "completion": f"{ans}{CHATML_IM_END}",
-                        "kind": "prose",
-                        "branch": "prose",
-                        "category": "prose",
-                        "user_text": utt,
-                    }
+        total_w = sum(w for _, w, _ in topics)
+        quotas = [prose_count * w // total_w for _, w, _ in topics]
+        quotas[0] += prose_count - sum(quotas)
+        for (topic, _, desc), n_topic in zip(topics, quotas):
+            if n_topic <= 0:
+                continue
+
+            def prose_prompt(n: int, i: int, avoid: list[str], desc: str = desc) -> str:
+                return (
+                    f"{persona}{style_of(i)}"
+                    f"Write {n} messages of this kind: {desc}.\n"
+                    f"None may ask an assistant to carry out any of these actions: {actions}\n{avoid_of(avoid)}"
+                    f'Return a JSON array of objects: {{"user_message": "...", "answer": "<natural 1-2 sentence reply in the same language>"}}.'
                 )
-                if not sample_preview:
-                    sample_preview = f'Q: "{utt[:50]}" -> A: "{ans[:45]}"'
-            print(f"[gen_corpus] prose [{ci + 1}/{n_chunks}] ({lang}) acum={len(prose_rows)} ({time.time() - t0:.1f}s) | ej: {sample_preview}", flush=True)
-            _tp(f'hecho={ci + 1} total={n_chunks} unidad=lotes detalle="({lang}) prose={len(prose_rows)}"')
-    else:
-        _tp('hecho=1 total=1 unidad=lotes detalle="Skipped"')
+
+            def prose_accept(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+                utt, ans = str(item.get("user_message") or "").strip(), str(item.get("answer") or "").strip()
+                return {"utterance": utt, "answer": ans} if utt and ans else None
+
+            for it in _teacher_rounds(f"prose/{topic} ({lang})", n_topic, prose_prompt, prose_accept, ask, concurrency,
+                                      judge_with(lambda row, action, params: action == "none")):
+                prose_rows.append({
+                    "prompt": format_chatml_prompt(it["utterance"], None, lang),
+                    "completion": f"{it['answer']}{CHATML_IM_END}",
+                    "kind": "prose", "branch": "prose", "category": "prose", "topic": topic, "user_text": it["utterance"],
+                })
+            _tp(f'hecho={len(prose_rows)} total={prose_count} unidad=ejemplos detalle="({lang}) {topic}"')
     _tp(f'resultado="ok generar_prosa: {len(prose_rows)} examples ({lang})"')
 
     return tool_rows, missing_rows, escalate_rows, prose_rows
@@ -1899,6 +2126,10 @@ def generate_corpus(
     mini_encoder_path: Optional[str | Path] = None,
     online_dedup_cos: float = 0.97,
     tokenizer_id: Optional[str] = None,
+    state_ratio: float = 0.5,
+    concurrency: int = 6,
+    teacher_extra_body: Optional[dict[str, Any]] = None,
+    teacher_verify: bool = True,
 ) -> dict[str, Any]:
     """Generate a balanced, deduplicated JSONL corpus for any `tools_schema.json`.
 
@@ -1949,8 +2180,15 @@ def generate_corpus(
     escalate_rows: list[dict[str, Any]] = []
     prose_rows: list[dict[str, Any]] = []
 
+    rejected: dict[str, int] = {}
+
     # Stages 2..5: Generate categories across all selected languages
     if offline_template:
+        print(
+            "[gen_corpus] WARNING: --offline-template builds sentences out of function names. It is meant for tests and "
+            "scaffolding; models trained on it miss natural requests. Use a teacher endpoint for a real corpus.",
+            flush=True,
+        )
         _tp(f'fase=generar_tools detalle="Synthesizing {len(tools) * per_tool} exact tool examples ({lang_str})"')
         for lcode, n_pt in zip(langs, pt_splits):
             if n_pt > 0:
@@ -2012,6 +2250,12 @@ def generate_corpus(
                 max_tokens=max_tokens,
                 timeout=timeout,
                 retries=retries,
+                rng=rng,
+                state_ratio=state_ratio,
+                concurrency=concurrency,
+                extra_body=teacher_extra_body,
+                rejected=rejected,
+                verify=teacher_verify,
             )
             for grp, dest in ((tr, tool_rows), (mr, missing_rows), (er, escalate_rows), (pr, prose_rows)):
                 for r in grp:
@@ -2056,6 +2300,7 @@ def generate_corpus(
         language=langs[0],
         rng=rng,
         ratio=grounding_missing_ratio,
+        required_by_tool={t["name"]: _lookup_params(t) for t in tools},
     )
     kept = list(kept_base) + grounding_missing_rows
     _tp(
@@ -2131,6 +2376,7 @@ def generate_corpus(
         "state_grounding_missing": len(grounding_missing_rows),
         "by_category": by_category,
         "dedup": dedup_stats,
+        "teacher_rejected": rejected,
         "capacity_audit": capacity_audit,
     }
     if mini_encoder_stats is not None:
@@ -2175,6 +2421,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-tokens", type=int, default=2048, help="Teacher max tokens per batch (default: 2048).")
     ap.add_argument("--timeout", type=float, default=180.0, help="HTTP timeout in seconds (default: 180).")
     ap.add_argument("--retries", type=int, default=2, help="HTTP retry count (default: 2).")
+    ap.add_argument("--concurrency", type=int, default=6, help="Parallel teacher requests (default: 6).")
+    ap.add_argument(
+        "--state-ratio", type=float, default=0.5,
+        help="Fraction of teacher tool examples that carry a State block (default: 0.5).",
+    )
+    ap.add_argument(
+        "--teacher-verify", action=argparse.BooleanOptionalAction, default=True,
+        help="Have the teacher re-label every message blind and keep only matching labels (default: on).",
+    )
+    ap.add_argument(
+        "--teacher-extra-body", type=json.loads, default=None,
+        help='Extra JSON merged into teacher requests, e.g. \'{"chat_template_kwargs": {"enable_thinking": false}}\'.',
+    )
     ap.add_argument("--per-tool", type=int, default=20, help="Exact tool-call examples per tool (default: 20).")
     ap.add_argument("--missing-per-tool", type=int, default=4, help="Missing-parameter examples per tool (default: 4).")
     ap.add_argument("--escalate-count", type=int, default=20, help="Escalation/derivation examples (default: 20).")
@@ -2279,6 +2538,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         grounding_missing_ratio=args.grounding_missing_ratio,
         mini_encoder_path=args.mini_encoder,
         online_dedup_cos=args.online_dedup_cos,
+        state_ratio=args.state_ratio,
+        concurrency=args.concurrency,
+        teacher_extra_body=args.teacher_extra_body,
+        teacher_verify=args.teacher_verify,
     )
     if args.audit_cdnv_bacodi:
         from .corpus_tools import format_cdnv_report, run_cdnv_diagnostic

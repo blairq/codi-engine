@@ -150,7 +150,20 @@ python3 tools/train/gen_corpus.py \
   --seed 42
 ```
 
+**What the teacher path does**
+
+- **Varied registers:** every batch asks for a different way of speaking (terse, colloquial, indirect, polite, hurried, with context). `--language es_ar` uses Rioplatense voseo.
+- **Validated labels:** rows are dropped when parameters fall outside the schema, dates are relative where `YYYY-MM-DD` is required, a value is not stated in the message, or internal function names leak into the text.
+- **Blind second reading (`--teacher-verify`, on by default):** the teacher labels each message again without seeing the first label, and only matching rows are kept. It costs extra tokens; turn it off with `--no-teacher-verify`.
+- **Prose in four topics:** small talk, general questions, writing favours, and tool look-alikes that request no action. Aim for prose to be 30% to 50% of the corpus.
+- **Partial state (`--state-ratio 0.5`):** half of the requests carry no `State`, as in a real chat.
+- `--concurrency` sets the parallel requests and `--teacher-extra-body` adds server-specific fields, such as `'{"chat_template_kwargs": {"enable_thinking": false}}'` on vLLM with reasoning models.
+
+The summary reports `teacher_rejected` with the number of drops per reason.
+
 ### Mode B — Offline Template Mode (Zero API Key, Instant Scaffolding & CI)
+
+> **For tests and scaffolding only.** This mode builds sentences out of the function name, so a model trained on them misses natural requests. Use Mode A for a real corpus.
 
 Pass `--offline-template` to synthesize diverse, deterministic JSONL examples directly from JSON Schema types (`enum`, `integer`, `number`, `boolean`, `string`, `array`) with zero external network calls:
 
