@@ -1,0 +1,124 @@
+CODI Engine Source-Available License v1.0
+=========================================
+
+Copyright (c) 2026 Jorge Ortega <ortegajorge@gmail.com>
+All rights reserved.
+
+This Software is made available under a Source-Available Dual License:
+  1. A free Community & Small-Commercial License (below), and
+  2. A Commercial Usage-Based (Per-Token) License (see COMMERCIAL.md).
+
+IMPORTANT: This is a Source-Available license, NOT an OSI-approved Open Source
+license. By downloading, copying, compiling, modifying, deploying, or using the
+Software, you agree to be bound by the terms of this License.
+
+-------------------------------------------------------------------------------
+1. DEFINITIONS
+-------------------------------------------------------------------------------
+
+"Software" means the `codi-engine` source code, C++/CUDA/Metal/Vulkan/CPU
+kernels, runtime libraries, Python bindings, training and corpus tooling,
+examples, web consoles (`codi-server`, `codi-studio`), and documentation in
+this repository, including any Modifications or Derivative Works thereof.
+
+"Licensor" means Jorge Ortega (contact: ortegajorge@gmail.com).
+
+"You" (or "Your") means an individual or legal entity exercising permissions
+granted by this License, together with all Affiliates (entities that control,
+are controlled by, or are under common control with You).
+
+"Commercial Revenue" means aggregate gross revenue, fees, subscriptions,
+usage charges, consulting/deployment fees, or direct monetary compensation
+received by You and Your Affiliates in a calendar month (or any rolling 30-day
+period) from any product, API, hosted service, SaaS, hardware appliance, or
+commercial offering that incorporates, executes, calls, or relies upon the
+Software in whole or in part.
+
+"Served Tokens" means the total number of input (prompt) tokens and output
+(generated/completion) tokens processed by the Software during inference.
+
+-------------------------------------------------------------------------------
+2. FREE COMMUNITY & SMALL-COMMERCIAL GRANT (UP TO USD 2,000 / MONTH)
+-------------------------------------------------------------------------------
+
+Subject to full compliance with this License, Licensor hereby grants You a
+worldwide, non-exclusive, non-transferable, royalty-free, revocable (upon
+breach) license to use, copy, compile, modify, and self-host the Software,
+strictly for:
+
+  (a) Personal, educational, academic, or non-commercial research use; OR
+  (b) Commercial use where Your aggregate Commercial Revenue does NOT exceed
+      USD 2,000 (two thousand United States dollars) per calendar month.
+
+-------------------------------------------------------------------------------
+3. COMMERCIAL PER-TOKEN LICENSE REQUIREMENT (ABOVE USD 2,000 / MONTH)
+-------------------------------------------------------------------------------
+
+If Your Commercial Revenue exceeds USD 2,000 in any calendar month (or rolling
+30-day period):
+
+  (a) You are NO LONGER eligible for the free grant in Section 2;
+  (b) You MUST obtain a separate written Commercial License from Licensor
+      (ortegajorge@gmail.com) authorizing continued commercial use;
+  (c) Commercial Licenses are billed on a usage-based per-token fee applied to
+      every token served by the Software (prompt + completion tokens), or under
+      a mutually agreed enterprise schedule, as described in COMMERCIAL.md;
+  (d) Grace Period: Upon first exceeding USD 2,000/month in Commercial Revenue,
+      You have thirty (30) calendar days to notify Licensor in writing at
+      ortegajorge@gmail.com and execute a Commercial License Agreement. If no
+      Commercial License is executed within those 30 days, Your right to use
+      the Software for commercial purposes automatically terminates.
+
+-------------------------------------------------------------------------------
+4. CONDITIONS AND RESTRICTIONS
+-------------------------------------------------------------------------------
+
+  (a) No Circumvention: You may not split operations across multiple legal
+      entities, accounts, subsidiaries, or deployments for the purpose of
+      artificially remaining at or below the USD 2,000/month threshold.
+  (b) Notice Preservation: You must retain this LICENSE file, the NOTICE file,
+      and all copyright notices intact in all copies, Modifications, and
+      distributions of the Software.
+  (c) Redistribution: You may redistribute unmodified or modified source code
+      only under this exact same License, and you must clearly mark any
+      Modifications you made. Recipients remain bound by Sections 2 and 3.
+  (d) No Hosted Reselling Without Commercial License: Offering `codi-engine` as
+      a hosted inference API, managed cloud service, or multi-tenant platform
+      generating more than USD 2,000/month requires a Commercial License under
+      Section 3.
+  (e) Telemetry Integrity (Commercial Licensees): Under a Commercial License,
+      You may not disable, tamper with, or misreport Served Token counts.
+  (f) Trademarks: This License does not grant permission to use the trade
+      names, trademarks, or service marks of Licensor, except for reasonable
+      and customary attribution.
+
+-------------------------------------------------------------------------------
+5. THIRD-PARTY MODELS AND DEPENDENCIES
+-------------------------------------------------------------------------------
+
+This License applies solely to the Software in this repository. Pretrained base
+model weights (such as Qwen3.5 or other Hugging Face models), datasets, and
+third-party libraries remain governed by their own respective licenses.
+
+-------------------------------------------------------------------------------
+6. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
+-------------------------------------------------------------------------------
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT.
+
+IN NO EVENT SHALL LICENSOR OR CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+7. LICENSING INQUIRIES
+-------------------------------------------------------------------------------
+
+For Commercial Per-Token Licenses, volume pricing, OEM/appliance agreements, or
+written exemptions, contact:
+
+  Jorge Ortega
+  Email: ortegajorge@gmail.com

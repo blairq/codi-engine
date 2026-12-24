@@ -20,7 +20,7 @@ rotaciones **Hadamard `Q_res`**, cuantización **`W4` / `E8P 2-bit`** y **Concur
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Niveles-8B5CF6?style=flat-square)](#árbol-de-herramientas-jerárquico-tool-tree-y-router-mlproutertree)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
 
-**[README Raíz](../../README.md)** · **[Full English Docs](../en/README.md)** · **[Guía codi-studio (ES)](tools/studio.md)** · **[Guía de Entrenamiento (ES)](tools/train.md)** · **[Hoja de Ruta (ES)](roadmap-upgrades.md)**
+**[README Raíz](../../README.md)** · **[Full English Docs](../en/README.md)** · **[Detector Epistémico y Conocimiento](detector-epistemico-y-conocimiento.md)** · **[Guía codi-studio (ES)](tools/studio.md)** · **[Guía de Entrenamiento (ES)](tools/train.md)** · **[Hoja de Ruta (ES)](roadmap-upgrades.md)**
 
 *Sin vLLM · Sin PyTorch en release · Sin llama.cpp · `0` spills en PTX · `0` `<tools>` en prompt · `0 %` catastrophic forgetting*
 
@@ -463,13 +463,20 @@ python3 examples/codi_server/server.py \
   --tokenizer Qwen/Qwen3.5-4B \
   --toolpacks-dir ./runs/toolpacks \
   --router ./runs/routers/root.codirouter \
+  --banach-tau 0.70 \
+  --epistemic-cal ./runs/routers/epistemic_cal.npz \
   --backend auto --max-slots 8 --port 8080 --api-key codi-dev-key
 ```
 
-- **Consola Web Interactiva (`http://127.0.0.1:8080/`):** chat SSE en tiempo real, tarjetas `tool_call`, **checkboxes Hot-Plug en vivo** para activar/desactivar cada `.toolpack` del directorio `--toolpacks-dir`, pruebas de ráfagas concurrentes (`x4` / `x8`) e **Inspector de Hidden States**.
+- **Consola Web Interactiva (`http://127.0.0.1:8080/`):** chat SSE en tiempo real, tarjetas `tool_call`, **checkboxes Hot-Plug en vivo** para activar/desactivar cada `.toolpack` del directorio `--toolpacks-dir`, **píldoras de Régimen Epistémico (`A/B/C/D`) con botones `✓ Bien` / `✗ Mal`**, pruebas de ráfagas concurrentes (`x4` / `x8`) e **Inspector de Hidden States**.
+- **Cartuchos de Conocimiento y Detector Epistémico ([guía completa](detector-epistemico-y-conocimiento.md)):**
+  - Soporta cartuchos `--pack-mode knowledge` (prosa libre, `has_trie=False`) con **Hot-Unplug por Softmax Global** (`0 %` de fuga a ramas hermanas) y parada Dual Anytime `CODIRT03` (`--banach-tau 0.70`).
+  - Flags CLI: `--epistemic-cal <path.npz>` (auto-detecta `epistemic_cal.npz` en `--router`/`--model` con fallback desde prototipos `CODIRT03`) y `--epistemic-tag` (etiqueta inline `<epistemic .../>` opcional, auto-limpiada en el siguiente turno).
+  - Emite `epistemic_telemetry` (`regime`, `s_epist`, `s_aleat`, `r_perp_raw`, `d_maha_cls`, `t2_bound`, `h_payload`, `episode_id`) en `/v1/chat/completions` y `/v1/toolpacks/compare`, reemplazando cartuchos supervisados `escalate` por detección Zero-Shot en Régimen `D`.
 - **Endpoints REST:**
-  - `POST /v1/chat/completions` (OpenAI-compatible, SSE streaming, `codi_metrics` y `codi_telemetry` opcional)
-  - `GET /v1/models` · `GET /v1/toolpacks` · `POST /v1/toolpacks/load` · `DELETE /v1/toolpacks/{id}` · `POST /v1/hub/inspect` · `POST /v1/hub/install`
+  - `POST /v1/chat/completions` (OpenAI-compatible, SSE streaming, `codi_metrics`, `epistemic_telemetry`, intercepción inline `<feedback>` y `codi_telemetry` opcional)
+  - `POST /v1/epistemic/feedback` · `GET /v1/epistemic/episodes` (registro de episodios + procedencia `trust_tier`)
+  - `GET /v1/models` · `GET /v1/toolpacks` · `POST /v1/toolpacks/load` · `POST /v1/toolpacks/compare` · `DELETE /v1/toolpacks/{id}` · `POST /v1/hub/inspect` · `POST /v1/hub/install`
   - `GET /metrics` (Prometheus) · `GET /api/stats` · `GET /api/telemetry`
 - **Métricas Prometheus expuestas (`/metrics`):**
   - *Tráfico y latencias:* `codi_num_requests_running`, `codi_num_requests_waiting`, `codi_requests_total`, `codi_batch_size_current`, `codi_state_slots_used`, `codi_state_slots_max`, `codi_tokens_per_second_current`, `codi_time_to_first_token_seconds`, `codi_inter_token_latency_seconds`, `codi_e2e_request_latency_seconds`.

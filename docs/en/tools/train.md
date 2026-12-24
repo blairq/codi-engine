@@ -28,7 +28,7 @@ flowchart LR
     CDNV -- "well separated" --> PB --> TP --> RT --> EVAL --> HUB
 ```
 
-> **Iterate pre-GPU with `cdnv`:** Before training any `.toolpack` on GPU, run `codi_train.py cdnv` on the frozen base latents $z_{K-1}$ to detect overlapping branches or tools ($\mathrm{CDNV}_{\mathrm{dir}} \ge 0.15$). Loop `cdnv -> adjust prompts or tree_spec.json -> split-tree -> cdnv` until separation is clean — saving hours of GPU training.
+> **Iterate pre-GPU with `cdnv` & `mini-encoder`:** Before training any `.toolpack` on GPU, run `codi_train.py cdnv` on the frozen base latents $z_{K-1}$ (or via a distilled `--mini-encoder` checkpoint) to inspect **CDNV v2** metrics (`CDNV_dir`, `LOO-CODIRT03`, `D_eff`, `rho_codi`) and catch overlapping branches or tools ($\mathrm{CDNV}_{\mathrm{dir}} \ge 0.15$). Loop `cdnv -> adjust prompts or tree_spec.json -> split-tree -> cdnv` until separation is clean — saving hours of GPU training.
 
 ---
 
@@ -101,12 +101,12 @@ Root (Level 1 — root.codirouter, parent="")
      - Live HTTP toggle (no restart): `POST /v1/router/config` with `{"disable_prose": true}` (or `false` to re-enable)
      - Web UI: check **"Solo tools (bloquear prosa)"** in the Tool Tree panel
      - C / Python API: `RouterConfig(disable_prose=True)` via `set_router_config(...)`
-2. **Derivation / Escalation belongs at Level 1:**
-   - If your application escalates complex reasoning or out-of-scope tasks to a larger model via a structured tool call (e.g., `<function=escalate_request>`), train it as a dedicated Level 1 branch (`--branch escalation`).
-   - It competes cleanly alongside domain branches at the root router without polluting prose or individual domain packs.
-3. **Missing-data / clarification (`missing_info` / `falta_dato`) belongs inside each leaf `.toolpack`:**
+2. **Zero-Shot Escalation via Epistemic Regime `D` (replaces supervised `escalate` cartridges):**
+   - Prefer the built-in **Epistemic Detector** (`codi_runtime.epistemic`) over training a supervised `escalate` branch. Supervised negative branches try to model the infinite complement of the domain and frequently collide in CDNV with real branches; Regime `D` (`Frontera Epistémica`) detects out-of-distribution queries, inter-cluster cavities, and high factual entropy **zero-shot** via `r_perp_raw`, `d_maha_cls`, and `h_payload`. See the **[Epistemic & Knowledge Guide](../epistemic-and-knowledge.md)**.
+   - Only add a dedicated Level 1 `escalation` `.toolpack` if your workflow specifically requires emitting a structured `<function=escalate_request>` tool call for a known, well-defined set of escalation intents.
+3. **Missing-data / clarification (`missing_info` / `ask_clarification`) belongs inside each leaf `.toolpack`:**
    - Whether a required parameter is missing depends on that leaf's specific tools and entities (for example, `calendar_create_event` missing a date/time, or `git_merge` missing a target branch).
-   - Include `10–20%` clarification examples directly inside each leaf's training JSONL (either a structured `<function=request_clarification>` call or a concise natural-language question) so the leaf handles incomplete prompts without misrouting to prose.
+   - Include `10–20%` clarification examples directly inside each leaf's training JSONL (either a structured `<function=ask_clarification>` call or a concise natural-language question) so the leaf handles incomplete prompts without misrouting to prose.
 
 ---
 
@@ -118,6 +118,7 @@ Every `.toolpack` stores only the `(layer_idx, target_id)` pairs defined by its 
 |---|---|---|---:|---:|---|
 | `toolpack_lite` | `16..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `4.50 MiB` | `9.00 MiB` | Small leaves (1–8 tools), CPU / edge targets |
 | **`toolpack_std`** *(default)* | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/V/O`, `MLP_DOWN` | **`7.34 MiB`** | **`14.69 MiB`** | Best default balance of accuracy, size, and latency |
+| **`toolpack_knowledge`** | `10..31` | `GDN_OUT`, `ATTN_O`, `MLP_GATE/UP/DOWN` | `15.50 MiB` | **`31.00 MiB`** | Pure knowledge cartridges (`--pack-mode knowledge`, FFN key-value memory) |
 | **`toolpack_rich`** | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/K/V/O`, `MLP_GATE/UP/DOWN` | `13.34 MiB` | **`26.69 MiB`** | Dense branches (10–30+ tools) or rich argument schemas |
 | `toolpack_all_mid` | `0..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `9.00 MiB` | `18.00 MiB` | Syntax very far from the frozen base distribution |
 | `toolpack_full` | `0..31` | All 10 primary projections (`0..9`) | `29.06 MiB` | `58.13 MiB` | Macro-branches of 50+ tools |
@@ -130,7 +131,9 @@ Every `.toolpack` stores only the `(layer_idx, target_id)` pairs defined by its 
 
 ### Step 1 — `prepare-base`: Export the Frozen `.bacodi` Base
 
-Run this **once** per base model lineage. It creates a clean `.bacodi` with `0` `<tools>`, `0` default system prompt, broad active vocabulary (`49,152` tokens protecting all bytes, XML tags, JSON punctuation, and optional `--vocab-corpus` tokens), `FP64` Hadamard rotation `Q_res`, and `base_meta.json` containing `base_fingerprint_sha256`:
+Run this **once** per base model lineage. It creates a clean `.bacodi` with `0` `<tools>`, `0` default system prompt, broad active vocabulary (`49,152` tokens protecting all bytes, XML tags, JSON punctuation, and optional `--vocab-corpus` tokens), `FP64` Hadamard rotation `Q_res`, and `base_meta.json` containing `base_fingerprint_sha256`.
+
+Pass `--atomic-tool-tokens` to add universal atomic XML tool-call syntax tokens (plus JSON state punctuation via `--atomic-json-tokens`, enabled by default with it) initialized via Fast Vocabulary Transfer (FVT). Optionally pass `--train-state-reader-steps N` (with `--state-reader-layer-end 3`) to warm up the atomic tokens and low-layer `L0..L3` state reader with a prose KL anchor before merging into the frozen base weights:
 
 ```bash
 python3 tools/train/codi_train.py prepare-base \
@@ -140,16 +143,47 @@ python3 tools/train/codi_train.py prepare-base \
   --profiles w4_lm8_g32,e8_mlp_w3_gdn \
   --vocab-max 49152 \
   --codi-steps 4 \
+  --atomic-tool-tokens \
+  --train-state-reader-steps 0 \
   --vocab-corpus ./data/all_domains_sample.jsonl \
   --device cuda:0
 ```
 
-### Step 2 — `toolpack`: Train & Export Modular Branches
+### Step 2 — `toolpack` & `train-tree`: Train & Export Modular Branches
 
-During training, `prefill + K CODI steps` run under `model.disable_adapter(), torch.no_grad()` so gradients flow **only** through `commit_steps = 1` + completion tokens. Upon export, LoRA weights are pre-rotated in `FP64` into `Q_res` space, Frobenius-balanced into `FP16`, verified for `< 2e-3` max-abs parity, and bundled with their branch Trie (`Section 4`) and initial router prototype (`Section 1B`):
+During training, `prefill + K CODI steps` run under `model.disable_adapter(), torch.no_grad()` so gradients flow **only** through `commit_steps = 1` + completion tokens. Upon export, LoRA weights are pre-rotated in `FP64` into `Q_res` space, Frobenius-balanced into `FP16`, verified for `< 2e-3` max-abs parity, and bundled with their branch Trie (`Section 4`) and initial router prototype (`Section 1B`).
+
+**Recommended v2 `.toolpack` & `train-tree` flags:**
+- `--asvd-energy 0.98`: exact $r \times r$ Activation-Weighted SVD compression retaining 98% activation energy (compact, clean rank pruning).
+- `--readout-adapter` (`--readout-rank 32`): modular rank-$r$ readout residual adapter right before `lm_head` inside `.toolpack`.
+- `--codi-distill-weight 0.15` (optional `--codi-distill-min-weight`): intra-branch Logit-KL CODI distillation against the symbolic plan.
+- `--permute-state-lists`: domain-agnostic State-Set Permutation Equivariance (shuffles unordered entity lists in JSON state during training).
+- `--entropy-value-focus`: domain-agnostic 10:1 Entropy-Classified Value-Focus loss (auto-detects grounded vs open-prose slots from corpus).
+- `--fact-token-weight 2.5`: domain-agnostic loss boost for digits, codes, units, and mid-sentence entities when training `--pack-mode knowledge` with `--profile toolpack_knowledge`.
+- `--minority-floor 1.0`: minimum per-function weight floor for `minority_balance` so multi-mode tools are never under-weighted.
+- `--devices 0,1` (`train-tree`): parallelize branch training across multiple GPUs automatically.
 
 ```bash
-# Level 1 leaf branch: calendar
+# Recommended: train all dirty/untrained branches + CODIRT03 router in one command (multi-GPU ready)
+python3 tools/train/codi_train.py train-tree \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --tree-spec ./specs/tree_spec.json \
+  --tools-schema ./specs/tools_schema.json \
+  --split-dir ./out/split \
+  --toolpacks-dir ./runs/toolpacks \
+  --routers-dir ./runs/routers \
+  --profile toolpack_std \
+  --lora-r 16 --lora-alpha 16 --epochs 4 \
+  --asvd-energy 0.98 \
+  --readout-adapter \
+  --codi-distill-weight 0.15 \
+  --permute-state-lists \
+  --entropy-value-focus \
+  --minority-floor 1.0 \
+  --devices 0,1
+
+# Or train a single Level 1 leaf branch manually: calendar
 python3 tools/train/codi_train.py toolpack \
   --base Qwen/Qwen3.5-4B \
   --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
@@ -161,6 +195,8 @@ python3 tools/train/codi_train.py toolpack \
   --profile toolpack_std \
   --lora-r 16 --lora-alpha 16 \
   --epochs 4 --lr 3e-4 --batch-size 8 --micro-batch 1 \
+  --asvd-energy 0.98 --readout-adapter \
+  --codi-distill-weight 0.15 --permute-state-lists \
   --commit-steps 1 --device cuda:0
 
 # Level 1 derivation / escalation branch
@@ -176,6 +212,23 @@ python3 tools/train/codi_train.py toolpack \
   --lora-r 16 --lora-alpha 16 \
   --epochs 3 --device cuda:0
 
+# Knowledge cartridge (--pack-mode knowledge: unconstrained prose, has_trie=False)
+# Declare "mode": "knowledge" and "tools": [] in specs/tree_spec.json to include in train-tree
+python3 tools/train/codi_train.py toolpack \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --branch tech_manual \
+  --pack-mode knowledge \
+  --description "Technical reference manual and operating procedures" \
+  --data ./data/tech_manual/ \
+  --negatives ./data/prose_negatives.jsonl \
+  --output ./runs/toolpacks/tech_manual.toolpack \
+  --profile toolpack_std \
+  --lora-r 16 --lora-alpha 16 --epochs 4 \
+  --readout-adapter --readout-rank 32 \
+  --asvd-energy 0.98 \
+  --device cuda:0
+
 # Level 2 hierarchical sub-branch: devops/git (parent = "devops")
 python3 tools/train/codi_train.py toolpack \
   --base Qwen/Qwen3.5-4B \
@@ -189,14 +242,35 @@ python3 tools/train/codi_train.py toolpack \
   --output ./runs/toolpacks/devops_git.toolpack \
   --profile toolpack_std \
   --lora-r 16 --lora-alpha 16 \
+  --asvd-energy 0.98 --readout-adapter \
   --epochs 4 --device cuda:0
 ```
 
-### Step 3 — `router`: Calibrate Joint Routing Over $z_{K-1}$ (~10 s)
+### Step 3 — `router` & `train_mlp_router_tree.py`: Calibrate `CODIRT03` Routing & Dual Anytime Halting (~10 s)
 
-Calibrates the joint router across installed `.toolpack` branches using the frozen base's post-CODI states $z_{K-1}$, without retraining any LoRA weights:
+Calibrate the joint router over the frozen base's post-CODI latents $z_{K-1}$ without retraining any LoRA weights. For production Tool Trees, use [`tools/train/train_mlp_router_tree.py`](../../../tools/train/train_mlp_router_tree.py) with **`CODIRT03`** (`--router-type mproto`, Spherical K-Means INT8), optional `k=0`/`k=4` latent fusion (`--fuse-k0-k4`), and dual anytime tables (`--dual-anytime`) for **Anytime Banach CODIRT03** serving (`codi_server --banach-tau 0.70`):
 
 ```bash
+# Recommended: train CODIRT03 router with k=0/k=4 fusion + companion k=0 dual-anytime table
+python3 tools/train/train_mlp_router_tree.py \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --tree-spec ./specs/tree_spec.json \
+  --data ./out/split/router_cal.jsonl \
+  --out-dir ./runs/routers \
+  --router-type mproto \
+  --fuse-k0-k4 --k0-weight 0.35 \
+  --dual-anytime \
+  --device 0
+
+# Serve with Anytime Banach CODIRT03 halting + Epistemic Detector:
+python3 examples/codi_server/server.py \
+  --model ./runs/base/base-w4_lm8_g32.bacodi \
+  --toolpacks-dir ./runs/toolpacks \
+  --router ./runs/routers/root.codirouter \
+  --banach-tau 0.70 \
+  --epistemic-cal ./runs/routers/epistemic_cal.npz
+
+# Lightweight linear/joint router calibration via codi_train.py router:
 python3 tools/train/codi_train.py router \
   --base Qwen/Qwen3.5-4B \
   --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
@@ -207,8 +281,6 @@ python3 tools/train/codi_train.py router \
   --multi-branch-ratio 0.65 \
   --device cuda:0
 ```
-
-For dense trees (e.g., 8+ branches), export a 2-layer `CODIRT01` MLP router sidecar (`~2.5 MiB`) per parent node using `write_codirouter()` in [`tools/train/toolpack_io.py`](../../../tools/train/toolpack_io.py) (lifting 8-branch out-of-distribution routing accuracy from `61.2%` linear to `85.3%` MLP).
 
 ### Step 4 — `manifest` & `publish-hf`: Package and Publish to Hugging Face Hub
 

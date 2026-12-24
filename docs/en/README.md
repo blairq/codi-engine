@@ -19,7 +19,7 @@ with **CODI continuous latent reasoning (`K` steps)**, **hot-plug hierarchical T
 [![CODI](https://img.shields.io/badge/CODI-K%20Latent%20Steps-06B6D4?style=flat-square)](#codi-continuous-latent-loop-k-steps)
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Levels-8B5CF6?style=flat-square)](#hierarchical-tool-tree-and-router-mlproutertree)
 
-**[Root README](../../README.md)** · **[Documentación en Español](../es/README.md)** · **[Architecture](architecture.md)** · **[Benchmarks](benchmarks.md)** · **[Hugging Face Hub](huggingface-hub.md)** · **[Training Guide](tools/train.md)**
+**[Root README](../../README.md)** · **[Documentación en Español](../es/README.md)** · **[Epistemic & Knowledge](epistemic-and-knowledge.md)** · **[Architecture](architecture.md)** · **[Benchmarks](benchmarks.md)** · **[Hugging Face Hub](huggingface-hub.md)** · **[Training Guide](tools/train.md)**
 
 *No vLLM · No PyTorch in release · No llama.cpp · `0` PTX spills · `0` `<tools>` in prompt · `0%` catastrophic forgetting*
 
@@ -434,13 +434,20 @@ python3 examples/codi_server/server.py \
   --tokenizer Qwen/Qwen3.5-4B \
   --toolpacks-dir ./runs/toolpacks \
   --router ./runs/routers/root.codirouter \
+  --banach-tau 0.70 \
+  --epistemic-cal ./runs/routers/epistemic_cal.npz \
   --backend auto --max-slots 8 --port 8080 --api-key codi-dev-key
 ```
 
-- **Interactive Web Console (`http://127.0.0.1:8080/`):** Real-time SSE chat, `tool_call` cards, **live Hot-Plug checkboxes** to enable/disable every `.toolpack` under `--toolpacks-dir`, concurrent burst testing (`x4` / `x8`), and a **Hidden-State Inspector**.
+- **Interactive Web Console (`http://127.0.0.1:8080/`):** Real-time SSE chat, `tool_call` cards, **live Hot-Plug checkboxes** to enable/disable every `.toolpack` under `--toolpacks-dir`, **Epistemic Regime pills (`A/B/C/D`) with `✓ Bien` / `✗ Mal` feedback buttons**, concurrent burst testing (`x4` / `x8`), and a **Hidden-State Inspector**.
+- **Knowledge Cartridges & Epistemic Detector ([full guide](epistemic-and-knowledge.md)):**
+  - Supports `--pack-mode knowledge` cartridges (unconstrained prose, `has_trie=False`) with **Global Softmax Hot-Unplug** (`0%` sibling leakage) and Dual Anytime `CODIRT03` halting (`--banach-tau 0.70`).
+  - CLI flags: `--epistemic-cal <path.npz>` (auto-probes `epistemic_cal.npz` in `--router`/`--model` dir, with `CODIRT03` prototype fallback) and `--epistemic-tag` (optional inline `<epistemic .../>` tag auto-stripped on next turn).
+  - Emits `epistemic_telemetry` (`regime`, `s_epist`, `s_aleat`, `r_perp_raw`, `d_maha_cls`, `t2_bound`, `h_payload`, `episode_id`) in `/v1/chat/completions` and `/v1/toolpacks/compare`, replacing supervised `escalate` cartridges with zero-shot Regime `D` detection.
 - **REST Endpoints:**
-  - `POST /v1/chat/completions` (OpenAI-compatible, SSE streaming, `codi_metrics` and optional `codi_telemetry`)
-  - `GET /v1/models` · `GET /v1/toolpacks` · `POST /v1/toolpacks/load` · `DELETE /v1/toolpacks/{id}` · `POST /v1/hub/inspect` · `POST /v1/hub/install`
+  - `POST /v1/chat/completions` (OpenAI-compatible, SSE streaming, `codi_metrics`, `epistemic_telemetry`, inline `<feedback>` interception, and optional `codi_telemetry`)
+  - `POST /v1/epistemic/feedback` · `GET /v1/epistemic/episodes` (episode store + `trust_tier` provenance)
+  - `GET /v1/models` · `GET /v1/toolpacks` · `POST /v1/toolpacks/load` · `POST /v1/toolpacks/compare` · `DELETE /v1/toolpacks/{id}` · `POST /v1/hub/inspect` · `POST /v1/hub/install`
   - `GET /metrics` (Prometheus) · `GET /api/stats` · `GET /api/telemetry`
 - **Prometheus Metrics (`/metrics`):**
   - *Traffic & latency:* `codi_num_requests_running`, `codi_num_requests_waiting`, `codi_requests_total`, `codi_batch_size_current`, `codi_state_slots_used`, `codi_state_slots_max`, `codi_tokens_per_second_current`, `codi_time_to_first_token_seconds`, `codi_inter_token_latency_seconds`, `codi_e2e_request_latency_seconds`.

@@ -10,6 +10,7 @@ Subcommands:
   split-tree    Partition train/eval JSONL corpora by tree_spec.json (0 data leakage).
   cdnv          Audit branch/tool latent collisions via directional CDNV before training.
   cdnv-fix      Suggest and optionally apply fixes (merge / group_parent / rewrite_descriptions) for CDNV collisions.
+  mini-encoder  Distill a compact Model-Coupled Mini-Encoder from a .bacodi base model and target latents.
   train         Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).
   export        Export one or more .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).
   mtp           Train an experimental recursive MTP prose head (opt-in).
@@ -29,10 +30,14 @@ override values from the JSON config file.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
+import queue
+import time
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -353,6 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("--latents", dest="latents_npz", default=None, help="Pre-extracted .npz file containing arrays 'X' and 'y' (CPU, < 1s).")
     p_cd.add_argument("--base", dest="base_model", default=None, help="Base HF model ID or local path (when extracting live z_{K-1}).")
     p_cd.add_argument("--bacodi", dest="bacodi_path", default=None, help="Frozen base .bacodi file (when extracting live z_{K-1}).")
+    p_cd.add_argument("--mini-encoder", dest="mini_encoder_path", default=None, help="Optional Mini-Encoder .pt checkpoint for fast latent extraction (requires --data, no --bacodi needed).")
     p_cd.add_argument("--data", dest="data_path", default=None, help="Labeled JSONL corpus (when extracting live z_{K-1}).")
     p_cd.add_argument("--label-field", default=None, help="JSONL field used as class label: 'branch' or 'tool' (default: branch).")
     p_cd.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
@@ -371,6 +377,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("--only-branches", dest="only_branches", default=None, help="Optional comma-separated branch list to incrementally re-extract (reuses cached latents from --save-latents for untouched branches).")
     p_cd.add_argument("--top-k", type=int, default=None, help="Max worst pairs printed in console report (default: 15).")
     p_cd.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON report to stdout.")
+
+    # mini-encoder
+    p_me = sub.add_parser(
+        "mini-encoder",
+        help="Distill a compact Model-Coupled Mini-Encoder from a .bacodi base model and target latents.",
+    )
+    p_me.add_argument("--bacodi", dest="bacodi_path", required=True, help="Path to frozen base .bacodi file.")
+    p_me.add_argument("--base", "--tokenizer", dest="base_model", default="Qwen/Qwen3.5-4B", help="Base HF tokenizer/model ID or local path (default: Qwen/Qwen3.5-4B).")
+    p_me.add_argument("--latents", dest="latents_npz", required=True, help="Path to target latents (.npz with X/Z_tr + texts, or .npy with --data).")
+    p_me.add_argument("--data", dest="data_path", default=None, help="Optional JSONL corpus if --latents lacks 'texts'/'prompts'.")
+    p_me.add_argument("--output", dest="output_path", required=True, help="Output Mini-Encoder checkpoint path (.pt).")
+    p_me.add_argument("--d-mini", type=int, default=256, help="Mini-Encoder hidden dimension (default: 256).")
+    p_me.add_argument("--n-layers", type=int, default=2, help="Number of bidirectional Transformer layers (default: 2).")
+    p_me.add_argument("--epochs", type=int, default=8, help="Distillation epochs (default: 8).")
+    p_me.add_argument("--batch-size", type=int, default=64, help="Training batch size (default: 64).")
+    p_me.add_argument("--lr", type=float, default=1e-3, help="Peak learning rate (default: 1e-3).")
+    p_me.add_argument("--device", default="cuda:0", help="Compute device (default: cuda:0).")
 
     # train
     p_tr = sub.add_parser("train", help="Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).")
@@ -421,6 +444,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pb.add_argument("--pretune-lora-r", type=int, default=None, help="LoRA rank for optional neutral CODI pre-tuning (default: 16).")
     p_pb.add_argument("--pretune-batch-size", type=int, default=None, help="Effective batch size for optional pre-tuning (default: 8).")
     p_pb.add_argument("--pretune-micro-batch", type=int, default=None, help="Micro-batch size for optional pre-tuning (default: 2).")
+    p_pb.add_argument("--atomic-tool-tokens", action=argparse.BooleanOptionalAction, default=None, help="Add universal atomic XML tool-call syntax tokens with FVT initialization (default: False).")
+    p_pb.add_argument("--atomic-json-tokens", action=argparse.BooleanOptionalAction, default=None, help="Include atomic JSON state punctuation tokens when --atomic-tool-tokens is enabled (default: True).")
+    p_pb.add_argument("--train-state-reader-steps", type=int, default=None, help="Opt-in micro-steps to warm up atomic tokens + L0..L{end} state reader with prose KL anchor before merging into base weights (default: 0).")
+    p_pb.add_argument("--state-reader-layer-end", type=int, default=None, help="Last low-layer index (inclusive) for L0..L{end} state-reader warm-up (default: 3).")
     p_pb.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
     p_pb.add_argument("--seed", type=int, default=None, help="Random seed (default: 7).")
     p_pb.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
@@ -464,11 +491,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--cdnv-loss-weight", type=float, default=0.0, help="Auxiliary differentiable CDNV loss weight lambda (default: 0.0; try 0.05).")
     p_tt.add_argument("--lora-plus-ratio", type=float, default=4.0, help="LoRA+ LR multiplier for lora_B vs lora_A (Hayou et al., 2024; default: 4.0).")
     p_tt.add_argument("--exact-w4-quant", action=argparse.BooleanOptionalAction, default=True, help="Exact-.bacodi QLoRA: unpack & unrotate exact quantized .bacodi tensors during LoRA training to cancel quantization drift (default: True).")
+    p_tt.add_argument("--asvd-energy", type=float, default=0.0, help="Exact r x r ASVD compression energy threshold (0.0 = off, recommended: 0.98; default: 0.0).")
+    p_tt.add_argument("--codi-distill-weight", type=float, default=0.0, help="Intra-branch Logit-KL CODI distillation weight against symbolic plan (0.0 = off, e.g. 0.15; default: 0.0).")
+    p_tt.add_argument("--codi-distill-min-weight", type=float, default=-1.0, help="Optional final cosine-annealed weight for Logit-KL CODI distillation (<0 = constant; default: -1.0).")
+    p_tt.add_argument("--permute-state-lists", action=argparse.BooleanOptionalAction, default=False, help="100%% domain-agnostic State-Set Permutation Equivariance: shuffles unordered entity lists in JSON state during training (default: False).")
+    p_tt.add_argument("--entropy-value-focus", action=argparse.BooleanOptionalAction, default=False, help="100%% domain-agnostic Goldilocks 10:1 Entropy-Classified Value-Focus loss (default: False).")
+    p_tt.add_argument("--minority-floor", type=float, default=1.0, help="Minimum per-function weight floor for minority_balance (default: 1.0).")
+    p_tt.add_argument("--readout-adapter", action=argparse.BooleanOptionalAction, default=False, help="Enable modular rank-r readout residual adapter right before lm_head inside .toolpack (default: False).")
+    p_tt.add_argument("--readout-rank", type=int, default=32, help="Rank for the modular readout residual adapter (default: 32).")
     p_tt.add_argument("--router-type", choices=["mproto", "gbdt", "mlp"], default="mproto", help="Router architecture: 'mproto' (CODIRT03 Multi-Proto K-Means INT8, recommended best), 'gbdt' (CODIRT02 ResLin+GBDT INT8), or 'mlp' (CODIRT01; default: mproto).")
+    p_tt.add_argument("--dual-anytime", action=argparse.BooleanOptionalAction, default=True, help="Train companion k=0 CODIRT03 router for zero-loss dual anytime halting when --router-type mproto (default: True).")
     p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
     p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")
     p_tt.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block when training the router (Upgrade #6).")
     p_tt.add_argument("--device", default=None, help="CUDA device (default: cuda:0).")
+    p_tt.add_argument("--devices", default=None, help="Comma-separated CUDA devices for parallel multi-GPU branch training (e.g. '0,1' or 'cuda:0,cuda:1'; default: single --device).")
 
     # toolpack
     _tp_profile_choices = sorted(TOOLPACK_PROFILES)
@@ -486,13 +523,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--negatives", dest="negatives_path", default=None, help="Optional prose/negative JSONL corpus.")
     p_tp.add_argument("--output", dest="output_path", default=None, help="Output .toolpack file path.")
     p_tp.add_argument(
+        "--pack-mode",
+        dest="pack_mode",
+        choices=["tool", "knowledge"],
+        default=None,
+        help="Toolpack mode: 'tool' (XML tool-call weighting + Trie) or 'knowledge' (unconstrained prose adapter, no XML Trie; default: tool).",
+    )
+    p_tp.add_argument(
         "--profile",
         choices=_tp_profile_choices,
         default=None,
-        help=(
-            f"Layer/projection profile (default: toolpack_std; choices: {', '.join(_tp_profile_choices)}). "
-            "Use toolpack_rich for upper-half GDN+Attn+MLP gate/up/down coverage."
-        ),
+        help=f"Layer/projection profile (default: toolpack_std; choices: {', '.join(_tp_profile_choices)}).",
     )
     p_tp.add_argument("--lora-r", type=int, default=None, help="LoRA rank r (default: 16).")
     p_tp.add_argument("--lora-alpha", type=float, default=None, help="LoRA alpha (default: 16.0).")
@@ -506,6 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
     p_tp.add_argument("--function-weight", type=float, default=None, help="Loss multiplier for <function=...> tokens (default: 4.0).")
     p_tp.add_argument("--param-weight", type=float, default=None, help="Loss multiplier for <parameter=...> tokens (default: 2.5).")
+    p_tp.add_argument("--fact-token-weight", type=float, default=None, help="Loss multiplier for factual/high-information tokens in knowledge packs (default: 1.0).")
     p_tp.add_argument("--per-example-norm", action=argparse.BooleanOptionalAction, default=None, help="Normalize token weights per example (default: True).")
     p_tp.add_argument("--neg-mix-ratio", type=float, default=None, help="Fraction of negative/prose examples mixed into training (default: 0.12).")
     p_tp.add_argument("--boost-hard-examples", action=argparse.BooleanOptionalAction, default=None, help="Enable 2-round hard-example boosting (default: False).")
@@ -517,6 +559,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--ema-decay", type=float, default=None, help="Trajectory-EMA decay over final 35%% of LoRA steps (0.0 = off, e.g. 0.90; default: 0.0).")
     p_tp.add_argument("--use-rslora", action=argparse.BooleanOptionalAction, default=None, help="Rank-Stabilized LoRA scaling alpha/sqrt(r) (default: False).")
     p_tp.add_argument("--skip-router-latents", action=argparse.BooleanOptionalAction, default=None, help="Skip legacy binary router latent extraction when using external .codirouter files (default: False).")
+    p_tp.add_argument("--asvd-energy", type=float, default=None, help="Exact r x r Activation-Weighted SVD compression energy threshold (0.0 = off, recommended: 0.98; default: 0.0).")
+    p_tp.add_argument("--asvd-dual-output", default=None, help="Optional secondary .toolpack output path for dual raw + ASVD export from the same training run.")
+    p_tp.add_argument("--entropy-value-focus", action=argparse.BooleanOptionalAction, default=None, help="100%% domain-agnostic Goldilocks 10:1 Entropy-Classified Value-Focus (auto-detects grounded vs open-prose slots from corpus; default: False).")
+    p_tp.add_argument("--minority-floor", type=float, default=None, help="Minimum per-function weight floor for minority_balance (1.0 never penalizes multi-mode tools; default: 1.0).")
+    p_tp.add_argument("--permute-state-lists", action=argparse.BooleanOptionalAction, default=None, help="100%% domain-agnostic State-Set Permutation Equivariance: shuffles unordered entity lists in JSON state during training (default: False).")
+    p_tp.add_argument("--codi-distill-weight", type=float, default=None, help="Intra-branch Logit-KL CODI distillation weight against symbolic plan (0.0 = off, e.g. 0.15; default: 0.0).")
+    p_tp.add_argument("--codi-distill-min-weight", type=float, default=None, help="Optional final cosine-annealed weight for Logit-KL CODI distillation (<0 = constant; default: -1.0).")
+    p_tp.add_argument("--readout-adapter", action=argparse.BooleanOptionalAction, default=None, help="Enable modular rank-r readout residual adapter right before lm_head inside .toolpack (default: False).")
+    p_tp.add_argument("--readout-rank", type=int, default=None, help="Rank for the modular readout residual adapter (default: 32).")
     p_tp.add_argument("--max-steps", type=int, default=None, help="Stop after N steps (0 = full epochs).")
     p_tp.add_argument("--tree-depth", type=int, default=None, help="Hierarchical Tool Tree depth 1..4 (default: 1).")
     p_tp.add_argument("--priority", type=int, default=None, help="Deterministic tie-break priority (default: 0).")
@@ -676,6 +727,7 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         "latents_npz": None,
         "base_model": "Qwen/Qwen3.5-4B",
         "bacodi_path": None,
+        "mini_encoder_path": None,
         "data_path": None,
         "label_field": "branch",
         "codi_k_override": None,
@@ -691,15 +743,21 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     }
     cli_overrides = {k: getattr(args, k, None) for k in defaults}
     merged = merge_config_and_cli(cfg_dict, "cdnv", cli_overrides, defaults)
-    if not merged["latents_npz"] and (not merged["bacodi_path"] or not merged["data_path"]):
+    has_latents = bool(merged["latents_npz"])
+    has_live_bacodi = bool(merged["bacodi_path"] and merged["data_path"])
+    has_mini_encoder = bool(merged["mini_encoder_path"] and merged["data_path"])
+    if not has_latents and not has_live_bacodi and not has_mini_encoder:
         raise SystemExit(
-            "cdnv: specify either --latents <file.npz> (CPU, <1s) OR (--bacodi <base.bacodi> --data <corpus.jsonl>)"
+            "cdnv: specify either --latents <file.npz> (CPU, <1s), "
+            "OR (--mini-encoder <enc.pt> --data <corpus.jsonl>), "
+            "OR (--bacodi <base.bacodi> --data <corpus.jsonl>)"
         )
     only_b = [b.strip() for b in str(merged["only_branches"] or "").split(",") if b.strip()] or None
     report = run_cdnv_diagnostic(
         latents_npz=merged["latents_npz"],
         base_model=merged["base_model"],
         bacodi_path=merged["bacodi_path"],
+        mini_encoder_path=merged.get("mini_encoder_path"),
         data_path=merged["data_path"],
         label_field=str(merged["label_field"]),
         codi_k_override=merged["codi_k_override"],
@@ -716,6 +774,63 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
     else:
         print(format_cdnv_report(report, top_k=int(merged["top_k"])), flush=True)
+    return 0
+
+
+def _cmd_mini_encoder(args: argparse.Namespace) -> int:
+    import numpy as np
+    from tools.train.mini_encoder import _load_prompts_file, train_mini_encoder
+
+    lat_path = Path(args.latents_npz).expanduser()
+    if not lat_path.is_file():
+        raise SystemExit(f"mini-encoder: latents file not found: {lat_path}")
+
+    prompts: Optional[list[str]] = None
+    if lat_path.suffix.lower() == ".npz":
+        npz = np.load(lat_path, allow_pickle=True)
+        if "X" in npz:
+            target_latents = np.asarray(npz["X"], dtype=np.float32)
+        elif "Z_tr" in npz:
+            target_latents = np.asarray(npz["Z_tr"], dtype=np.float32)
+        else:
+            raise SystemExit(
+                f"mini-encoder: .npz file must contain 'X' or 'Z_tr'; found {list(npz.keys())}"
+            )
+        for tk in ("texts", "prompts"):
+            if tk in npz:
+                prompts = [str(v) for v in npz[tk].tolist()]
+                break
+    else:
+        target_latents = np.asarray(np.load(lat_path), dtype=np.float32)
+
+    if prompts is None:
+        if not args.data_path:
+            raise SystemExit(
+                "mini-encoder: latents file lacks 'texts'/'prompts'; specify --data <corpus.jsonl>"
+            )
+        prompts = _load_prompts_file(Path(args.data_path).expanduser())
+
+    if len(prompts) != int(target_latents.shape[0]):
+        raise SystemExit(
+            f"mini-encoder: prompt count ({len(prompts)}) != latent rows ({target_latents.shape[0]})"
+        )
+
+    _, metrics = train_mini_encoder(
+        prompts,
+        target_latents,
+        bacodi_path=args.bacodi_path,
+        tokenizer_id=str(args.base_model),
+        output_path=args.output_path,
+        d_mini=int(args.d_mini),
+        n_layers=int(args.n_layers),
+        epochs=int(args.epochs),
+        batch_size=int(args.batch_size),
+        lr=float(args.lr),
+        device=str(args.device),
+        emit_tp=True,
+    )
+    summary = {k: v for k, v in metrics.items() if k != "history"}
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 0
 
 
@@ -991,6 +1106,23 @@ def _cmd_tree_status(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     return 0
 
 
+def _parse_devices(devices_arg: Optional[str], fallback_device: str) -> list[str]:
+    """Parse `--devices` (e.g. '0,1' or 'cuda:0,cuda:1') into normalized device strings."""
+    if not devices_arg or not str(devices_arg).strip():
+        return [fallback_device]
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in str(devices_arg).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        dev = f"cuda:{tok}" if tok.isdigit() else tok
+        if dev not in seen:
+            seen.add(dev)
+            out.append(dev)
+    return out or [fallback_device]
+
+
 def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     defaults: dict[str, Any] = {
         "base_model": "Qwen/Qwen3.5-4B",
@@ -1006,6 +1138,7 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         "epochs": 4.0,
         "lr": 3e-4,
         "device": "cuda:0",
+        "devices": None,
     }
     cli_overrides = {k: getattr(args, k, None) for k in defaults}
     merged = merge_config_and_cli(cfg_dict, "train_tree", cli_overrides, defaults)
@@ -1041,71 +1174,248 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         if skipped:
             print(f"[train-tree] Skipping {len(skipped)} up-to-date branch(es): {', '.join(skipped)}", flush=True)
 
+    runnable_branches: list[str] = []
+    for branch in target_branches:
+        data_file = split_dir / f"{branch}.jsonl"
+        if not data_file.is_file():
+            print(f"[train-tree] Skipping branch '{branch}': missing {data_file}", flush=True)
+            continue
+        runnable_branches.append(branch)
+
     train_router_flag = not bool(args.skip_router)
-    total_stages = len(target_branches) + (1 if train_router_flag else 0)
+    total_stages = len(runnable_branches) + (1 if train_router_flag else 0)
     if total_stages == 0:
         print("[train-tree] All branches are up-to-date and router calibration is skipped. Nothing to do.", flush=True)
         return 0
 
-    stage_names = [f"train:{b}" for b in target_branches] + (["router"] if train_router_flag else [])
-    print(f"@@TP pasos={','.join(stage_names)}", flush=True)
+    devices = _parse_devices(merged.get("devices"), str(merged["device"]))
+    primary_device = devices[0]
+    use_multi_gpu = len(devices) >= 2 and len(runnable_branches) >= 2
 
     lora_r = int(merged["lora_r"])
     lora_alpha = float(merged["lora_alpha"]) if merged["lora_alpha"] is not None else float(lora_r)
     negatives_path = split_dir / "prosa_neg.jsonl"
 
-    for idx, branch in enumerate(target_branches):
-        data_file = split_dir / f"{branch}.jsonl"
-        if not data_file.is_file():
-            print(f"[train-tree] Skipping branch '{branch}': missing {data_file}", flush=True)
-            continue
-        parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
-        out_tp = toolpacks_dir / f"{branch}.toolpack"
-        print(f"@@TP fase=train:{branch} detalle=\"Training {branch}.toolpack\"", flush=True)
-        print(f"@@TP hecho={idx} total={total_stages} unidad=ramas detalle=\"Training {branch}.toolpack\"", flush=True)
+    boost_hard = bool(getattr(args, "boost_hard_examples", True))
+    hard_boost_w = float(getattr(args, "hard_boost_weight", 3.0) or 3.0)
+    cdnv_w = float(getattr(args, "cdnv_loss_weight", 0.0) or 0.0)
+    lp_ratio = float(getattr(args, "lora_plus_ratio", 4.0) or 4.0)
+    exact_w4 = bool(getattr(args, "exact_w4_quant", True))
+    asvd_energy = float(getattr(args, "asvd_energy", 0.0) or 0.0)
+    codi_distill_w = float(getattr(args, "codi_distill_weight", 0.0) or 0.0)
+    codi_distill_min_w = float(getattr(args, "codi_distill_min_weight", -1.0))
+    permute_state = bool(getattr(args, "permute_state_lists", False))
+    entropy_focus = bool(getattr(args, "entropy_value_focus", False))
+    min_floor = float(getattr(args, "minority_floor", 1.0) or 1.0)
+    use_readout_adapter = bool(getattr(args, "readout_adapter", False))
+    readout_r = int(getattr(args, "readout_rank", 32) or 32)
 
-        tpcfg = ToolpackTrainConfig(
-            base_model=str(merged["base_model"]),
-            bacodi_path=bacodi,
-            branch_name=branch,
-            parent_branch=parent_branch,
-            tree_depth=tree_depth,
-            data_path=str(data_file),
-            negatives_path=str(negatives_path) if negatives_path.is_file() else "",
-            output_path=str(out_tp),
-            profile=str(merged["profile"]),
-            lora_r=lora_r,
-            lora_alpha=lora_alpha,
-            epochs=float(merged["epochs"]),
-            lr=float(merged["lr"]),
-            boost_hard_examples=bool(getattr(args, "boost_hard_examples", True)),
-            hard_boost_weight=float(getattr(args, "hard_boost_weight", 3.0) or 3.0),
-            cdnv_loss_weight=float(getattr(args, "cdnv_loss_weight", 0.0) or 0.0),
-            lora_plus_ratio=float(getattr(args, "lora_plus_ratio", 4.0) or 4.0),
-            exact_w4_quant=bool(getattr(args, "exact_w4_quant", True)),
-            device=str(merged["device"]),
+    if use_multi_gpu:
+        stage_names = ["entrenar_ramas"] + (["router"] if train_router_flag else [])
+        print(f"@@TP pasos={','.join(stage_names)}", flush=True)
+        print(
+            f"@@TP fase=entrenar_ramas detalle=\"Parallel training {len(runnable_branches)} branch(es) across {len(devices)} GPUs ({','.join(devices)})\"",
+            flush=True,
         )
-        train_toolpack(tpcfg)
-        fp = compute_branch_fingerprint(branch, tree_spec, tools_schema, split_dir, bacodi)
-        save_branch_fingerprint(toolpacks_dir, branch, fp)
-        print(f"[train-tree] Saved fingerprint for '{branch}': {fp}", flush=True)
+        print(
+            f"@@TP hecho=0 total={len(runnable_branches)} unidad=ramas detalle=\"Launching {len(runnable_branches)} branches on {len(devices)} GPUs\"",
+            flush=True,
+        )
+        print(
+            f"[train-tree] Multi-GPU mode: {len(runnable_branches)} branch(es) across {len(devices)} GPUs ({', '.join(devices)})",
+            flush=True,
+        )
+
+        dev_queue: queue.Queue[str] = queue.Queue()
+        for d in devices:
+            dev_queue.put(d)
+        state_lock = threading.Lock()
+        completed_branches = 0
+        failures: list[tuple[str, str, int, str]] = []
+        cli_script = str(Path(__file__).resolve())
+
+        def _run_branch_worker(branch: str) -> None:
+            nonlocal completed_branches
+            dev = dev_queue.get()
+            try:
+                data_file = split_dir / f"{branch}.jsonl"
+                parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
+                raw_b_mode = str((branches_meta.get(branch) or {}).get("mode") or "tool").strip().lower()
+                branch_mode = "knowledge" if raw_b_mode == "knowledge" else "tool"
+                out_tp = toolpacks_dir / f"{branch}.toolpack"
+                cmd_tp = [
+                    sys.executable,
+                    "-u",
+                    cli_script,
+                    "toolpack",
+                    "--base",
+                    str(merged["base_model"]),
+                    "--bacodi",
+                    bacodi,
+                    "--branch",
+                    branch,
+                    "--parent",
+                    parent_branch,
+                    "--tree-depth",
+                    str(tree_depth),
+                    "--data",
+                    str(data_file),
+                    "--output",
+                    str(out_tp),
+                    "--pack-mode",
+                    branch_mode,
+                    "--profile",
+                    str(merged["profile"]),
+                    "--lora-r",
+                    str(lora_r),
+                    "--lora-alpha",
+                    str(lora_alpha),
+                    "--epochs",
+                    str(float(merged["epochs"])),
+                    "--lr",
+                    str(float(merged["lr"])),
+                    "--boost-hard-examples" if boost_hard else "--no-boost-hard-examples",
+                    "--hard-boost-weight",
+                    str(hard_boost_w),
+                    "--cdnv-loss-weight",
+                    str(cdnv_w),
+                    "--lora-plus-ratio",
+                    str(lp_ratio),
+                    "--exact-w4-quant" if exact_w4 else "--no-exact-w4-quant",
+                    "--asvd-energy",
+                    str(asvd_energy),
+                    "--codi-distill-weight",
+                    str(codi_distill_w),
+                    "--codi-distill-min-weight",
+                    str(codi_distill_min_w),
+                    "--permute-state-lists" if permute_state else "--no-permute-state-lists",
+                    "--entropy-value-focus" if entropy_focus else "--no-entropy-value-focus",
+                    "--minority-floor",
+                    str(min_floor),
+                    "--readout-adapter" if use_readout_adapter else "--no-readout-adapter",
+                    "--readout-rank",
+                    str(readout_r),
+                    "--device",
+                    dev,
+                ]
+                if negatives_path.is_file():
+                    cmd_tp.extend(["--negatives", str(negatives_path)])
+
+                print(f"[train-tree] [{dev}] Starting branch '{branch}' -> {out_tp.name}", flush=True)
+                proc = subprocess.Popen(
+                    cmd_tp,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                out_lines: list[str] = []
+                last_ping = 0.0
+                assert proc.stdout is not None
+                for raw_l in proc.stdout:
+                    ln = raw_l.rstrip("\r\n")
+                    out_lines.append(ln)
+                    now_t = time.monotonic()
+                    if ln.startswith("@@TP fase=") or ln.startswith("@@TP resultado=") or (
+                        ln.startswith("@@TP hecho=") and (now_t - last_ping >= 15.0)
+                    ):
+                        last_ping = now_t
+                        with state_lock:
+                            print(f"[train-tree] [{dev}] {branch} | {ln.replace('@@TP ', '')}", flush=True)
+                rc_child = proc.wait()
+                out_text = "\n".join(out_lines)
+                with state_lock:
+                    if rc_child != 0:
+                        tail = "\n".join(out_lines[-40:])
+                        failures.append((branch, dev, rc_child, tail))
+                        print(f"[train-tree] [{dev}] FAILED branch '{branch}' (rc={rc_child}):\n{tail}", flush=True)
+                    else:
+                        fp = compute_branch_fingerprint(branch, tree_spec, tools_schema, split_dir, bacodi)
+                        save_branch_fingerprint(toolpacks_dir, branch, fp)
+                        completed_branches += 1
+                        print(f"[train-tree] [{dev}] Completed '{branch}' (fp={fp})", flush=True)
+                        print(
+                            f"@@TP hecho={completed_branches} total={len(runnable_branches)} unidad=ramas detalle=\"Completed {branch}.toolpack ({dev})\"",
+                            flush=True,
+                        )
+            finally:
+                dev_queue.put(dev)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(devices)) as ex:
+            futs = [ex.submit(_run_branch_worker, b) for b in runnable_branches]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+        if failures:
+            failed_list = ", ".join(f"{b}@{d}(rc={rc})" for b, d, rc, _ in failures)
+            print(f"[train-tree] Aborting before router calibration; {len(failures)} branch(es) failed: {failed_list}", flush=True)
+            print(f"@@TP resultado=\"MAL train-tree: failed branches {failed_list}\"", flush=True)
+            return failures[0][2] or 1
+    else:
+        stage_names = [f"train:{b}" for b in runnable_branches] + (["router"] if train_router_flag else [])
+        print(f"@@TP pasos={','.join(stage_names)}", flush=True)
+
+        for idx, branch in enumerate(runnable_branches):
+            data_file = split_dir / f"{branch}.jsonl"
+            parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
+            raw_b_mode = str((branches_meta.get(branch) or {}).get("mode") or "tool").strip().lower()
+            branch_mode = "knowledge" if raw_b_mode == "knowledge" else "tool"
+            out_tp = toolpacks_dir / f"{branch}.toolpack"
+            print(f"@@TP fase=train:{branch} detalle=\"Training {branch}.toolpack\"", flush=True)
+            print(f"@@TP hecho={idx} total={total_stages} unidad=ramas detalle=\"Training {branch}.toolpack\"", flush=True)
+
+            tpcfg = ToolpackTrainConfig(
+                base_model=str(merged["base_model"]),
+                bacodi_path=bacodi,
+                branch_name=branch,
+                parent_branch=parent_branch,
+                tree_depth=tree_depth,
+                data_path=str(data_file),
+                negatives_path=str(negatives_path) if negatives_path.is_file() else "",
+                output_path=str(out_tp),
+                pack_mode=branch_mode,
+                profile=str(merged["profile"]),
+                lora_r=lora_r,
+                lora_alpha=lora_alpha,
+                epochs=float(merged["epochs"]),
+                lr=float(merged["lr"]),
+                boost_hard_examples=boost_hard,
+                hard_boost_weight=hard_boost_w,
+                cdnv_loss_weight=cdnv_w,
+                lora_plus_ratio=lp_ratio,
+                exact_w4_quant=exact_w4,
+                asvd_energy=asvd_energy,
+                codi_distill_weight=codi_distill_w,
+                codi_distill_min_weight=codi_distill_min_w,
+                permute_state_lists=permute_state,
+                entropy_value_focus=entropy_focus,
+                minority_floor=min_floor,
+                readout_adapter=use_readout_adapter,
+                readout_rank=readout_r,
+                device=primary_device,
+            )
+            train_toolpack(tpcfg)
+            fp = compute_branch_fingerprint(branch, tree_spec, tools_schema, split_dir, bacodi)
+            save_branch_fingerprint(toolpacks_dir, branch, fp)
+            print(f"[train-tree] Saved fingerprint for '{branch}': {fp}", flush=True)
 
     if train_router_flag:
         router_cal = split_dir / "router_cal.jsonl"
         if router_cal.is_file():
             print(f"@@TP fase=router detalle=\"Calibrating joint router & MlpRouterTree\"", flush=True)
-            print(f"@@TP hecho={len(target_branches)} total={total_stages} unidad=ramas detalle=\"Calibrating routers\"", flush=True)
+            print(f"@@TP hecho={len(runnable_branches)} total={total_stages} unidad=ramas detalle=\"Calibrating routers\"", flush=True)
             train_router(
                 RouterTrainConfig(
                     base_model=str(merged["base_model"]),
                     bacodi_path=bacodi,
                     toolpacks=[str(toolpacks_dir)],
                     data_path=str(router_cal),
-                    device=str(merged["device"]),
+                    device=primary_device,
                 )
             )
             router_tree_script = Path(__file__).resolve().parent / "train_mlp_router_tree.py"
             if router_tree_script.is_file():
+                rt_type = str(getattr(args, "router_type", "mproto") or "mproto")
                 cmd_rt = [
                     sys.executable,
                     "-u",
@@ -1121,20 +1431,22 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     "--tokenizer",
                     str(merged["base_model"]),
                     "--router-type",
-                    str(getattr(args, "router_type", "mproto") or "mproto"),
+                    rt_type,
                     "--route-layer",
                     str(int(getattr(args, "route_layer", 31) or 31)),
                     "--fisher-lda" if bool(getattr(args, "fisher_lda", True)) else "--no-fisher-lda",
                     "--clean-intent" if bool(getattr(args, "clean_intent", False)) else "--no-clean-intent",
                     "--device",
-                    str(merged["device"]),
+                    primary_device,
                 ]
+                if rt_type == "mproto":
+                    cmd_rt.append("--dual-anytime" if bool(getattr(args, "dual_anytime", True)) else "--no-dual-anytime")
                 proc = subprocess.run(cmd_rt, check=False)
                 if proc.returncode != 0:
                     return proc.returncode
 
     print(f"@@TP hecho={total_stages} total={total_stages} unidad=ramas detalle=\"Training complete\"", flush=True)
-    print(f"@@TP resultado=\"ok train-tree: {len(target_branches)} branch(es) trained\"", flush=True)
+    print(f"@@TP resultado=\"ok train-tree: {len(runnable_branches)} branch(es) trained\"", flush=True)
     return 0
 
 
@@ -1382,6 +1694,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "cdnv":
         return _cmd_cdnv(args, cfg_dict)
 
+    if args.command == "mini-encoder":
+        return _cmd_mini_encoder(args)
+
     if args.command == "train":
         tcfg = _build_train_config(args, cfg_dict)
         train_lora(tcfg)
@@ -1403,7 +1718,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "pretune-k4":
-        from .train_codi_base_router import train_codi_k_base
+        from tools.train.train_codi_base_router import train_codi_k_base
         train_codi_k_base(
             base_model=args.base,
             train_data=args.data,

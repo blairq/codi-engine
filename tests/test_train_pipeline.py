@@ -128,7 +128,7 @@ def step_inspect_corpus() -> None:
         stats = inspect_corpus(tmp_dir)
         assert stats.total_examples == 5, f"Expected 5 examples, got {stats.total_examples}"
         assert stats.train_examples == 4 and stats.val_examples == 1
-        assert stats.kinds == {"tool": 2, "prose": 2, "other": 1}, f"Unexpected kinds: {stats.kinds}"
+        assert stats.kinds == {"tool": 2, "prose": 2, "knowledge": 0, "other": 1}, f"Unexpected kinds: {stats.kinds}"
         assert stats.with_think == 2, f"Expected 2 examples with think, got {stats.with_think}"
         assert stats.common_prefix_chars == len(sys_prefix), (
             f"Prefix mismatch: {stats.common_prefix_chars} != {len(sys_prefix)}"

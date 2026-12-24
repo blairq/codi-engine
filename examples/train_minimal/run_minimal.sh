@@ -15,6 +15,7 @@ mkdir -p "${RAW_DIR}" "${SPLIT_DIR}"
 echo "=== [1/4] Generating offline synthetic corpus (train + disjoint eval) ==="
 python3 "${REPO_ROOT}/tools/train/gen_corpus.py" \
   --tools-schema "${SCRIPT_DIR}/tools_schema.json" \
+  --tree-spec "${SCRIPT_DIR}/tree_spec.json" \
   --output "${RAW_DIR}/train.jsonl" \
   --eval-out "${RAW_DIR}/eval.jsonl" \
   --eval-ratio 0.20 \
@@ -22,6 +23,7 @@ python3 "${REPO_ROOT}/tools/train/gen_corpus.py" \
   --offline-template \
   --per-tool 24 \
   --missing-per-tool 5 \
+  --grounding-missing-ratio 0.15 \
   --escalate-count 20 \
   --prose-count 40 \
   --missing-param-fn ask_clarification \
@@ -50,20 +52,21 @@ for f in audio.jsonl calendar.jsonl escalate.jsonl router_cal.jsonl eval_holdout
 done
 
 echo ""
-echo "=== [4/4] Ready-to-run GPU training, CDNV audit & Hub packaging commands ==="
+echo "=== [4/4] Ready-to-run v2 GPU training, CDNV v2 audit, server & Hub commands ==="
 cat <<EOF
 
-# 0. Prepare frozen base .bacodi (run once per base model):
+# 0. Prepare frozen base .bacodi with universal atomic tool tokens (run once per base model):
 python3 tools/train/codi_train.py prepare-base \\
   --base Qwen/Qwen3.5-4B \\
   --output ./runs/minimal/base \\
   --model-prefix base \\
   --profiles w4_lm8_g32 \\
   --codi-steps 4 \\
+  --atomic-tool-tokens \\
   --vocab-corpus "${SPLIT_DIR}/router_cal.jsonl" \\
   --device cuda:0
 
-# 1. Audit branch separation via directional CDNV before spending GPU time on LoRAs:
+# 1. Audit branch separation via CDNV v2 (LOO-CODIRT03, D_eff, rho_codi) before GPU LoRAs:
 python3 tools/train/codi_train.py cdnv \\
   --base Qwen/Qwen3.5-4B \\
   --bacodi ./runs/minimal/base/base-w4_lm8_g32.bacodi \\
@@ -73,26 +76,45 @@ python3 tools/train/codi_train.py cdnv \\
   --out-json "${OUT_DIR}/cdnv_report.json" \\
   --device cuda:0
 
-# 2. Train each modular .toolpack branch independently:
-for branch in audio calendar escalate; do
-  python3 tools/train/codi_train.py toolpack \\
-    --base Qwen/Qwen3.5-4B \\
-    --bacodi ./runs/minimal/base/base-w4_lm8_g32.bacodi \\
-    --branch "\${branch}" \\
-    --data "${SPLIT_DIR}/\${branch}.jsonl" \\
-    --negatives "${SPLIT_DIR}/prosa_neg.jsonl" \\
-    --output "./runs/minimal/toolpacks/\${branch}.toolpack" \\
-    --profile toolpack_std \\
-    --lora-r 16 --lora-alpha 16 --epochs 4 --device cuda:0
-done
+# 1b. Optional: Distill a fast Model-Coupled Mini-Encoder & re-run CDNV in seconds:
+python3 tools/train/codi_train.py mini-encoder \\
+  --bacodi ./runs/minimal/base/base-w4_lm8_g32.bacodi \\
+  --base Qwen/Qwen3.5-4B \\
+  --latents "${OUT_DIR}/router_cal_latents.npz" \\
+  --data "${SPLIT_DIR}/router_cal.jsonl" \\
+  --output ./runs/minimal/mini_encoder.pt \\
+  --device cuda:0
 
-# 3. Calibrate the joint Tool Tree router (~10 s, strictly on router_cal.jsonl):
-python3 tools/train/codi_train.py router \\
+python3 tools/train/codi_train.py cdnv \\
+  --mini-encoder ./runs/minimal/mini_encoder.pt \\
+  --data "${SPLIT_DIR}/router_cal.jsonl" \\
+  --out-json "${OUT_DIR}/cdnv_mini_report.json"
+
+# 2. Train all modular .toolpack branches + CODIRT03 router (v2 recipe, multi-GPU ready):
+python3 tools/train/codi_train.py train-tree \\
   --base Qwen/Qwen3.5-4B \\
   --bacodi ./runs/minimal/base/base-w4_lm8_g32.bacodi \\
-  --toolpacks ./runs/minimal/toolpacks \\
-  --data "${SPLIT_DIR}/router_cal.jsonl" \\
-  --device cuda:0
+  --tree-spec "${SCRIPT_DIR}/tree_spec.json" \\
+  --tools-schema "${SCRIPT_DIR}/tools_schema.json" \\
+  --split-dir "${SPLIT_DIR}" \\
+  --toolpacks-dir ./runs/minimal/toolpacks \\
+  --routers-dir ./runs/minimal/routers \\
+  --profile toolpack_std \\
+  --lora-r 16 --lora-alpha 16 --epochs 4 \\
+  --asvd-energy 0.98 \\
+  --readout-adapter \\
+  --codi-distill-weight 0.15 \\
+  --permute-state-lists \\
+  --devices 0,1
+
+# (Or train a single branch individually with: codi_train.py toolpack --asvd-energy 0.98 --readout-adapter ...)
+
+# 3. Serve with Anytime Banach CODIRT03 halting:
+codi_server \\
+  --model ./runs/minimal/base/base-w4_lm8_g32.bacodi \\
+  --toolpacks-dir ./runs/minimal/toolpacks \\
+  --router ./runs/minimal/routers/root.codirouter \\
+  --banach-tau 0.70
 
 # 4. Evaluate on unseen eval_holdout.jsonl:
 python3 tools/eval_tooltree_detailed.py \\
@@ -105,6 +127,7 @@ python3 tools/eval_tooltree_detailed.py \\
 python3 tools/train/codi_train.py manifest \\
   --bacodi ./runs/minimal/base \\
   --toolpacks ./runs/minimal/toolpacks \\
+  --routers ./runs/minimal/routers \\
   --output-dir ./runs/minimal/release \\
   --stage-files \\
   --repo-id org/qwen3.5-4b-minimal-tooltree \\

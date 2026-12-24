@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
+import random
 import sys
 import time
 from dataclasses import dataclass, field
@@ -72,6 +74,12 @@ class PrepareBaseConfig:
     sign_seed: int = 20260924
     device: str = "cuda:0"
     use_chat_template: bool = False
+    atomic_tool_tokens: bool = False
+    atomic_json_tokens: bool = True
+    train_state_reader_steps: int = 0
+    state_reader_layer_end: int = 3
+    state_reader_lr: float = 2e-4
+    state_reader_kl_weight: float = 0.20
     # Optional lightweight generic CODI pre-tuning hyperparameters (only if data_path is given)
     pretune_epochs: float = 1.0
     pretune_lr: float = 1e-4
@@ -226,6 +234,185 @@ def _calibrate_base_hessians(
     return hess
 
 
+def _warmup_atomic_and_state_reader(
+    model: Any,
+    tokenizer: Any,
+    data_path: str | Path,
+    added_token_ids: Sequence[int],
+    steps: int,
+    layer_end: int = 3,
+    lr: float = 2e-4,
+    kl_weight: float = 0.20,
+    device: str = "cuda:0",
+) -> tuple[Any, dict[str, Any]]:
+    """Warm up newly added atomic token rows + L0..L{layer_end} state reader and merge into base.
+
+    Trains strictly `steps` micro-steps on tool/state examples from `data_path` with a
+    frozen-base KL anchor on prose examples so general language stays intact, then calls
+    `merge_and_unload()` for 0.00 ms extra runtime overhead.
+    """
+    import torch
+    import torch.nn.functional as F
+    from .atomic_vocab import attach_low_layer_state_reader_lora
+
+    n_steps = max(0, int(steps))
+    if n_steps <= 0:
+        return model, {"steps": 0, "mean_ce": 0.0, "mean_kl": 0.0}
+
+    tr_ex, va_ex, _, _ = load_splits(
+        data_path,
+        prefer_codi=False,
+        tokenizer=tokenizer,
+        use_chat_template=False,
+        bake_tools=True,
+        short_system="",
+    )
+    all_ex = tr_ex + va_ex
+    tool_examples = [
+        ex
+        for ex in all_ex
+        if ex.kind != "prose" or "<tool_call>" in ex.completion
+    ]
+    prose_examples = [
+        ex
+        for ex in all_ex
+        if ex.kind == "prose" and "<tool_call>" not in ex.completion
+    ]
+    if not tool_examples:
+        tool_examples = list(all_ex)
+    if not tool_examples:
+        return model, {"steps": 0, "mean_ce": 0.0, "mean_kl": 0.0}
+
+    neutral_prose = [t for t in _NEUTRAL_CALIB_TEXTS if "<tool_call>" not in t]
+
+    rng = random.Random(7)
+    rng.shuffle(tool_examples)
+    rng.shuffle(prose_examples)
+
+    dev = torch.device(device if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
+    model.to(dev)
+    peft_model = attach_low_layer_state_reader_lora(
+        model,
+        layer_end=int(layer_end),
+        r=16,
+        alpha=32,
+        train_new_token_ids=added_token_ids,
+    )
+    peft_model.train()
+
+    trainable = [p for p in peft_model.parameters() if p.requires_grad]
+    if not trainable:
+        merged_model = peft_model.merge_and_unload()
+        merged_model.to("cpu")
+        return merged_model, {"steps": 0, "mean_ce": 0.0, "mean_kl": 0.0}
+
+    optimizer = torch.optim.AdamW(trainable, lr=float(lr), weight_decay=0.01)
+    warmup_steps = max(1, min(10, n_steps // 10))
+
+    def _lr_lambda(cur_step: int) -> float:
+        if cur_step < warmup_steps:
+            return float(cur_step + 1) / float(warmup_steps)
+        denom = max(1, n_steps - warmup_steps)
+        progress = min(1.0, float(cur_step - warmup_steps) / float(denom))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+
+    def _encode_example(ex: CorpusExample, max_len: int = 1024) -> tuple[torch.Tensor, torch.Tensor]:
+        p_ids = tokenizer.encode(ex.prompt, add_special_tokens=False)
+        c_ids = tokenizer.encode(ex.completion, add_special_tokens=False)
+        full = (p_ids + c_ids)[:max_len]
+        if len(full) < 2:
+            full = (full + [0, 0])[:2]
+        prompt_len = min(len(p_ids), len(full))
+        inp = torch.tensor([full], dtype=torch.long, device=dev)
+        lbl = inp.clone()
+        if prompt_len < len(full):
+            lbl[:, :prompt_len] = -100
+        return inp, lbl
+
+    def _encode_prose(idx: int, max_len: int = 256) -> Optional[torch.Tensor]:
+        if prose_examples:
+            ex = prose_examples[idx % len(prose_examples)]
+            txt = ex.prompt + ex.completion
+        elif neutral_prose:
+            txt = neutral_prose[idx % len(neutral_prose)]
+        else:
+            return None
+        ids = tokenizer.encode(txt, add_special_tokens=False)[:max_len]
+        if len(ids) < 2:
+            return None
+        return torch.tensor([ids], dtype=torch.long, device=dev)
+
+    ce_sum = 0.0
+    kl_sum = 0.0
+    use_kl = float(kl_weight) > 0.0
+
+    try:
+        for step in range(1, n_steps + 1):
+            optimizer.zero_grad(set_to_none=True)
+            ex = tool_examples[(step - 1) % len(tool_examples)]
+            inp, lbl = _encode_example(ex)
+            out = peft_model(input_ids=inp, labels=lbl, use_cache=False)
+            ce_loss = out.loss
+            total_loss = ce_loss
+            kl_val = 0.0
+
+            if use_kl:
+                p_inp = _encode_prose(step - 1)
+                if p_inp is not None:
+                    with torch.no_grad(), peft_model.disable_adapter():
+                        ref_logits = peft_model(input_ids=p_inp, use_cache=False).logits
+                    cur_logits = peft_model(input_ids=p_inp, use_cache=False).logits
+                    kl_loss = (
+                        F.kl_div(
+                            F.log_softmax(cur_logits.float(), dim=-1),
+                            F.softmax(ref_logits.float(), dim=-1),
+                            reduction="none",
+                        )
+                        .sum(dim=-1)
+                        .mean()
+                    )
+                    total_loss = total_loss + float(kl_weight) * kl_loss
+                    kl_val = float(kl_loss.detach().item())
+
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            optimizer.step()
+            scheduler.step()
+
+            ce_val = float(ce_loss.detach().item())
+            ce_sum += ce_val
+            kl_sum += kl_val
+            _tp(
+                f'hecho={step} total={n_steps} unidad=pasos '
+                f'detalle="L0..L{int(layer_end)} ce={ce_val:.4f} kl={kl_val:.4f}"'
+            )
+    finally:
+        for hook in getattr(peft_model, "_atomic_vocab_grad_hooks", []) or []:
+            hook.remove()
+        peft_model._atomic_vocab_grad_hooks = []
+
+    merged_model = peft_model.merge_and_unload()
+    for p in merged_model.parameters():
+        p.requires_grad_(False)
+    merged_model.eval()
+    merged_model.to("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    stats = {
+        "steps": n_steps,
+        "layer_end": int(layer_end),
+        "lr": float(lr),
+        "kl_weight": float(kl_weight),
+        "num_added_tokens": len(added_token_ids),
+        "mean_ce": round(ce_sum / max(1, n_steps), 6),
+        "mean_kl": round(kl_sum / max(1, n_steps), 6),
+    }
+    return merged_model, stats
+
+
 def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
     """Prepare and export a clean frozen base .bacodi model + base_meta.json."""
     import torch
@@ -235,14 +422,91 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
 
     out_dir = Path(cfg.output_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
-    _tp("pasos=preparar_vocab,pretuning_codi,exportar_base")
+    run_state_reader = bool(
+        cfg.atomic_tool_tokens
+        and int(cfg.train_state_reader_steps) > 0
+        and cfg.data_path
+        and Path(cfg.data_path).expanduser().exists()
+    )
+    if run_state_reader:
+        _tp("pasos=preparar_vocab,warmup_state_reader,pretuning_codi,exportar_base")
+    else:
+        _tp("pasos=preparar_vocab,pretuning_codi,exportar_base")
 
     # ------------------------------------------------------------------
     # Phase 1: Prepare general active vocabulary
     # ------------------------------------------------------------------
-    _tp(f'fase=preparar_vocab tope=120 detalle="Building general active vocab (max={cfg.vocab_max})"')
+    _tp(f'fase=preparar_vocab detalle="Building general active vocab (max={cfg.vocab_max})"')
     _tp('hecho=0 total=2 unidad=pasos detalle="Loading tokenizer"')
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model)
+
+    effective_base_model = cfg.base_model
+    atomic_audit: Optional[dict[str, Any]] = None
+    atomic_savings: Optional[dict[str, float]] = None
+    state_reader_stats: Optional[dict[str, Any]] = None
+    if cfg.atomic_tool_tokens:
+        from .atomic_vocab import add_atomic_tool_tokens, measure_token_savings
+
+        tokenizer_before = AutoTokenizer.from_pretrained(cfg.base_model)
+        model_atomic = AutoModelForCausalLM.from_pretrained(
+            cfg.base_model, dtype=torch.bfloat16, device_map="cpu"
+        )
+        atomic_audit = add_atomic_tool_tokens(
+            tokenizer,
+            model_atomic,
+            include_json=bool(cfg.atomic_json_tokens),
+        )
+        sample_xml = [t for t in _NEUTRAL_CALIB_TEXTS if "<tool_call>" in t]
+        sample_json = [
+            'State: {"active":true,"locked":false,"items":[{"id":"a","ok":true},{"id":"b","ok":false}]}',
+            'Estado: {"ready":true,"busy":false,"nodes":[{"name":"n1","on":true},{"name":"n2","on":false}]}',
+        ]
+        atomic_savings = measure_token_savings(
+            tokenizer_before,
+            tokenizer,
+            sample_xml,
+            json_samples=sample_json if cfg.atomic_json_tokens else None,
+        )
+        print(
+            f"[prepare-base] Atomic vocab: +{len(atomic_audit['added_tokens'])} tokens "
+            f"({atomic_audit['old_vocab_size']} -> {atomic_audit['new_vocab_size']}, "
+            f"fvt={atomic_audit['fvt_initialized']}, "
+            f"xml_save={atomic_savings['xml_reduction_pct']:.1f}%, "
+            f"json_save={atomic_savings['json_reduction_pct']:.1f}%, "
+            f"bpe_sym={atomic_savings['bpe_symmetry_pct']:.1f}%)",
+            flush=True,
+        )
+        if run_state_reader and cfg.data_path:
+            added_token_ids = [
+                atomic_audit["token_id_map"][t]
+                for t in atomic_audit["added_tokens"]
+                if t in atomic_audit["token_id_map"]
+            ]
+            _tp(
+                f'fase=warmup_state_reader '
+                f'detalle="Warming up atomic tokens + L0..L{cfg.state_reader_layer_end} ({cfg.train_state_reader_steps} steps)"'
+            )
+            model_atomic, state_reader_stats = _warmup_atomic_and_state_reader(
+                model_atomic,
+                tokenizer,
+                cfg.data_path,
+                added_token_ids=added_token_ids,
+                steps=int(cfg.train_state_reader_steps),
+                layer_end=int(cfg.state_reader_layer_end),
+                lr=float(cfg.state_reader_lr),
+                kl_weight=float(cfg.state_reader_kl_weight),
+                device=cfg.device,
+            )
+            _tp(
+                f'resultado="ok warmup_state_reader: {state_reader_stats["steps"]} steps, '
+                f'mean_ce={state_reader_stats["mean_ce"]:.4f}, mean_kl={state_reader_stats["mean_kl"]:.4f}"'
+            )
+        base_atomic_dir = out_dir / "base_atomic"
+        base_atomic_dir.mkdir(parents=True, exist_ok=True)
+        model_atomic.save_pretrained(str(base_atomic_dir))
+        tokenizer.save_pretrained(str(base_atomic_dir))
+        del model_atomic
+        effective_base_model = str(base_atomic_dir)
 
     extra_examples: list[CorpusExample] = []
     vocab_src = cfg.vocab_corpus or cfg.data_path
@@ -265,9 +529,9 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # Phase 2: Optional neutral CODI pre-tuning -> base_merged/
     # ------------------------------------------------------------------
-    _tp('fase=pretuning_codi tope=3600 detalle="Optional neutral CODI pre-tuning"')
+    _tp('fase=pretuning_codi detalle="Optional neutral CODI pre-tuning"')
     base_merged_dir = out_dir / "base_merged"
-    hf_source_for_export = cfg.base_model
+    hf_source_for_export = effective_base_model
 
     if cfg.data_path and cfg.codi_steps > 0:
         from peft import PeftModel
@@ -276,7 +540,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
         _tp('hecho=0 total=2 unidad=pasos detalle="Training neutral CODI LoRA"')
         tmp_adapter_dir = out_dir / "pretune_adapter"
         tcfg = TrainConfig(
-            base_model=cfg.base_model,
+            base_model=effective_base_model,
             data_path=cfg.data_path,
             output_dir=str(tmp_adapter_dir),
             codi_steps=cfg.codi_steps,
@@ -291,7 +555,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
         )
         adapter_out = train_lora(tcfg)
         _tp('hecho=1 total=2 unidad=pasos detalle="Merging neutral CODI LoRA into base_merged/"')
-        model_m = AutoModelForCausalLM.from_pretrained(cfg.base_model, dtype=torch.bfloat16, device_map="cpu")
+        model_m = AutoModelForCausalLM.from_pretrained(effective_base_model, dtype=torch.bfloat16, device_map="cpu")
         model_m = PeftModel.from_pretrained(model_m, str(adapter_out))
         model_m = model_m.merge_and_unload()
         base_merged_dir.mkdir(parents=True, exist_ok=True)
@@ -319,7 +583,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
                 break
 
     total_profiles = max(1, len(cfg.profiles))
-    _tp(f'fase=exportar_base tope=900 detalle="Exporting {total_profiles} frozen base .bacodi profile(s)"')
+    _tp(f'fase=exportar_base detalle="Exporting {total_profiles} frozen base .bacodi profile(s)"')
     _tp(f'hecho=0 total={total_profiles} unidad=perfiles detalle="Starting export"')
 
     exported_files: list[str] = []
@@ -403,7 +667,15 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
         "codi_k": int(cfg.codi_steps),
         "active_vocab_size": len(active_vocab),
         "prefix_snapshot": not bool(cfg.no_prefix_snapshot),
+        "atomic_tool_tokens": bool(cfg.atomic_tool_tokens),
+        "atomic_json_tokens": bool(cfg.atomic_json_tokens),
     }
+    if atomic_audit is not None:
+        base_meta["atomic_vocab_audit"] = atomic_audit
+    if atomic_savings is not None:
+        base_meta["atomic_vocab_savings"] = atomic_savings
+    if state_reader_stats is not None:
+        base_meta["state_reader_warmup"] = state_reader_stats
     meta_path = out_dir / "base_meta.json"
     meta_path.write_text(json.dumps(base_meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     _tp(f'resultado="ok exportar_base: {len(exported_files)} profile(s) -> {meta_path.name}"')

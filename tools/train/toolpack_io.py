@@ -74,7 +74,8 @@ class LoraTargetId(IntEnum):
     MLP_DOWN = 9
     GDN_IN_B = 10
     GDN_IN_A = 11
-    COUNT = 12
+    READOUT_HEAD = 12
+    COUNT = 13
 
 
 INPUT_RESIDUAL_TARGETS = frozenset({
@@ -534,6 +535,8 @@ def rotate_lora_pair_fp64(
           A_rot = (A * g) @ Q_res,          B_rot = (alpha / r) * B
       - Output residual projections (2,6,9):
           A_rot = A @ diag(H_blk),          B_rot = (alpha / r) * (Q_res^T @ B)
+      - Readout residual head (12, pre-lm_head post-unit-RMSNorm):
+          A_rot = A @ Q_res,                B_rot = (alpha / r) * (Q_res^T @ B)
       - Non-rotated base (`rotate_hadamard=False`):
           A_rot = A,                        B_rot = (alpha / r) * B
     Then applies Frobenius balancing `c = sqrt((||B||_F + 1e-12)/(||A||_F + 1e-12))`
@@ -589,6 +592,13 @@ def rotate_lora_pair_fp64(
             else:
                 a_rot = a_f64
             # Q_res^T @ B = (B^T @ Q_res)^T
+            t_bt = torch.from_numpy(np.ascontiguousarray(b_f64.T))
+            b_rot = scale * apply_q_res(t_bt, t_s, t_ho, transpose=False).numpy().T
+        elif tid == LoraTargetId.READOUT_HEAD:
+            # Operates on unit-RMSNorm rotated state x_norm = u @ Q_res right before lm_head:
+            #   (u @ Q_res) @ A_rot^T = u @ A^T  =>  A_rot = A @ Q_res
+            #   delta @ Q_res         = (u @ A^T) @ B_rot^T  =>  B_rot = scale * (Q_res^T @ B)
+            a_rot = apply_q_res(torch.from_numpy(a_f64), t_s, t_ho, transpose=False).numpy()
             t_bt = torch.from_numpy(np.ascontiguousarray(b_f64.T))
             b_rot = scale * apply_q_res(t_bt, t_s, t_ho, transpose=False).numpy().T
         else:

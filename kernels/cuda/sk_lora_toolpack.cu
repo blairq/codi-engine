@@ -7,7 +7,7 @@ namespace {
 
 constexpr int kLoraMaxActive = 4;
 constexpr int kLoraMaxRank   = 64;
-constexpr int kLoraTargets   = 12;
+constexpr int kLoraTargets   = 13;
 
 __global__ void k_transpose_fp16(const __half* __restrict__ src,
                                  __half* __restrict__ dst,

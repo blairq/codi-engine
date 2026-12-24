@@ -7,6 +7,7 @@ import math
 import os
 import platform
 import re
+import struct
 import threading
 import time
 from collections import Counter, defaultdict
@@ -14,6 +15,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .epistemic import (
+    EpistemicCalibration,
+    EpistemicDetector,
+    compute_top64_from_logits,
+    strip_epistemic_tags,
+)
 from .metrics import StepTelemetryEvent
 
 CODI_MAX_LOADED_TOOLPACKS = 64
@@ -121,6 +128,139 @@ class RouterConfig:
         return asdict(self)
 
 
+@dataclass
+class Codirt03Table:
+    """Pure-NumPy representation of a CODIRT03 Multi-Prototype Spherical K-Means INT8 router."""
+
+    classes: list[str]
+    parent: str
+    hidden_size: int
+    prototypes_scaled: Any  # np.ndarray float32 [K, D] (unit-scaled by tau)
+    proto_class_ids: Any    # np.ndarray int32 [K]
+    proto_bias: Any         # np.ndarray float32 [K]
+    class_bias: Any         # np.ndarray float32 [C]
+    temperature: float = 1.0
+    route_layer: int = 0
+    tau: float = 20.0
+    sign_seed: int = 0
+
+
+def _load_codirt03_table(path: str | Path) -> Codirt03Table:
+    """Parse a binary CODIRT03 (.codirouter) file into a pure-NumPy `Codirt03Table`."""
+    import numpy as np  # type: ignore
+
+    raw = Path(path).read_bytes()
+    if len(raw) < 64:
+        raise ValueError(f"Truncated CODIRT03 router file (< 64 B): {path}")
+
+    (
+        magic,
+        version,
+        d_dim,
+        k_protos_u32,
+        c_dim,
+        _is_rot,
+        sign_seed,
+        temperature,
+        meta_len,
+        route_layer,
+        _res_u16,
+        k_protos_u16,
+        _res_pad,
+    ) = struct.unpack("<8sIIIIIQfIIHH12s", raw[:64])
+
+    if magic != b"CODIRT03":
+        raise ValueError(f"Expected CODIRT03 magic, got {magic!r} in {path}")
+    if version != 1:
+        raise ValueError(f"Unsupported CODIRT03 version {version} in {path}")
+
+    k_protos = int(k_protos_u16) if int(k_protos_u16) > 0 else int(k_protos_u32)
+    if k_protos <= 0 or d_dim <= 0 or c_dim <= 0:
+        raise ValueError(f"Invalid CODIRT03 dimensions D={d_dim}, K={k_protos}, C={c_dim}")
+
+    pos = 64
+    meta_end = pos + int(meta_len)
+    if meta_end > len(raw):
+        raise ValueError(f"Truncated CODIRT03 metadata in {path}")
+    meta = json.loads(raw[pos:meta_end].decode("utf-8"))
+    pos = meta_end
+
+    n_pq = k_protos * int(d_dim)
+    n_sc = k_protos * 4
+    n_cid = k_protos * 2
+    n_pb = k_protos * 4
+    n_cb = int(c_dim) * 4
+    need = pos + n_pq + n_sc + n_cid + n_pb + n_cb
+    if len(raw) < need:
+        raise ValueError(f"Truncated CODIRT03 payload: got {len(raw)} B, need {need} B")
+
+    proto_q = np.frombuffer(raw, dtype=np.int8, count=n_pq, offset=pos).reshape(k_protos, int(d_dim))
+    pos += n_pq
+    eff_scales = np.frombuffer(raw, dtype="<f4", count=k_protos, offset=pos).copy()
+    pos += n_sc
+    cls_ids = np.frombuffer(raw, dtype="<u2", count=k_protos, offset=pos).astype(np.int32)
+    pos += n_cid
+    proto_bias = np.frombuffer(raw, dtype="<f4", count=k_protos, offset=pos).copy()
+    pos += n_pb
+    class_bias = np.frombuffer(raw, dtype="<f4", count=int(c_dim), offset=pos).copy()
+
+    # In CODIRT03, eff_scales = raw_scales * (tau / sqrt(D)) so dot(x_rms, proto_q) * eff_scales == tau * cos(x, p_q).
+    # Pre-multiply by sqrt(D) so dot(unit(x), prototypes_scaled.T) == tau * cos(x, p_q) directly.
+    prototypes_scaled = (
+        proto_q.astype(np.float32) * (eff_scales * math.sqrt(float(d_dim)))[:, None]
+    ).astype(np.float32)
+
+    classes = [str(c) for c in meta.get("classes", [])]
+    if len(classes) != int(c_dim):
+        raise ValueError(f"CODIRT03 classes length {len(classes)} != header C={c_dim}")
+
+    return Codirt03Table(
+        classes=classes,
+        parent=str(meta.get("parent", "")),
+        hidden_size=int(d_dim),
+        prototypes_scaled=prototypes_scaled,
+        proto_class_ids=cls_ids,
+        proto_bias=proto_bias,
+        class_bias=class_bias,
+        temperature=float(temperature) if float(temperature) > 0.0 else 1.0,
+        route_layer=int(route_layer),
+        tau=float(meta.get("tau", 20.0)),
+        sign_seed=int(sign_seed),
+    )
+
+
+def _score_codirt03_table(table: Codirt03Table, x: Any) -> Any:
+    """Compute CODIRT03 LogSumExp(tau * cos) softmax probabilities for 1D `[D]` or 2D `[N, D]` input."""
+    import numpy as np  # type: ignore
+
+    arr = np.asarray(x, dtype=np.float32)
+    is_1d = arr.ndim == 1
+    if is_1d:
+        arr = arr[None, :]
+    if arr.shape[1] != table.hidden_size:
+        raise ValueError(f"Input dim {arr.shape[1]} != CODIRT03 hidden_size {table.hidden_size}")
+
+    norms = np.linalg.norm(arr, axis=1, keepdims=True) + 1e-8
+    u = arr / norms
+    p_scores = u @ table.prototypes_scaled.T + table.proto_bias[None, :]
+
+    c_dim = len(table.classes)
+    logits = np.full((arr.shape[0], c_dim), -1e9, dtype=np.float32)
+    inv_temp = 1.0 / max(float(table.temperature), 1e-6)
+    for c in range(c_dim):
+        mask = table.proto_class_ids == c
+        if np.any(mask):
+            sub = p_scores[:, mask]
+            mx = np.max(sub, axis=1)
+            lse = mx + np.log(np.sum(np.exp(sub - mx[:, None]), axis=1))
+            logits[:, c] = (lse + table.class_bias[c]) * inv_temp
+
+    mx_l = np.max(logits, axis=1, keepdims=True)
+    ex = np.exp(logits - mx_l)
+    probs = (ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-8)).astype(np.float32)
+    return probs[0] if is_1d else probs
+
+
 class ToolSpecTrie:
     """Lossless deterministic n-gram Trie proposer for XML `<tool_call>` grammar."""
 
@@ -188,6 +328,10 @@ class ToolSpecTrie:
     ) -> "ToolSpecTrie":
         data = json.loads(spec) if isinstance(spec, str) else dict(spec)
         trie = cls(max_ctx=int(data.get("max_ctx", 8)))
+        if str(data.get("pack_mode") or "").strip().lower() == "knowledge" or (
+            not data.get("tools") and not data.get("sequences")
+        ):
+            return trie
         im_end = tok.convert_tokens_to_ids("<|im_end|>")
         end_tok = [im_end] if (im_end is not None and im_end >= 0) else ([eos_id] if eos_id is not None else [])
 
@@ -502,12 +646,16 @@ class CodiRuntime:
         self.prefix_text: str = ""
         self.trie: ToolSpecTrie | None = None
         self.info = CodiModelInfo()
+        self._active_vocab: set[int] | None = None
 
         # Tool Tree hot-plug state
         self._tp_lock = threading.RLock()
         self._pack_tries: dict[int, ToolSpecTrie] = {}
         self._merged_trie_cache: dict[tuple[tuple[int, int], ...], ToolSpecTrie] = {}
         self._pack_names: dict[int, str] = {}
+        self._k0_router: Codirt03Table | None = None
+        self._main_router_table: Codirt03Table | None = None
+        self._epistemic_detector: EpistemicDetector | None = None
 
         # Telemetry callbacks (zero-overhead when empty)
         self._cb_lock = threading.Lock()
@@ -535,6 +683,7 @@ class CodiRuntime:
             raise FileNotFoundError(f"Modelo .bacodi no encontrado: {model_path!r}")
 
         self._load_native(backend=backend, lib_path=Path(lib_path) if lib_path else None)
+        self._load_active_vocab()
         self._load_prefix_text()
         self.tokenizer = _load_tokenizer(tokenizer, self.model_path)
         self.eos_ids = set(self.tokenizer.eos_ids)
@@ -914,6 +1063,25 @@ class CodiRuntime:
             ]
             L.codi_engine_step_codi_mid_route.restype = ctypes.c_int
 
+    def _load_active_vocab(self) -> None:
+        if self.mock or not self.model_path or not self.model_path.is_file():
+            self._active_vocab = None
+            return
+        try:
+            from codi_dev.format_io import BacodiFile  # type: ignore
+
+            with BacodiFile(self.model_path, verify_sha256=False) as bf:
+                if bf.vocab is not None and getattr(bf.vocab, "act_to_orig", None) is not None:
+                    self._active_vocab = set(int(x) for x in bf.vocab.act_to_orig.tolist())
+                    return
+        except Exception:
+            pass
+        self._active_vocab = None
+
+    @property
+    def active_vocab(self) -> set[int] | None:
+        return self._active_vocab
+
     def _load_prefix_text(self) -> None:
         if not self.model_path:
             return
@@ -973,7 +1141,7 @@ class CodiRuntime:
         use_empty_think = (int(self.info.codi_k) > 0) and (not self.has_toolpacks) and bool(self.info.has_prefix_snapshot)
         asst_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n" if use_empty_think else "<|im_start|>assistant\n"
         if has_snap and not sys_msgs and len(non_sys) == 1 and non_sys[0].get("role") == "user":
-            user_text = non_sys[0].get("content", "").strip()
+            user_text = strip_epistemic_tags(non_sys[0].get("content", "")).strip()
             if self.prefix_text and self.prefix_text.endswith("<|im_start|>user\n"):
                 return f"{user_text}<|im_end|>\n{asst_suffix}", True
             if self.prefix_text and self.prefix_text.endswith("<|im_end|>\n"):
@@ -986,7 +1154,7 @@ class CodiRuntime:
             starts_in_user = bool(self.prefix_text and self.prefix_text.endswith("<|im_start|>user\n"))
             for idx, m in enumerate(non_sys):
                 role = m.get("role", "user")
-                content = m.get("content", "").strip()
+                content = strip_epistemic_tags(m.get("content", "")).strip()
                 if idx == 0 and starts_in_user and role == "user":
                     parts.append(f"{content}<|im_end|>\n")
                 else:
@@ -999,20 +1167,48 @@ class CodiRuntime:
         if not sys_msgs and self.prefix_text:
             parts.append(self.prefix_text)
             if self.prefix_text.endswith("<|im_start|>user\n") and non_sys and non_sys[0].get("role") == "user":
-                parts.append(f"{non_sys[0].get('content', '').strip()}<|im_end|>\n")
+                parts.append(f"{strip_epistemic_tags(non_sys[0].get('content', '')).strip()}<|im_end|>\n")
                 non_sys = non_sys[1:]
         else:
             for m in sys_msgs:
-                parts.append(f"<|im_start|>system\n{m.get('content', '').strip()}<|im_end|>\n")
+                parts.append(f"<|im_start|>system\n{strip_epistemic_tags(m.get('content', '')).strip()}<|im_end|>\n")
         for m in non_sys:
             role = m.get("role", "user")
-            content = m.get("content", "").strip()
+            content = strip_epistemic_tags(m.get("content", "")).strip()
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
         parts.append(asst_suffix)
         return "".join(parts), False
 
-    def encode(self, text: str) -> list[int]:
-        return self.tokenizer.encode(text, add_special_tokens=False)
+    def encode(self, text: str, oov_fallback: bool = True) -> list[int]:
+        ids = self.tokenizer.encode(text, add_special_tokens=False)
+        vocab = self._active_vocab
+        if not oov_fallback or not vocab or all(tid in vocab for tid in ids):
+            return ids
+        out: list[int] = []
+        for tid in ids:
+            if tid in vocab:
+                out.append(tid)
+                continue
+            piece = self.tokenizer.decode([tid], skip_special_tokens=False)
+            if not piece:
+                out.append(tid)
+                continue
+            if piece.startswith(" ") and len(piece) > 1:
+                sub = (
+                    self.tokenizer.encode(" ", add_special_tokens=False)
+                    + self.tokenizer.encode(piece[1:], add_special_tokens=False)
+                )
+                if sub and all(s in vocab for s in sub):
+                    out.extend(sub)
+                    continue
+            char_ids: list[int] = []
+            for ch in piece:
+                char_ids.extend(self.tokenizer.encode(ch, add_special_tokens=False))
+            if char_ids:
+                out.extend(char_ids)
+            else:
+                out.append(tid)
+        return out
 
     def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
         return self.tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
@@ -1551,15 +1747,24 @@ class CodiRuntime:
                     if got > 0:
                         try:
                             raw_json = jbuf.raw[:got].decode("utf-8", errors="replace").rstrip("\x00")
+                            raw_dict = json.loads(raw_json)
                             if not hasattr(self, "_pack_schemas"):
                                 self._pack_schemas = {}
-                            self._pack_schemas[pack_id] = json.loads(raw_json)
-                            self._pack_tries[pack_id] = ToolSpecTrie.from_json_spec(
-                                self.tokenizer,
-                                raw_json,
-                                eos_id=next(iter(self.eos_ids), None),
+                            self._pack_schemas[pack_id] = raw_dict
+                            is_knowledge_or_empty = (
+                                str(raw_dict.get("pack_mode") or "").strip().lower() == "knowledge"
+                                or (not raw_dict.get("tools") and not raw_dict.get("sequences"))
                             )
-                            found.has_trie = True
+                            if is_knowledge_or_empty:
+                                self._pack_tries.pop(pack_id, None)
+                                found.has_trie = False
+                            else:
+                                self._pack_tries[pack_id] = ToolSpecTrie.from_json_spec(
+                                    self.tokenizer,
+                                    raw_dict,
+                                    eos_id=next(iter(self.eos_ids), None),
+                                )
+                                found.has_trie = True
                         except Exception:
                             pass
             return found
@@ -1569,6 +1774,7 @@ class CodiRuntime:
         if not router_path:
             self._router_route_layer = 0
             self._router_format = ""
+            self._main_router_table = None
         else:
             try:
                 raw_hdr = Path(router_path).read_bytes()[:64]
@@ -1579,6 +1785,11 @@ class CodiRuntime:
                         self._router_format = magic
                         if rl > 0:
                             self._router_route_layer = rl
+                    if magic == "CODIRT03":
+                        try:
+                            self._main_router_table = _load_codirt03_table(router_path)
+                        except Exception:
+                            self._main_router_table = None
             except Exception:
                 pass
         if self.mock or not self._lib or not self._handle:
@@ -1590,6 +1801,133 @@ class CodiRuntime:
         rc = self._lib.codi_engine_load_router(self._handle, p_bytes, err, ctypes.sizeof(err))
         if rc != 0:
             raise RuntimeError(f"codi_engine_load_router falló: {err.value.decode('utf-8', errors='replace')}")
+
+    def load_epistemic_calibration(self, path: str | Path | None) -> EpistemicCalibration | None:
+        """Load (or clear if None/'') an `EpistemicCalibration` `.npz` file."""
+        if not path:
+            self._epistemic_detector = None
+            return None
+        cal = EpistemicCalibration.load(path)
+        self._epistemic_detector = EpistemicDetector(cal)
+        return cal
+
+    def get_epistemic_detector(self, auto_bootstrap: bool = True) -> EpistemicDetector | None:
+        """Return active `EpistemicDetector`, optionally bootstrapping from loaded CODIRT03 router or mock."""
+        if self._epistemic_detector is not None:
+            return self._epistemic_detector
+        if not auto_bootstrap:
+            return None
+        table = self._main_router_table or self._k0_router
+        if table is not None:
+            cal = EpistemicCalibration.from_router_table(table)
+            self._epistemic_detector = EpistemicDetector(cal)
+            return self._epistemic_detector
+        if self.mock:
+            import numpy as np  # type: ignore
+
+            d = max(16, min(64, int(self.info.hidden_size) or 64))
+            r = 4
+            eye = np.eye(d, r, dtype=np.float32)
+            mu_proj = np.eye(2, r, dtype=np.float32)
+            inv_eigs = np.ones(r, dtype=np.float32) * 10.0
+            cal = EpistemicCalibration(
+                U_r_raw=eye,
+                U_r=eye,
+                mu_proj=mu_proj,
+                inv_eigs=inv_eigs,
+                classes=["prose", "audio"],
+                d_eff=float(r),
+                eps_p=0.05,
+                l_p=1.0,
+                mu_perp=0.20,
+                sigma_perp=0.08,
+                mu_m=1.20,
+                sigma_m=0.40,
+                calibrated=False,
+            )
+            self._epistemic_detector = EpistemicDetector(cal)
+            return self._epistemic_detector
+        return None
+
+    def compute_last_logit_top64(self) -> tuple[float, Any, Any, float] | None:
+        """Fast NumPy extraction of `(entropy_nats, top64_ids, top64_probs, tail_prob)` from last logits."""
+        if self.mock or not self._lib or not self._handle or not self._has_copy_last_logits:
+            return None
+        try:
+            logits = self.copy_last_logits()
+            if logits is None or getattr(logits, "size", 0) == 0:
+                return None
+            return compute_top64_from_logits(logits)
+        except Exception:
+            return None
+
+    def load_anytime_k0_router(self, router_path: str | Path | None) -> None:
+        """Load (or clear if None/'') a companion k=0 CODIRT03 table for zero-loss dual anytime halting."""
+        if not router_path:
+            self._k0_router = None
+            return
+        self._k0_router = _load_codirt03_table(router_path)
+
+    def _route_with_codirt03_table(
+        self,
+        table: Codirt03Table,
+        x_vec: Any,
+        max_k: int | None = None,
+    ) -> RouteDecision:
+        """Score a latent vector against a pure-NumPy CODIRT03 table and map to loaded toolpacks."""
+        probs = _score_codirt03_table(table, x_vec)
+        rcfg = self.get_router_config()
+        k_lim = max(1, min(CODI_MAX_ACTIVE_PACKS_PER_SLOT, int(max_k if max_k is not None else rcfg.max_active_packs)))
+
+        prose_idx = table.classes.index("prose") if "prose" in table.classes else -1
+        prose_score = float(probs[prose_idx]) if prose_idx >= 0 else 0.0
+
+        with self._tp_lock:
+            name_to_pid = {name: pid for pid, name in self._pack_names.items()}
+        if not name_to_pid and self.has_toolpacks:
+            for info in self.list_toolpacks():
+                name_to_pid[info.branch_name] = info.pack_id
+
+        candidates: list[tuple[float, int, str]] = []
+        for idx, cls_name in enumerate(table.classes):
+            if cls_name == "prose":
+                continue
+            pid = name_to_pid.get(cls_name)
+            if pid is not None:
+                candidates.append((float(probs[idx]), int(pid), cls_name))
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+
+        if not candidates:
+            return RouteDecision(
+                packs=[],
+                confidence=prose_score if prose_idx >= 0 else 1.0,
+                prose_score=prose_score if prose_idx >= 0 else 1.0,
+            )
+
+        top1_p, top1_pid, top1_name = candidates[0]
+        if not rcfg.disable_prose and (prose_score >= top1_p or top1_p < rcfg.prose_threshold):
+            return RouteDecision(packs=[], confidence=prose_score, prose_score=prose_score)
+
+        if k_lim >= 2 and len(candidates) >= 2:
+            top2_p, top2_pid, top2_name = candidates[1]
+            if top2_p >= rcfg.multi_branch_tau and top2_p >= rcfg.multi_branch_ratio * top1_p:
+                denom = max(top1_p + top2_p, 1e-8)
+                w1 = (top1_p / denom) * rcfg.merge_gain
+                w2 = (top2_p / denom) * rcfg.merge_gain
+                return RouteDecision(
+                    packs=[
+                        RoutedPack(pack_id=top1_pid, name=top1_name, weight=round(float(w1), 4)),
+                        RoutedPack(pack_id=top2_pid, name=top2_name, weight=round(float(w2), 4)),
+                    ],
+                    confidence=top1_p,
+                    prose_score=prose_score,
+                )
+
+        return RouteDecision(
+            packs=[RoutedPack(pack_id=top1_pid, name=top1_name, weight=1.0)],
+            confidence=top1_p,
+            prose_score=prose_score,
+        )
 
     @property
     def router_route_layer(self) -> int:
@@ -1860,6 +2198,72 @@ class CodiRuntime:
             confidence=float(top_conf.value) if n_sel > 0 else float(prose_sc.value),
             prose_score=float(prose_sc.value),
         )
+
+    def route_slot_anytime(
+        self,
+        slot_id: int,
+        *,
+        max_k: int | None = None,
+        max_steps: int | None = None,
+        banach_tau: float = 0.70,
+        out_z_traj: list[Any] | None = None,
+    ) -> tuple[RouteDecision, int]:
+        """Anytime Adaptive Banach Halting over CODI latent steps.
+
+        Evaluates the router at s = 0 (zero CODI layers executed) and halts
+        immediately if prose_score >= banach_tau (when prose) or
+        confidence >= banach_tau (when tool). Otherwise steps 1 CODI step at a
+        time up to k_total, halting as soon as confidence reaches banach_tau.
+        Returns `(decision, steps_executed)`.
+        """
+        if max_steps is not None:
+            k_total = max(0, int(max_steps))
+        else:
+            default_k = self.codi_k_override if self.codi_k_override is not None else int(self.info.codi_k)
+            k_total = max(0, int(default_k))
+
+        tau = float(banach_tau)
+        if tau <= 0.0 or k_total == 0:
+            if k_total > 0:
+                if out_z_traj is not None and not self.mock:
+                    for _ in range(k_total):
+                        self.step_codi_batch([slot_id], num_steps=1)
+                        try:
+                            out_z_traj.append(self.copy_slot_x_res(slot_id))
+                        except Exception:
+                            pass
+                else:
+                    self.step_codi_batch([slot_id], num_steps=k_total)
+            dec = self.route_slot(slot_id, max_k=max_k)
+            return dec, k_total
+
+        def _should_halt(d: RouteDecision) -> bool:
+            if not d.packs:
+                return float(d.prose_score) >= tau
+            return float(d.confidence) >= tau
+
+        if self._k0_router is not None and not self.mock:
+            nl = int(getattr(self.info, "num_layers", 32) or 32)
+            rl = int(self._k0_router.route_layer)
+            x0 = self.copy_slot_x_res_layer(slot_id, rl) if (0 < rl < nl - 1) else self.copy_slot_x_res(slot_id)
+            dec = self._route_with_codirt03_table(self._k0_router, x0, max_k=max_k)
+        else:
+            dec = self.route_slot(slot_id, max_k=max_k)
+        if _should_halt(dec):
+            return dec, 0
+
+        for s in range(1, k_total + 1):
+            self.step_codi_batch([slot_id], num_steps=1)
+            if out_z_traj is not None and not self.mock:
+                try:
+                    out_z_traj.append(self.copy_slot_x_res(slot_id))
+                except Exception:
+                    pass
+            dec = self.route_slot(slot_id, max_k=max_k)
+            if _should_halt(dec) or s == k_total:
+                return dec, s
+
+        return dec, k_total
 
     def set_slot_toolpacks(self, slot_id: int, pack_ids: list[int], weights: list[float]) -> None:
         if not self.has_toolpacks:

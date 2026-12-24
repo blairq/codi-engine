@@ -156,3 +156,19 @@ Hallazgos concretos detectados y validados al escalar a **109 herramientas (10 r
   - **Ruteo adaptativo `max_k=2` por margen (`p1 - p2 < 0.25`):** cuando el router duda entre dos ramas hermanas, activar ambos `.toolpack` con su Trie unido (soporte ya nativo en `codi-engine`) para rescatar la mayoría de los fallos de borde en ruteo.
   - **Ratio LoRA `alpha = 2 × r` + prompts estructurados sin ruido:** en `arXiv:2606.08051`, **Qwen 3.5 (4B)** alcanza **96.60% F1 / 91.67% Exact Match** en extracción de parámetros usando `alpha = 2r` y entrada limpia sin ruido de otras ramas.
 
+---
+
+## 7. Ola 3 — Arquitectura Matemática, Vocabulario Atómico, `CDNV v2` y Fábrica de Corpus (100 % Modular)
+
+Hallazgos derivados del modelado matemático completo (ver [`historia-matematica-codi.md`](historia-matematica-codi.md)):
+
+| # | Mejora | Componente | Impacto Medido / Esperado | Estado |
+|---|---|---|---|---|
+| **25** | **Parada Adaptativa de Banach en `CODIRT03` (`Anytime 0→1→2→4` / tabla única `0→4`)** | `engine.py`, `scheduler.py`, `codi_server`, `studio` | Validado en 5 seeds: **`128 L → 9.8 L` (`13.1×` menos capas, `Δ = 0.00%`)** o **`20.9 L` (`6.1×`) con 0 bytes extra** manteniendo 100 % hot-plug (`--banach-tau 0.70`) | **✅ Implementado** |
+| **26** | **Receta Limpia `.toolpack`: `ASVD_commit >= 0.98` + `NoOOV` + `Logit-KL CODI` + `State-Set Permutation` + Simetría BPE + Multi-GPU** | `train_toolpack.py`, `codi_train.py`, `engine.py`, `codi-studio` | `ASVD_commit`: **`-49%` a `-58%` tamaño (`14.25 MB`) a `Δ = 0.0`**; `Logit-KL`: `+4.2` `FnName` / `+2.1` `FnExact`; Permutación `Estado`: **`+10.5` pts**; `NoOOV` nativo: **`+4.8` pts en vivo**; Multi-GPU `--devices 0,1` | **✅ Implementado** |
+| **27** | **Tokens Atómicos de Sintaxis Tool-Calling (`6` XML + `9` JSON) + Lector de `Estado` (`L0..L3`) en `.bacodi` base** | `atomic_vocab.py`, `prepare_base.py`, `test_atomic_vocab.py` | Verificado en Qwen3.5 real: **`-32.1%` decode XML**, **`-16.1%` prefill JSON**, **`100%` simetría BPE en `<function=`**, dígitos intactos, *FVT* `cos>0.99` y `L0..L3` con máscara de gradiente (`0.00 ms` tras `merge_and_unload()`) | **✅ Implementado** |
+| **27b** | **Readout Residual Adapter por `.toolpack` justo antes de `lm_head` (`320 KB`, `0.01 ms`)** | `toolpack.hpp`, `sk_lora_toolpack.cu`, `engine_cuda.cpp`, `engine_cpu.cpp`, `toolpack_io.py`, `train_toolpack.py` | `LoraTargetId::READOUT_HEAD = 12` (`384 KB` `.toolpack`), rotación Hadamard FP64 exacta + `ASVD_commit`; paridad real CUDA↔PyTorch **`cos=1.000000`, `rel_err=2.77e-4`**, `x_res_diff=0.0`, 100 % retrocompatible | **✅ Implementado** |
+| **28** | **`CDNV v2` Multimodal + `LOO-CODIRT03` + Intra-Rama + Capacidad $D_{\text{eff}}$ (`4B` vs `9B`)** | `corpus_tools.py`, `assist_tools.py`, `codi-studio` | Verificado en 9,363 latentes reales de 109 tools: **`LOO-CODIRT03=99.83%`**, **`rho_codi=0.599`** (45/55 pares resueltos por CODI), Gram `D_eff=33.7` en **`0.165 s` (`727×` más rápido)** y colisiones intra-rama | **✅ Implementado** |
+| **29** | **Fábrica de Corpus `gen_corpus.py` v2 (Bordes del schema + Grounding de `Estado` + Alerta de capacidad por $D$)** | `gen_corpus.py`, `codi-studio`, `test_corpus_tools.py` | Alerta temprana escalada por $D$ (`2B`/`4B`/`9B`), grilla `min/max`/booleanos/opcionales (`≥35%`), pares contrastivos `missing_state_entity` (`--grounding-missing-ratio 0.15`) y orden/tamaño aleatorio en `Estado` | **✅ Implementado** |
+| **30** | **Mini-Modelo Acoplado al Base ($T_M$, $\mathbb{R}^{D_M}$, 2 capas)** | `mini_encoder.py`, `test_mini_encoder.py` | *(A) Fábrica de corpus/CDNV ✅:* `MiniEncoder` acoplado a `.bacodi` (`30.6 MiB`, **`27,038 prompts/s`**, `val_cos=0.9802`) + `filter_online_corpus_examples`. *(B) Runtime futuro 📋:* Mini-Front `3 ms` y Mini-Draft EAGLE sobre `verify_tokens` | **🟡 Parcial (Mini-Encoder ✅)** |
+

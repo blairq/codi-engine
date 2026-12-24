@@ -36,6 +36,10 @@ _KIND_MAP = {
     "chat": "prose",
     "text": "prose",
     "charla": "prose",
+    "knowledge": "knowledge",
+    "skill": "knowledge",
+    "domain": "knowledge",
+    "qa": "knowledge",
     "other": "other",
     "delegate": "other",
     "derivar": "other",
@@ -421,7 +425,7 @@ def inspect_corpus(
     all_ex = train_ex + val_ex
     source_files = [str(tr_path)] + ([str(va_path)] if va_path is not None else [])
 
-    kinds = {"tool": 0, "prose": 0, "other": 0}
+    kinds = {"tool": 0, "prose": 0, "knowledge": 0, "other": 0}
     with_think = 0
     for ex in all_ex:
         kinds[ex.kind] = kinds.get(ex.kind, 0) + 1

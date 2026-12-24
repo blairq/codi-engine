@@ -17,6 +17,7 @@ with **CODI continuous latent reasoning (`K` steps)**, **hot-plug hierarchical T
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.2%2F1.3%20Wave32%2F64%20%2B%20WMMA-AC162C?style=flat-square&logo=vulkan&logoColor=white)](docs/en/benchmarks.md)
 [![CPU Multi-ISA](https://img.shields.io/badge/CPU-AVX--512%20%7C%20AVX2%20%7C%20Scalar-F59E0B?style=flat-square)](docs/en/benchmarks.md)
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Levels-8B5CF6?style=flat-square)](docs/en/architecture.md)
+[![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(%3C%242k%2Fmo%20Free)-0EA5E9?style=flat-square)](LICENSE)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
 
 **[Full English Docs](docs/en/README.md)** · **[Documentación en Español](docs/es/README.md)** · **[codi-studio Guide (EN)](docs/en/tools/studio.md)** · **[Guía codi-studio (ES)](docs/es/tools/studio.md)**
@@ -44,6 +45,8 @@ with **CODI continuous latent reasoning (`K` steps)**, **hot-plug hierarchical T
 `codi-engine` is a self-contained **C++20 (`-O3`)** inference runtime with native **CUDA PTX**, **Metal 3.0**, **Vulkan SPIR-V**, and **CPU (AVX-512 / AVX2 / Scalar)** backends sharing a unified C ABI ([`include/codi/c_api.h`](include/codi/c_api.h)).
 
 Instead of injecting thousands of `<tools>` tokens into the prompt or retraining a monolithic LoRA every time tools change, `codi-engine` decouples a **frozen base model** (`.bacodi`) from **hot-pluggable modular branches** (`.toolpack`), routed in `< 0.02 ms` over the post-CODI latent state $z_{K-1}$ (`.codirouter`).
+
+- **Knowledge Cartridges (`--pack-mode knowledge`, `toolpack_knowledge`) & Built-In Epistemic Detector (`A/B/C/D`):** Hot-plug unconstrained factual knowledge cartridges alongside tool cartridges with Global Softmax Hot-Unplug (`0%` sibling-branch leakage), Dual Anytime `CODIRT03` routing (`k=0` prose halting + `K=4` U-Valley invariant), **Mondrian route-conditional conformal thresholds + ABTT prose de-biasing** for zero-shot OOD Regime `D` escalation, deterministic runtime state/schema validation (`validate_tool_call_against_state`), and episode-level feedback APIs (`/v1/epistemic/feedback`, `/v1/epistemic/episodes`). See **[Epistemic & Knowledge Guide (EN)](docs/en/epistemic-and-knowledge.md)** · **[Guía Detector Epistémico (ES)](docs/es/detector-epistemico-y-conocimiento.md)**.
 
 ![codi-engine architecture and CODI continuous latent loop](docs/images/codi-architecture.svg)
 
@@ -81,10 +84,12 @@ python3 examples/codi_server/server.py \
   --tokenizer Qwen/Qwen3.5-4B \
   --toolpacks-dir ./runs/toolpacks \
   --router ./runs/routers/root.codirouter \
+  --banach-tau 0.70 \
+  --epistemic-cal ./runs/routers/epistemic_cal.npz \
   --backend auto --max-slots 8 --port 8080 --api-key codi-dev-key
 ```
 
-Open `http://127.0.0.1:8080/` for live SSE chat, **Hot-Plug `.toolpack` toggles**, **Tool-Only (`disable_prose`) toggle**, concurrent burst testing, hidden-state inspection, and Prometheus metrics at `/metrics`.
+Open `http://127.0.0.1:8080/` for live SSE chat, **Hot-Plug `.toolpack` toggles**, **Epistemic Regime pills (`A/B/C/D`) + `✓ Bien` / `✗ Mal` feedback**, **Tool-Only (`disable_prose`) toggle**, concurrent burst testing, hidden-state inspection, and Prometheus metrics at `/metrics`.
 
 ### 3. Query with `codi_cli.py` (Remote, Local, or REPL)
 
@@ -124,6 +129,8 @@ Open `http://127.0.0.1:8090/` (or launch directly in **Google Colab** with persi
 |---|:-:|---|
 | **[Full Documentation (EN)](docs/en/README.md)** | EN | Complete overview, Mermaid diagrams, binary stack, benchmarks, API & repo layout |
 | **[Documentación Completa (ES)](docs/es/README.md)** | ES | Documentación completa en español con diagramas, benchmarks reales e inicio rápido |
+| **[Epistemic Detector & Knowledge Cartridges (EN)](docs/en/epistemic-and-knowledge.md)** | EN | Pure Knowledge Cartridges (`--pack-mode knowledge`), Global Softmax Hot-Unplug, Dual Anytime `CODIRT03`, built-in Epistemic Detector (`A/B/C/D`, zero-shot OOD), `/v1/epistemic/*` API & Web UI |
+| **[Detector Epistémico y Cartuchos de Conocimiento (ES)](docs/es/detector-epistemico-y-conocimiento.md)** | ES | Cartuchos de conocimiento puro (`--pack-mode knowledge`), Softmax Global Hot-Unplug, `CODIRT03` Dual Anytime, Detector Epistémico (`A/B/C/D`), API `/v1/epistemic/*` y Web UI |
 | **[Architecture Deep-Dive](docs/en/architecture.md)** | EN | CODI `K`-step latent loop, Hadamard `Q_res` invariance, 1..4-level Tool Tree, `.bacodi` / `.toolpack` / `.codirouter` formats, Level 2 Concurrency |
 | **[Benchmarks](docs/en/benchmarks.md)** | EN | Full real-world numbers: Tool Tree, CODI `K` sweep, RTX 3090, M1 Pro Metal 3.0, Ryzen 9 7950X AVX-512, ThinkPad 4750U AVX2/Vega 6, Level 2 batching |
 | **[Hugging Face Hub Publishing](docs/en/huggingface-hub.md)** | EN | Single-repo Model Card, `codi-manifest.json` (~2 KB pre-flight check), Git LFS + native tags (`v1.x.y` & `tp/<branch>-vN`) |
@@ -135,4 +142,15 @@ Open `http://127.0.0.1:8090/` (or launch directly in **Google Colab** with persi
 | **[Guía de Entrenamiento Tool Tree (ES)](docs/es/tools/train.md)** | ES | Guía completa en español para diseñar, entrenar, recalibrar y publicar árboles `.toolpack` + `.codirouter` |
 | **[Architectural Upgrades & Roadmap (EN)](docs/en/roadmap-upgrades.md)** | EN | Mid-network Layer-16 routing, GBDT INT8 router, Hard-Example Boosting, Dual CDNV & Fisher-LDA `W1` whitening |
 | **[Hoja de Ruta y Upgrades (ES)](docs/es/roadmap-upgrades.md)** | ES | Ruteo en capa 16, router GBDT INT8, Hard-Example Boosting, CDNV doble y pre-acondicionado Fisher-LDA |
+| **[Historia Matemática CODI (ES)](docs/es/historia-matematica-codi.md)** | ES | Evolución matemática completa de 65+ ablaciones: Hadamard, `Exact-.bacodi`, `ASVD`, `Logit-KL`, `Readout Adapter` |
+| **[Paper: Detector Epistémico y Sueño Modular (ES)](docs/es/paper-detector-epistemico-sueno-codi.md)** | ES | Preprint matemático: trayectorias latentes $\gamma(x)$, 4 teoremas, 4 regímenes cognitivos y *Dream–Consolidate–Swap* |
 | **[Tool Tree Design Spec](docs/diseno-tool-tree-codi.md)** | ES | Low-level executable engineering specification for `CODITP01` & Tool Tree runtime |
+
+---
+
+## License
+
+`codi-engine` is dual-licensed under the **[CODI Engine Source-Available License v1.0](LICENSE)**:
+
+- **Free (Community & Small Commercial):** Free for personal, academic, research, and commercial use as long as aggregate gross revenue attributable to deployments using `codi-engine` does **not exceed USD 2,000/month**.
+- **Commercial Per-Token License (`> USD 2,000/month`):** Deployments exceeding USD 2,000/month require a usage-based **per-token Commercial License** (see [COMMERCIAL.md](COMMERCIAL.md)). Contact **`ortegajorge@gmail.com`** for commercial licensing.

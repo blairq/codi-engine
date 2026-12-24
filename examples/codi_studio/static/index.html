@@ -1145,6 +1145,16 @@
                 <label>CODI steps (K)</label>
                 <input type="number" id="s1-codi-k" class="mono" value="4" min="1" max="8" />
               </div>
+              <div class="field">
+                <label>L0..L3 State Reader steps</label>
+                <input type="number" id="b-state-reader-steps" class="mono" value="0" min="0" max="1000" step="10" />
+              </div>
+            </div>
+            <div style="margin-bottom:14px;">
+              <label class="checkbox-row">
+                <input type="checkbox" id="b-atomic-tokens" />
+                <span>Atomic Tool Tokens (FVT XML/JSON · opt-in)</span>
+              </label>
             </div>
             <button type="button" class="btn btn-primary" onclick="runPrepareBase(false)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -1358,8 +1368,25 @@
               <label>Missing-param fn</label>
               <input type="text" id="c-missing-fn" class="mono" value="ask_clarification" />
             </div>
+            <div class="field">
+              <label>Grounding-missing ratio</label>
+              <input type="number" id="c-grounding-missing-ratio" class="mono" value="0.15" min="0" max="0.5" step="0.05" />
+            </div>
+            <div class="field">
+              <label>Online dedup cos (Mini-Encoder)</label>
+              <input type="number" id="c-online-dedup-cos" class="mono" value="0.97" min="0.50" max="0.999" step="0.01" />
+            </div>
+          </div>
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="c-use-mini-encoder" onchange="state._cMiniEncTouched = true" />
+              <span>Use Mini-Encoder online dedup</span>
+            </label>
+            <span class="chip" id="c-mini-enc-badge">no mini_encoder.pt</span>
           </div>
         </div>
+
+        <div id="s3-capacity-audit" class="section-block" style="display:none;"></div>
 
         <div class="section-block">
           <h2 class="section-heading">
@@ -1379,10 +1406,15 @@
             <h1 data-i18n="s4_title">Auditoría CDNV Nativa en codi-engine</h1>
             <p data-i18n="s4_desc">Mide la separabilidad direccional (CDNV) directamente sobre los latentes post-CODI del .bacodi cuantizado (0 pesos PyTorch) antes de gastar minutos de GPU entrenando.</p>
           </div>
-          <button type="button" class="btn btn-primary" data-job-btn="cdnv" onclick="runCdnv()">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <span data-i18n="s4_btn_run">Ejecutar Auditoría CDNV</span>
-          </button>
+          <div class="toolbar">
+            <button type="button" class="btn" data-job-btn="mini_encoder" onclick="runTrainMiniEncoder()">
+              <span>⚡ Entrenar Mini-Encoder (~1 min)</span>
+            </button>
+            <button type="button" class="btn btn-primary" data-job-btn="cdnv" onclick="runCdnv()">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <span data-i18n="s4_btn_run">Ejecutar Auditoría CDNV</span>
+            </button>
+          </div>
         </div>
 
         <div class="panel-box section-block">
@@ -1412,6 +1444,13 @@
               <label>High collision threshold</label>
               <input type="number" id="cdnv-high" class="mono" value="0.15" step="0.01" min="0.05" max="1.0" />
             </div>
+          </div>
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="cdnv-use-mini-encoder" onchange="state._cdnvMiniEncTouched = true" />
+              <span>Usar Mini-Encoder (&lt; 1s)</span>
+            </label>
+            <span class="chip" id="cdnv-mini-enc-badge">no entrenado</span>
           </div>
         </div>
 
@@ -1473,7 +1512,7 @@
             </div>
             <div class="field">
               <label>Arquitectura Router</label>
-              <select id="t-router-type" class="mono">
+              <select id="t-router-type" class="mono" onchange="onRouterTypeChange(this.value)">
                 <option value="mproto" selected>CODIRT03 · Multi-Proto K-Means INT8 ⭐ Mejor (~166 KB, ~54 µs)</option>
                 <option value="gbdt">CODIRT02 · ResLin+GBDT INT8 (~92 KB, ~17 µs)</option>
                 <option value="mlp">CODIRT01 · MLP FP32 + Fisher-LDA (~6.4 MiB, ~608 µs)</option>
@@ -1493,6 +1532,18 @@
             <div class="field">
               <label>LoRA+ Ratio (η_B / η_A)</label>
               <input type="number" id="t-lora-plus" class="mono" value="4.0" min="1" max="16" step="0.5" />
+            </div>
+            <div class="field">
+              <label>ASVD_commit energía</label>
+              <input type="number" id="t-asvd-energy" class="mono" value="0.98" min="0" max="1.0" step="0.01" />
+            </div>
+            <div class="field">
+              <label>Logit-KL CODI (λ_distill)</label>
+              <input type="number" id="t-codi-distill" class="mono" value="0.15" min="0" max="1.0" step="0.05" />
+            </div>
+            <div class="field">
+              <label>Multi-GPU devices</label>
+              <input type="text" id="t-devices" class="mono" placeholder="ej. 0,1 (opcional)" />
             </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
@@ -1516,6 +1567,22 @@
               <label class="checkbox-row">
                 <input type="checkbox" id="t-fisher-lda" checked />
                 <span>Fisher-LDA en W1 (0.00 ms runtime)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-permute-state" checked />
+                <span>State-Set Permutation (equivariancia listas JSON)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-entropy-focus" />
+                <span>Entropy-Focus 10:1 (opt-in slots grounded)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-readout-adapter" checked />
+                <span>Readout Adapter (320 KB · cos=1.0000)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-dual-anytime" checked />
+                <span>Dual Anytime k=0 Router (mproto 0→4 halting)</span>
               </label>
             </div>
             <span class="chip info" id="s5-eta-hint">ETA: —</span>
@@ -1578,6 +1645,10 @@
                 <label>API Key</label>
                 <input type="text" id="srv-key" class="mono" value="codi-dev-key" />
               </div>
+              <div class="field">
+                <label>Anytime Banach τ</label>
+                <input type="number" id="srv-banach-tau" class="mono" value="0.70" min="0" max="1.0" step="0.05" />
+              </div>
             </div>
             <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
               <label class="checkbox-row">
@@ -1599,9 +1670,27 @@
               <a class="btn btn-primary" id="btn-srv-open" href="http://127.0.0.1:8080/" target="_blank" rel="noopener" style="display:none;">
                 <span data-i18n="s6_open_ui">Abrir Web UI de prueba</span> ↗
               </a>
+              <button type="button" class="btn btn-sm" id="btn-srv-embed" onclick="toggleTestServerEmbed()" style="display:none;">
+                📺 Panel ON/OFF integrado
+              </button>
             </div>
             <div class="code-preview" id="s6-srv-logs" style="max-height:160px;">codi-server idle.</div>
           </div>
+        </div>
+
+        <!-- EMBEDDED TEST SERVER INTERACTIVE ON/OFF PLAYGROUND -->
+        <div class="panel-box section-block" id="s6-embed-wrap" style="display:none;margin-top:16px;padding:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <strong style="font-size:13.5px;">📺 Playground Interactivo ON/OFF (<span class="mono">codi-server</span>)</strong>
+              <span style="font-size:12px;color:var(--text-2);margin-left:8px;">Activá/desactivá ramas <span class="mono">.toolpack</span> en vivo con Hot-Plug y probá prompts de ejemplo directamente.</span>
+            </div>
+            <div class="toolbar">
+              <a class="btn btn-sm" id="btn-srv-embed-pop" href="test-server/" target="_blank" rel="noopener">Abrir en pestaña nueva ↗</a>
+              <button type="button" class="btn btn-sm" onclick="toggleTestServerEmbed(false)">Ocultar</button>
+            </div>
+          </div>
+          <iframe id="s6-embed-frame" title="codi-server interactive ON/OFF playground" style="width:100%;height:540px;border:1px solid var(--border);border-radius:var(--radius-sm);background:#0b0f14;"></iframe>
         </div>
 
         <!-- INTERACTIVE 1-CLICK TOOL TESTER -->
@@ -1747,6 +1836,13 @@
       <div class="field" id="mb-parent-custom-wrap" style="display:none;">
         <label>Nombre del nuevo sub-router padre (ej. workspace o ops/k8s)</label>
         <input type="text" id="mb-parent-custom" class="mono" placeholder="workspace" oninput="updateBranchModalPreview()" />
+      </div>
+      <div class="field">
+        <label>Tipo de cartucho (.toolpack)</label>
+        <select id="branchModeInput" class="mono">
+          <option value="tool">Herramientas (XML &lt;tool_call&gt;)</option>
+          <option value="knowledge">Conocimiento / Skill (prosa sin tool_call)</option>
+        </select>
       </div>
       <div class="field">
         <label>Descripción de la rama (ayuda a distinguirla en CDNV)</label>
@@ -2104,6 +2200,8 @@ const FIELD_HELP = {
   "s1-device": { es: "Dispositivo de cómputo para cuantizar el .bacodi. Usá cuda:0 si tenés GPU NVIDIA.", en: "Compute device for base quantization.", def: "cuda:0 (auto según hardware)" },
   "s1-vocab": { es: "Tamaño del vocabulario activo podado (0-OOV). 49152 cubre cómodamente ES/EN/PT con alta velocidad en lm_head.", en: "Pruned active vocabulary size (0-OOV). 49152 covers ES/EN/PT cleanly.", def: "49152" },
   "s1-codi-k": { es: "Cantidad de pasos latentes continuos CODI (K) antes de rutear la rama. Más pasos dan más contexto latente a bajo costo.", en: "Number of continuous CODI latent steps (K) before routing.", def: "4" },
+  "b-atomic-tokens": { es: "Agrega tokens atómicos XML/JSON de sintaxis tool-call inicializados con FVT en el .bacodi base (opt-in; reduce tokens de salida).", en: "Adds universal atomic XML/JSON tool-call syntax tokens with FVT initialization to the base .bacodi (opt-in).", def: "Desactivado (opt-in)" },
+  "b-state-reader-steps": { es: "Micro-pasos opt-in para calentar los tokens atómicos y el lector de estado L0..L3 con ancla KL de prosa antes de fusionar en la base (0 = desactivado).", en: "Opt-in micro-steps to warm up atomic tokens + L0..L3 state reader with prose KL anchor before merging into base weights (0 = off).", def: "0 (opt-in: 40-100)" },
   "s1-local-path": { es: "Ruta absoluta en disco a un archivo .bacodi ya compilado para reutilizarlo sin volver a cuantizar.", en: "Absolute path to an existing compiled .bacodi base file.", def: "<workspace>/base/base-w4_lm8_g32.bacodi" },
   // Step 2: Tools & Tree
   "csv-file-input": { es: "Subí un archivo .csv con columnas [parent_branch,]branch,tool_name,tool_description,param_name,param_type,required,param_description.", en: "Upload a CSV defining branches, tools, and parameters.", def: "Archivo .csv UTF-8" },
@@ -2126,11 +2224,15 @@ const FIELD_HELP = {
   "c-eval-ratio": { es: "Fracción del corpus reservada estrictamente para evaluación hold-out (0 fuga hacia train).", en: "Fraction of corpus reserved for zero-leakage hold-out evaluation.", def: "0.20 (20%)" },
   "c-dedup": { es: "Umbral de similitud Jaccard de n-gramas para eliminar prompts casi duplicados (0 desactiva dedup).", en: "N-gram Jaccard similarity cutoff to remove near-duplicate prompts.", def: "0.85" },
   "c-missing-fn": { es: "Nombre de la función auxiliar emitida cuando falta un parámetro requerido.", en: "Helper function name emitted when a required parameter is missing.", def: "ask_clarification" },
+  "c-grounding-missing-ratio": { es: "Fracción de ejemplos negativos donde una entidad solicitada NO existe en el Estado JSON para entrenar abstención grounded (0 desactiva).", en: "Ratio of negative examples where the requested entity is absent from JSON State to train grounded abstention (0 = off).", def: "0.15" },
+  "c-use-mini-encoder": { es: "Activa filtrado semántico online de casi-duplicados durante la generación usando el Mini-Encoder del workspace (se activa automáticamente si existe mini_encoder.pt).", en: "Enables online semantic near-duplicate filtering during corpus generation using the workspace Mini-Encoder (auto-enabled when mini_encoder.pt exists).", def: "Auto si existe mini_encoder.pt" },
+  "c-online-dedup-cos": { es: "Umbral de similitud coseno para descartar ejemplos semánticamente redundantes con --mini-encoder durante la generación de corpus.", en: "Cosine similarity threshold for online near-duplicate filtering with --mini-encoder.", def: "0.97" },
   // Step 4: CDNV
   "cdnv-label-field": { es: "Nivel de granularidad de la auditoría: 'branch' audita colisiones entre ramas del router; 'tool' audita tools individuales.", en: "Audit granularity: 'branch' checks router collisions; 'tool' checks individual tools.", def: "branch" },
   "cdnv-backend": { es: "Backend nativo de codi-engine para extraer latentes z_{K-1} directo del .bacodi cuantizado sin cargar PyTorch.", en: "Native codi-engine backend to extract z_{K-1} latents directly from .bacodi.", def: "auto (usa CUDA si está compilado)" },
   "cdnv-warn": { es: "Umbral de advertencia (ámbar) de CDNV direccional. Pares debajo de este valor son fácilmente separables.", en: "Warning (amber) directional CDNV threshold.", def: "0.08" },
   "cdnv-high": { es: "Umbral de colisión alta (rojo). Pares arriba de este valor conviene reescribir descripciones, agrupar o fusionar.", en: "High-collision (red) CDNV threshold suggesting rewrite, grouping, or merge.", def: "0.15" },
+  "cdnv-use-mini-encoder": { es: "Ejecuta la auditoría CDNV en modo instantáneo (< 1s) usando mini_encoder.pt en lugar de correr inferencia completa sobre .bacodi.", en: "Runs CDNV audit in instant (< 1s) mode using mini_encoder.pt instead of full .bacodi inference.", def: "Auto si existe mini_encoder.pt" },
   // Step 5: Train
   "t-profile": { es: "Qué capas/proyecciones entrena cada LoRA .toolpack. toolpack_std es el balance ideal; toolpack_lite ahorra VRAM; toolpack_rich da máxima capacidad.", en: "LoRA target projection profile for each .toolpack.", def: "toolpack_std" },
   "t-rank": { es: "Rango (r) de las matrices LoRA. Mayor rango da más capacidad para ramas complejas a costa de archivos algo más grandes.", en: "LoRA rank r. Higher rank gives more capacity for complex branches.", def: "16 (32 si FnName queda bajo)" },
@@ -2146,11 +2248,19 @@ const FIELD_HELP = {
   "t-boost-hard": { es: "Entrenamiento boosteado en 2 rondas: en la 2ª mitad multiplica por 3× el peso del top 30% de ejemplos más difíciles para mejorar FnExact.", en: "2-round hard-example boosting: multiplies weight by 3x on top-30% hardest examples in round 2.", def: "Activado (checked)" },
   "t-clean-intent": { es: "Quita bloques Estado/State JSON al extraer latentes del router para que no contamine la señal de intención (+10 a +15 pts en prompts con estado grande).", en: "Strips leading Estado/State JSON blocks when training the router to avoid state-noise contamination.", def: "Activado (checked)" },
   "t-fisher-lda": { es: "Aplica blanqueo intra-clase Fisher-LDA offline y lo absorbe dentro de W1 del router CODIRT01 con 0.00 ms de costo extra en runtime (auto-off con Clean-Intent o N < 1.2 D).", en: "Absorbs offline Fisher-LDA intra-class whitening into W1 with 0.00 ms runtime overhead (auto-off when Clean-Intent or N < 1.2 D).", def: "Activado (checked)" },
+  "t-asvd-energy": { es: "Umbral de energía para compresión exacta r×r Activation-Weighted SVD (ASVD_commit) del .toolpack (0.0 = desactivado; >= 0.98 recomendado para comprimir sin perder precisión).", en: "Exact r×r Activation-Weighted SVD (ASVD_commit) energy threshold (0.0 = off; >= 0.98 recommended).", def: "0.98" },
+  "t-codi-distill": { es: "Peso λ de destilación Logit-KL CODI intra-rama contra plan simbólico (annealed hasta 0.03; 0.0 = desactivado).", en: "Intra-branch Logit-KL CODI distillation weight against symbolic plan (cosine-annealed to 0.03; 0.0 = off).", def: "0.15" },
+  "t-devices": { es: "Lista opcional de GPUs separadas por coma (ej. 0,1) para entrenar varias ramas .toolpack en paralelo multi-GPU. Vacío usa el dispositivo individual.", en: "Optional comma-separated GPU IDs (e.g. 0,1) for multi-GPU parallel branch training. Blank uses single device.", def: "Vacío (single GPU) o 0,1" },
+  "t-permute-state": { es: "State-Set Permutation Equivariance: permuta listas no ordenadas dentro del Estado JSON durante el entrenamiento para evitar sesgo posicional (0.00 ms en runtime).", en: "State-Set Permutation Equivariance: shuffles unordered entity lists in JSON State during training to eliminate positional bias (0.00 ms runtime).", def: "Activado (checked)" },
+  "t-entropy-focus": { es: "Goldilocks 10:1 Entropy-Classified Value-Focus (opt-in): detecta automáticamente slots grounded vs texto abierto desde el corpus y enfoca pérdida en valores críticos.", en: "Opt-in Goldilocks 10:1 Entropy-Classified Value-Focus: auto-detects grounded vs open-prose slots from corpus.", def: "Desactivado (opt-in)" },
+  "t-readout-adapter": { es: "Adaptador residual modular de rango r justo antes de lm_head dentro de cada .toolpack (~320 KB, cos=1.0000 verificado). Mejora la calibración de salida de tool-calls.", en: "Modular rank-r readout residual adapter right before lm_head inside each .toolpack (~320 KB, verified cos=1.0000).", def: "Activado (checked)" },
+  "t-dual-anytime": { es: "Entrena y exporta una tabla compañera k=0 CODIRT03 (<stem>_k0.codirouter) para parada temprana Dual Anytime 0→4 en el router mproto.", en: "Also trains & exports a companion k=0 CODIRT03 table (<stem>_k0.codirouter) for Dual Anytime 0->4 halting on the mproto router.", def: "Activado para mproto" },
   // Step 6: Eval & Server
   "e-backend": { es: "Backend de codi-engine usado durante la evaluación hold-out sobre eval_holdout.jsonl.", en: "codi-engine backend used for hold-out evaluation.", def: "auto" },
   "e-device": { es: "Índice de GPU CUDA para la evaluación (0 = primera GPU).", en: "CUDA GPU device index for evaluation (0 = first GPU).", def: "0" },
   "srv-port": { es: "Puerto TCP donde escuchará codi-server. En Colab evitá 8080 (reservado por Colab); 8091 es seguro.", en: "TCP port for codi-server (avoid 8080 on Colab; 8091 is safe).", def: "8091" },
   "srv-key": { es: "Clave Bearer / X-API-Key requerida por los endpoints /v1/* del servidor de prueba.", en: "Bearer / X-API-Key required by codi-server /v1/* endpoints.", def: "codi-dev-key" },
+  "srv-banach-tau": { es: "Umbral τ de parada temprana Anytime Banach durante los pasos latentes CODI (0 desactiva parada temprana; 0.70 acelera inferencia en consultas fáciles sin perder precisión).", en: "Anytime Banach early-exit threshold τ during CODI latent steps (0 = off; 0.70 speeds up easy queries without accuracy loss).", def: "0.70" },
   "srv-no-prose": { es: "Bloquea la clase 0 (prosa) y fuerza a que todas las consultas se ruteen a alguna rama de herramientas.", en: "Disables class-0 prose and forces routing to a tool branch.", def: "Desactivado (false)" },
   "srv-filter-state": { es: "Recorta bloques grandes de Estado/State JSON dejando solo las claves relevantes a las ramas activas antes del prefill (-5× a -10× tokens).", en: "Filters large Estado/State JSON blocks to active branch-relevant keys before prefill.", def: "Desactivado (activar si Estado > 300 tok)" },
   "srv-mock": { es: "Levanta codi-server en modo simulado sin cargar pesos .bacodi en GPU (útil solo para probar UI/API).", en: "Runs codi-server in mock mode without loading .bacodi weights.", def: "Desactivado (false)" },
@@ -2168,6 +2278,7 @@ const FIELD_HELP = {
   "mb-name": { es: "Identificador único en snake_case de la rama (.toolpack) o del sub-router agrupador.", en: "Unique snake_case identifier for the branch or sub-router.", def: "ej. audio, pagos, workspace" },
   "mb-parent-sel": { es: "Sub-router padre bajo el cual cuelga esta rama. Dejalo en raíz (vacío) para nivel 1.", en: "Parent sub-router for this branch (leave empty for root level 1).", def: "Raíz (nivel 1)" },
   "mb-parent-custom": { es: "Escribí un nombre nuevo en snake_case si querés crear un sub-router padre nuevo al vuelo.", en: "Type a new snake_case name to create a new parent sub-router.", def: "Opcional (ej. workspace)" },
+  "branchModeInput": { es: "Modo del cartucho .toolpack: 'tool' entrena llamadas estructuradas XML <tool_call>; 'knowledge' entrena conocimiento especializado o skills en prosa sin tool_call (hot-unplug).", en: "Cartridge .toolpack mode: 'tool' trains structured XML <tool_call> outputs; 'knowledge' trains specialized domain knowledge/skills in prose without tool_call (hot-unplug).", def: "tool (o knowledge para manuales/skills)" },
   "mb-desc": { es: "Descripción breve de qué responsabilidad cubre esta rama (ayuda a la documentación y al diseñador IA).", en: "Short description of what this branch handles.", def: "1 frase clara del dominio" },
   "mt-name": { es: "Nombre exacto de la función en snake_case tal como aparecerá en <function=...>.", en: "Exact snake_case function name emitted in <function=...>.", def: "ej. audio_set_volume" },
   "mt-branch": { es: "Rama (.toolpack) a la que pertenece esta herramienta (ideal 2 a 6 herramientas por rama).", en: "Leaf branch (.toolpack) owning this tool (2-6 tools ideal).", def: "Rama seleccionada" },
@@ -2500,8 +2611,30 @@ function renderWorkspace() {
   renderCrud();
   renderWizardFooter();
 
-  // Step 3 corpus chart
+  // Step 3 corpus chart & capacity audit
+  renderCapacityAudit(ws.corpus && ws.corpus.capacity_audit);
   renderCorpusChart(ws.corpus && ws.corpus.split_summary);
+
+  // Mini-Encoder availability sync (Step 3 & Step 4)
+  const hasMini = !!ws.has_mini_encoder;
+  const cMiniCb = document.getElementById("c-use-mini-encoder");
+  const cMiniBadge = document.getElementById("c-mini-enc-badge");
+  if (cMiniBadge) {
+    cMiniBadge.className = "chip " + (hasMini ? "ok" : "");
+    cMiniBadge.textContent = hasMini ? "mini_encoder.pt listo" : "no mini_encoder.pt";
+  }
+  if (cMiniCb && !state._cMiniEncTouched) {
+    cMiniCb.checked = hasMini;
+  }
+  const cdnvMiniCb = document.getElementById("cdnv-use-mini-encoder");
+  const cdnvMiniBadge = document.getElementById("cdnv-mini-enc-badge");
+  if (cdnvMiniBadge) {
+    cdnvMiniBadge.className = "chip " + (hasMini ? "ok" : "");
+    cdnvMiniBadge.textContent = hasMini ? "mini_encoder.pt listo (< 1s)" : "no entrenado";
+  }
+  if (cdnvMiniCb && !state._cdnvMiniEncTouched) {
+    cdnvMiniCb.checked = hasMini;
+  }
 
   // Step 4 CDNV
   renderCdnv(ws.cdnv);
@@ -2599,17 +2732,20 @@ function renderTreeSvg() {
   for (const b of bNames) {
     const parentId = ensureParentChain(branches[b].parent || "");
     const tList = branches[b].tools || [];
+    const isKnowledge = branches[b].mode === "knowledge";
+    const subLabel = isKnowledge ? "📚 Conocimiento" : `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`;
+    const leafColor = isKnowledge ? "#38bdf8" : (b === "escalate" ? "#38bdf8" : "#f59e0b");
     if (nodeMap.has(b)) {
       const ex = nodeMap.get(b);
       ex.kind = "leaf";
       ex.tools = tList;
-      ex.sub = `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`;
-      ex.color = b === "escalate" ? "#38bdf8" : "#f59e0b";
+      ex.sub = subLabel;
+      ex.color = leafColor;
     } else {
       nodeMap.set(b, {
         id: b, parent: parentId, label: b,
-        sub: `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`,
-        kind: "leaf", color: b === "escalate" ? "#38bdf8" : "#f59e0b",
+        sub: subLabel,
+        kind: "leaf", color: leafColor,
         tools: tList, children: []
       });
     }
@@ -2737,9 +2873,13 @@ function renderCrud() {
     const cnt = (branches[b].tools || []).length;
     const p = String(branches[b].parent || "").trim();
     const depth = computeBranchDepth(b, branches);
+    const isKnowledge = branches[b].mode === "knowledge";
+    const modeBadge = isKnowledge
+      ? `<span style="display:inline-block;margin-left:5px;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38);vertical-align:middle;">📚 Conocimiento</span>`
+      : "";
     return `
       <div class="crud-item ${state.selBranch === b ? "active" : ""}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;" onclick="selectBranch('${esc(b)}')" title="${p ? `Sub-router padre: ${esc(p)}` : "Hija de la Raíz (Nivel 1)"}">
-        <span style="overflow:hidden;text-overflow:ellipsis;flex:1;">${p ? `<span style="color:#a78bfa;opacity:.9;">${esc(p)}/</span>` : ""}${esc(b)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;flex:1;">${p ? `<span style="color:#a78bfa;opacity:.9;">${esc(p)}/</span>` : ""}${esc(b)}${modeBadge}</span>
         <span style="opacity:.7;font-size:11px;">L${depth} · ${cnt}</span>
         <button type="button" class="btn btn-sm" style="padding:1px 6px;font-size:11px;" title="Editar rama / mover de sub-router" onclick="event.stopPropagation();openBranchModal('${esc(b)}','leaf')">✎</button>
       </div>
@@ -2942,6 +3082,7 @@ function openBranchModal(editName = null, mode = "leaf") {
   const typeGrid = document.getElementById("mb-type-grid");
   const nameInput = document.getElementById("mb-name");
   const descInput = document.getElementById("mb-desc");
+  const modeSel = document.getElementById("branchModeInput");
   const parentSel = document.getElementById("mb-parent-sel");
   const customWrap = document.getElementById("mb-parent-custom-wrap");
   const customInp = document.getElementById("mb-parent-custom");
@@ -2968,6 +3109,7 @@ function openBranchModal(editName = null, mode = "leaf") {
     nameInput.value = editName;
     nameInput.readOnly = true;
     descInput.value = branches[editName].description || "";
+    if (modeSel) modeSel.value = branches[editName].mode === "knowledge" ? "knowledge" : "tool";
     const curP = String(branches[editName].parent || "").trim();
     if (curP && subs.includes(curP)) {
       parentSel.value = curP;
@@ -2987,6 +3129,7 @@ function openBranchModal(editName = null, mode = "leaf") {
     nameInput.readOnly = false;
     nameInput.value = "";
     descInput.value = "";
+    if (modeSel) modeSel.value = "tool";
     parentSel.value = "";
     customInp.value = "";
     customWrap.style.display = "none";
@@ -3020,17 +3163,21 @@ function submitBranchModal() {
   const sel = document.getElementById("mb-parent-sel").value;
   const parent = (sel === "__custom__" ? document.getElementById("mb-parent-custom").value : sel).trim().replace(/^\/+|\/+$/g, "");
   const desc = (document.getElementById("mb-desc").value || "").trim() || `${clean} tools`;
+  const modeSelEl = document.getElementById("branchModeInput");
+  const modeVal = (modeSelEl && modeSelEl.value === "knowledge") ? "knowledge" : "tool";
 
   if (state._mbEdit && state.treeSpec.branches[state._mbEdit]) {
     state.treeSpec.branches[state._mbEdit].parent = parent;
     state.treeSpec.branches[state._mbEdit].description = desc;
+    state.treeSpec.branches[state._mbEdit].mode = modeVal;
     state.selBranch = state._mbEdit;
   } else {
     if (!state.treeSpec.branches[clean]) {
-      state.treeSpec.branches[clean] = { parent, description: desc, tools: [] };
+      state.treeSpec.branches[clean] = { parent, description: desc, mode: modeVal, tools: [] };
     } else {
       state.treeSpec.branches[clean].parent = parent;
       state.treeSpec.branches[clean].description = desc;
+      state.treeSpec.branches[clean].mode = modeVal;
     }
     state.selBranch = clean;
     state.selTool = null;
@@ -3342,6 +3489,43 @@ function applyTeacherPreset(key) {
   }
 }
 
+function renderCapacityAudit(audit) {
+  const box = document.getElementById("s3-capacity-audit");
+  if (!box) return;
+  if (!audit || !Array.isArray(audit.groups) || !audit.groups.length) {
+    box.style.display = "none";
+    box.innerHTML = "";
+    return;
+  }
+  const es = state.lang === "es";
+  const sev = audit.overall_severity || "ok";
+  const dDim = audit.model_hidden_size || 2560;
+  const bdg = audit.budgets || {};
+  const warns = audit.warnings || [];
+  box.style.display = "block";
+  if (sev === "ok") {
+    box.innerHTML = `<div class="panel-box" style="border-color:rgba(52,211,153,0.40);background:rgba(52,211,153,0.06);font-size:12px;">
+      <span class="chip ok">CAPACIDAD D=${esc(String(dDim))} OK</span>
+      <span style="margin-left:8px;color:var(--text-2);">${es
+        ? `Todas las ramas caben dentro del presupuesto latente (soft: ${bdg.soft_max_tools || "?"} tools / ${bdg.soft_max_params || "?"} params · hard: ${bdg.hard_max_tools || "?"} tools / ${bdg.hard_max_params || "?"} params).`
+        : `All branches fit within the latent-dim budget (soft: ${bdg.soft_max_tools || "?"} tools / ${bdg.soft_max_params || "?"} params · hard: ${bdg.hard_max_tools || "?"} tools / ${bdg.hard_max_params || "?"} params).`}</span>
+    </div>`;
+    return;
+  }
+  const borderCol = sev === "high" ? "rgba(248,113,113,0.50)" : "rgba(251,191,36,0.50)";
+  const bgCol = sev === "high" ? "rgba(248,113,113,0.08)" : "rgba(251,191,36,0.08)";
+  const chipCls = sev === "high" ? "err" : "warn";
+  box.innerHTML = `<div class="panel-box" style="border-color:${borderCol};background:${bgCol};font-size:12.5px;">
+    <div style="margin-bottom:6px;">
+      <span class="chip ${chipCls}">${sev === "high" ? "CAPACIDAD EXCEDIDA" : "ADVERTENCIA CAPACIDAD"} (D=${esc(String(dDim))})</span>
+      <span style="margin-left:8px;color:var(--text-2);font-size:12px;">soft=${bdg.soft_max_tools || "?"}t/${bdg.soft_max_params || "?"}p · hard=${bdg.hard_max_tools || "?"}t/${bdg.hard_max_params || "?"}p</span>
+    </div>
+    <ul style="margin:0;padding-left:18px;color:var(--text-2);line-height:1.5;">
+      ${warns.map(w => `<li>${esc(w)}</li>`).join("")}
+    </ul>
+  </div>`;
+}
+
 function renderCorpusChart(summary) {
   const box = document.getElementById("s3-chart-box");
   const badge = document.getElementById("s3-leak-badge");
@@ -3401,7 +3585,7 @@ state.cdnvFilter = state.cdnvFilter || "all";
 
 function setCdnvFilter(f) {
   state.cdnvFilter = f;
-  renderCdnv(state.workspace && state.workspace.cdnv);
+  renderCdnv(state.ws && state.ws.cdnv);
 }
 
 function renderCdnv(report) {
@@ -3416,7 +3600,13 @@ function renderCdnv(report) {
   const maxRaw = Number(s.max_cdnv_dir || 0);
   const meanClean = s.mean_cdnv_clean !== undefined ? Number(s.mean_cdnv_clean) : meanRaw;
   const maxClean = s.max_cdnv_clean !== undefined ? Number(s.max_cdnv_clean) : maxRaw;
+  const maxMm = s.max_cdnv_multimodal !== undefined ? Number(s.max_cdnv_multimodal) : maxRaw;
+  const looAcc = s.loo_codirt03_accuracy !== undefined ? Number(s.loo_codirt03_accuracy) : null;
+  const effDim = s.effective_dim !== undefined ? Number(s.effective_dim) : null;
+  const capStatus = s.capacity_status || "ok";
+  const meanRho = s.mean_codi_contraction_rho !== undefined && s.mean_codi_contraction_rho !== null ? Number(s.mean_codi_contraction_rho) : null;
   const nNoise = Number(s.num_noise_only_pairs || 0);
+  const nMmOk = Number(s.num_multimodal_ok_pairs || 0);
   const nSem = Number(s.num_semantic_collisions !== undefined ? s.num_semantic_collisions : (s.num_high_pairs || 0));
   const noiseRatio = meanClean > 1e-6 ? (meanRaw / meanClean) : 1.0;
 
@@ -3427,24 +3617,28 @@ function renderCdnv(report) {
     const dg = p.diagnosis || (v > 0.15 ? "semantic_collision" : (v >= 0.08 ? "noise_only" : "ok"));
     if (filt === "semantic") return dg === "semantic_collision";
     if (filt === "noise") return dg === "noise_only";
+    if (filt === "multimodal_ok") return dg === "multimodal_ok";
     if (filt === "ok") return dg === "ok";
     return true;
   }).slice(0, 40);
 
+  const intraAll = (report.intra_branch_collisions || []);
+  const intraWarn = intraAll.filter(r => r.severity && r.severity !== "ok");
+
   let diagBanner = "";
-  if (nSem === 0 && nNoise > 0) {
+  if (nSem === 0 && (nNoise > 0 || nMmOk > 0)) {
     diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);font-size:12.5px;">
-      <strong>⚡ ${es ? "Diagnóstico: Ruido de Estado/Contexto (0 choques semánticos reales)" : "Diagnosis: State/Context Noise Only (0 true semantic collisions)"}</strong><br/>
+      <strong>⚡ ${es ? "Diagnóstico: Sin choques semánticos reales" : "Diagnosis: 0 true semantic collisions"}</strong><br/>
       <span style="color:var(--text-2);">${es
-        ? `Tus ramas se separan muy bien (CDNV_clean máx = ${maxClean.toFixed(4)} < 0.10), pero el ruido intra-clase infla CDNV_raw ${noiseRatio.toFixed(1)}×. No hace falta rearmar el árbol: en Paso 5 elegí Router GBDT (CODIRT02) o Fisher-LDA, y en Paso 6 activá "Filtrar Estado".`
-        : `Branches are cleanly separable (max CDNV_clean = ${maxClean.toFixed(4)} < 0.10), while prompt/state noise inflates CDNV_raw by ${noiseRatio.toFixed(1)}×. No tree restructuring needed: pick GBDT (CODIRT02) or Fisher-LDA in Step 5 and enable State Filtering in Step 6.`}</span>
+        ? `Tus ramas se separan limpiamente (${nMmOk} pares multimodales OK en CODIRT03 · ${nNoise} solo ruido, CDNV_clean máx = ${maxClean.toFixed(4)}). No hace falta fusionar ramas: en Paso 5 usá CODIRT03 Multi-Proto INT8.`
+        : `Branches separate cleanly (${nMmOk} multimodal-OK pairs under CODIRT03 · ${nNoise} noise-only, max CDNV_clean = ${maxClean.toFixed(4)}). No branch merges needed: use CODIRT03 Multi-Proto INT8 in Step 5.`}</span>
     </div>`;
   } else if (nSem > 0) {
     diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(248,113,113,0.45);background:rgba(248,113,113,0.08);font-size:12.5px;">
       <strong>⚠ ${es ? `Atención: ${nSem} choque(s) semántico(s) real(es) detectado(s)` : `Warning: ${nSem} true semantic collision(s) detected`}</strong><br/>
       <span style="color:var(--text-2);">${es
-        ? "Incluso después de blanquear ruido (CDNV_clean > 0.15), estos pares se solapan. Hacé clic en «Arreglar →» para reescribir descripciones con el Teacher o agruparlos bajo una rama padre."
-        : "Even after intra-class whitening (CDNV_clean > 0.15), these pairs overlap. Click 'Fix →' to rewrite descriptions with the Teacher or group under a parent branch."}</span>
+        ? "Incluso con sub-prototipos multimodales y blanqueo, estos pares se solapan. Hacé clic en «Arreglar →» para reescribir descripciones con el Teacher o agruparlos bajo una rama padre."
+        : "Even with multimodal sub-prototypes and whitening, these pairs overlap. Click 'Fix →' to rewrite descriptions with the Teacher or group under a parent branch."}</span>
     </div>`;
   } else {
     diagBanner = `<div class="panel-box" style="margin-bottom:14px;border-color:rgba(52,211,153,0.45);background:rgba(52,211,153,0.08);font-size:12.5px;">
@@ -3455,10 +3649,11 @@ function renderCdnv(report) {
   const maxBar = Math.max(0.25, maxRaw);
   el.innerHTML = `
     <div class="kpi-strip" style="margin-bottom:14px;">
-      <div class="kpi-cell"><div class="kpi-label">CDNV_raw (media / máx)</div><div class="kpi-val ${maxRaw > 0.15 ? "warn" : "ok"}">${meanRaw.toFixed(4)} / ${maxRaw.toFixed(4)}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">CDNV_clean (media / máx)</div><div class="kpi-val ${maxClean > 0.15 ? "err" : "ok"}">${meanClean.toFixed(4)} / ${maxClean.toFixed(4)}</div></div>
-      <div class="kpi-cell"><div class="kpi-label">${es ? "Factor Ruido" : "Noise Ratio"}</div><div class="kpi-val">${noiseRatio.toFixed(1)}×</div></div>
-      <div class="kpi-cell"><div class="kpi-label">${es ? "Solo Ruido" : "Noise-Only"}</div><div class="kpi-val ${nNoise > 0 ? "warn" : "ok"}">${nNoise}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">LOO-CODIRT03 (M=6)</div><div class="kpi-val ${looAcc !== null && looAcc < 0.95 ? "warn" : "ok"}">${looAcc !== null ? (100 * looAcc).toFixed(1) + "%" : "—"}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">CDNV_raw / CDNV_mm</div><div class="kpi-val ${maxMm > 0.15 ? "warn" : "ok"}">${maxRaw.toFixed(4)} / ${maxMm.toFixed(4)}</div></div>
+      <div class="kpi-cell"><div class="kpi-label">CDNV_clean (máx)</div><div class="kpi-val ${maxClean > 0.15 ? "err" : "ok"}">${maxClean.toFixed(4)} (${noiseRatio.toFixed(1)}×)</div></div>
+      <div class="kpi-cell"><div class="kpi-label">D_eff / Cap</div><div class="kpi-val ${capStatus === "high" ? "err" : (capStatus === "warn" ? "warn" : "ok")}">${effDim !== null ? effDim.toFixed(1) : "—"} (${esc(capStatus)})</div></div>
+      ${meanRho !== null ? `<div class="kpi-cell"><div class="kpi-label">ρ_CODI (k4/k0)</div><div class="kpi-val ${meanRho < 0.75 ? "ok" : "warn"}">${meanRho.toFixed(3)}</div></div>` : ""}
       <div class="kpi-cell"><div class="kpi-label">${es ? "Choques Reales" : "Semantic Collisions"}</div><div class="kpi-val ${nSem > 0 ? "err" : "ok"}">${nSem}</div></div>
       <div class="kpi-cell"><div class="kpi-label">Nearest-Centroid</div><div class="kpi-val ok">${(100 * (s.nearest_centroid_accuracy || 0)).toFixed(1)}%</div></div>
     </div>
@@ -3466,36 +3661,66 @@ function renderCdnv(report) {
     <div class="toolbar" style="margin-bottom:10px;gap:6px;flex-wrap:wrap;">
       <button type="button" class="btn btn-sm ${filt === "all" ? "btn-primary" : ""}" onclick="setCdnvFilter('all')">${es ? "Todos" : "All"} (${allPairs.length})</button>
       <button type="button" class="btn btn-sm ${filt === "semantic" ? "btn-primary" : ""}" onclick="setCdnvFilter('semantic')">${es ? "Choques reales" : "Semantic"} (${nSem})</button>
+      <button type="button" class="btn btn-sm ${filt === "multimodal_ok" ? "btn-primary" : ""}" onclick="setCdnvFilter('multimodal_ok')">Multimodal OK (${nMmOk})</button>
       <button type="button" class="btn btn-sm ${filt === "noise" ? "btn-primary" : ""}" onclick="setCdnvFilter('noise')">${es ? "Solo ruido" : "Noise-only"} (${nNoise})</button>
       <button type="button" class="btn btn-sm ${filt === "ok" ? "btn-primary" : ""}" onclick="setCdnvFilter('ok')">OK</button>
     </div>
     <div class="panel-box">
       <table class="data-table">
-        <thead><tr><th>${es ? "Par de ramas" : "Branch Pair"}</th><th>CDNV_raw → CDNV_clean</th><th>${es ? "Diagnóstico" : "Diagnosis"}</th><th>${es ? "Acción" : "Action"}</th></tr></thead>
+        <thead><tr><th>${es ? "Par de ramas" : "Branch Pair"}</th><th>CDNV_raw → clean / mm</th><th>LOO-CODIRT03${meanRho !== null ? " · ρ_CODI" : ""}</th><th>${es ? "Diagnóstico" : "Diagnosis"}</th><th>${es ? "Acción" : "Action"}</th></tr></thead>
         <tbody>
           ${pairs.length ? pairs.map(p => {
             const v = Number(p.cdnv_dir || 0);
             const vc = p.cdnv_clean !== undefined ? Number(p.cdnv_clean) : v;
+            const vmm = p.cdnv_multimodal !== undefined ? Number(p.cdnv_multimodal) : v;
+            const pLoo = p.pair_loo_accuracy !== undefined ? Number(p.pair_loo_accuracy) : null;
+            const pRho = p.codi_contraction_rho !== undefined ? Number(p.codi_contraction_rho) : null;
             const dg = p.diagnosis || (v > 0.15 ? "semantic_collision" : (v >= 0.08 ? "noise_only" : "ok"));
-            const dgLbl = dg === "noise_only" ? (es ? "Ruido (GBDT/LDA OK)" : "Noise (GBDT/LDA OK)") : (dg === "semantic_collision" ? (es ? "Choque semántico" : "Semantic collision") : "OK");
+            const dgLbl = dg === "multimodal_ok"
+              ? "Multimodal OK (CODIRT03)"
+              : (dg === "noise_only"
+                ? (es ? "Ruido (GBDT/LDA OK)" : "Noise (GBDT/LDA OK)")
+                : (dg === "semantic_collision" ? (es ? "Choque semántico" : "Semantic collision") : "OK"));
             const dgCls = dg === "semantic_collision" ? "err" : (dg === "noise_only" ? "warn" : "ok");
             const wRaw = Math.min(100, Math.max(2, (v / maxBar) * 100));
             const wClean = Math.min(100, Math.max(2, (vc / maxBar) * 100));
-            const showFix = (dg === "semantic_collision") || (v >= 0.08);
+            const showFix = (dg === "semantic_collision") || (v >= 0.08 && dg !== "multimodal_ok");
             return `<tr>
               <td class="mono">${esc(p.class_a)} ↔ ${esc(p.class_b)}</td>
               <td style="min-width:210px;">
-                <div class="mono" style="font-size:11.5px;margin-bottom:4px;">${v.toFixed(4)} → <span style="color:${vc < 0.10 ? "#34d399" : "#fbbf24"};font-weight:700;">${vc.toFixed(4)}</span></div>
+                <div class="mono" style="font-size:11.5px;margin-bottom:4px;">${v.toFixed(4)} → <span style="color:${vc < 0.10 ? "#34d399" : "#fbbf24"};font-weight:700;">${vc.toFixed(4)}</span> · mm=${vmm.toFixed(4)}</div>
                 <div style="height:5px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;margin-bottom:2px;"><div style="height:100%;width:${wRaw.toFixed(1)}%;background:#fbbf24;"></div></div>
                 <div style="height:5px;background:rgba(255,255,255,0.08);border-radius:3px;overflow:hidden;"><div style="height:100%;width:${wClean.toFixed(1)}%;background:${vc < 0.10 ? "#34d399" : "#f87171"};"></div></div>
+              </td>
+              <td class="mono" style="font-size:11.5px;">
+                ${pLoo !== null ? `<span style="color:${pLoo >= 0.985 ? "#34d399" : (pLoo >= 0.93 ? "#fbbf24" : "#f87171")};font-weight:700;">${(100 * pLoo).toFixed(1)}%</span>` : "—"}
+                ${p.pair_loo_errors ? ` <span style="color:var(--muted);">(${p.pair_loo_errors} err)</span>` : ""}
+                ${pRho !== null ? `<div style="color:${p.codi_resolved ? "#34d399" : "var(--muted)"};">ρ=${pRho.toFixed(2)}${p.codi_resolved ? " ✓" : ""}</div>` : ""}
               </td>
               <td><span class="chip ${dgCls}">${dgLbl}</span></td>
               <td>${showFix ? `<button type="button" class="btn btn-sm" onclick="openCdnvFix('${esc(p.class_a)}','${esc(p.class_b)}',${v.toFixed(4)})">${es ? "Arreglar →" : "Fix →"}</button>` : `<span style="color:var(--muted);font-size:11px;">—</span>`}</td>
             </tr>`;
-          }).join("") : `<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:16px;">${es ? "Sin pares en este filtro." : "No pairs in this filter."}</td></tr>`}
+          }).join("") : `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px;">${es ? "Sin pares en este filtro." : "No pairs in this filter."}</td></tr>`}
         </tbody>
       </table>
     </div>
+    ${intraWarn.length ? `
+    <div class="panel-box" style="margin-top:14px;">
+      <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;color:#fbbf24;">
+        ⚠ ${es ? `Colisiones Intra-Rama entre Herramientas (${intraWarn.length})` : `Intra-Branch Tool Collisions (${intraWarn.length})`}
+      </div>
+      <table class="data-table">
+        <thead><tr><th>${es ? "Rama" : "Branch"}</th><th>${es ? "Par de tools" : "Tool Pair"}</th><th>CDNV_dir</th><th>${es ? "Severidad" : "Severity"}</th></tr></thead>
+        <tbody>
+          ${intraWarn.slice(0, 15).map(r => `<tr>
+            <td class="mono">${esc(r.branch)}</td>
+            <td class="mono">${esc(r.tool_a)} ↔ ${esc(r.tool_b)} <span style="color:var(--muted);font-size:11px;">(${r.count_a}/${r.count_b})</span></td>
+            <td class="mono">${Number(r.cdnv_dir || 0).toFixed(4)}</td>
+            <td><span class="chip ${r.severity === "high" ? "err" : "warn"}">${esc(String(r.severity || "").toUpperCase())}</span></td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>` : ""}
     <div id="cdnv-fix-box" style="display:none;margin-top:14px;" class="panel-box"></div>
   `;
 }
@@ -3579,6 +3804,7 @@ async function rewriteAndRetestCdnv(ba, bb, oldCdnv) {
         eval_ratio: Number(document.getElementById("c-eval-ratio").value),
         dedup_threshold: Number(document.getElementById("c-dedup").value),
         missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
+        grounding_missing_ratio: Number(document.getElementById("c-grounding-missing-ratio").value || 0),
         api_base: document.getElementById("c-api-base").value.trim(),
         model: document.getElementById("c-model").value.trim(),
         api_key: document.getElementById("c-api-key").value
@@ -3884,6 +4110,9 @@ function renderServerStatus(st) {
   const lbl = document.getElementById("top-server-label");
   const chip = document.getElementById("s6-srv-chip");
   const openBtn = document.getElementById("btn-srv-open");
+  const embedBtn = document.getElementById("btn-srv-embed");
+  const embedWrap = document.getElementById("s6-embed-wrap");
+  const embedFrame = document.getElementById("s6-embed-frame");
   const stopBtn = document.getElementById("btn-srv-stop");
   const logsEl = document.getElementById("s6-srv-logs");
 
@@ -3895,12 +4124,28 @@ function renderServerStatus(st) {
   if (st.running) {
     openBtn.href = "test-server/";
     openBtn.style.display = "inline-flex";
+    if (embedBtn) embedBtn.style.display = "inline-flex";
   } else {
     openBtn.style.display = "none";
+    if (embedBtn) embedBtn.style.display = "none";
+    if (embedWrap) embedWrap.style.display = "none";
+    if (embedFrame && embedFrame.src) embedFrame.removeAttribute("src");
   }
   if (st.recent_logs && st.recent_logs.length) {
     logsEl.textContent = st.recent_logs.join("\n");
     logsEl.scrollTop = logsEl.scrollHeight;
+  }
+}
+
+function toggleTestServerEmbed(forceShow) {
+  const wrap = document.getElementById("s6-embed-wrap");
+  const frame = document.getElementById("s6-embed-frame");
+  if (!wrap || !frame) return;
+  const show = typeof forceShow === "boolean" ? forceShow : (wrap.style.display === "none");
+  wrap.style.display = show ? "block" : "none";
+  if (show) {
+    if (!frame.getAttribute("src")) frame.src = "test-server/";
+    wrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 }
 
@@ -4099,7 +4344,9 @@ function runPrepareBase() {
     profile: document.getElementById("s1-profile").value,
     device: document.getElementById("s1-device").value,
     vocab_max: Number(document.getElementById("s1-vocab").value),
-    codi_steps: Number(document.getElementById("s1-codi-k").value)
+    codi_steps: Number(document.getElementById("s1-codi-k").value),
+    atomic_tool_tokens: document.getElementById("b-atomic-tokens").checked,
+    train_state_reader_steps: Number(document.getElementById("b-state-reader-steps").value || 0)
   });
 }
 
@@ -4135,16 +4382,48 @@ function runGenCorpus() {
     eval_ratio: Number(document.getElementById("c-eval-ratio").value),
     dedup_threshold: Number(document.getElementById("c-dedup").value),
     missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
+    grounding_missing_ratio: Number(document.getElementById("c-grounding-missing-ratio").value || 0),
+    use_mini_encoder: document.getElementById("c-use-mini-encoder").checked,
+    online_dedup_cos: Number(document.getElementById("c-online-dedup-cos").value || 0.97),
     api_base: apiBase,
     model: model,
     api_key: apiKey
   });
 }
 
-function runCdnv(onlyBranches = null) {
+async function runTrainMiniEncoder() {
   const es = state.lang === "es";
   const st = (state.ws && state.ws.step_status) || {};
   if (!st["1"]) {
+    showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
+    goStep(1); return;
+  }
+  if (!st["4"]) {
+    showToast(es ? "Corré primero la auditoría CDNV 1 vez para extraer los latentes objetivo." : "Run CDNV audit once first to extract target latents.", "err");
+    return;
+  }
+  try {
+    toggleConsole(true);
+    clearConsole();
+    const res = await api("/api/mini-encoder/train", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_model: state.selectedModel,
+        device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
+      })
+    });
+    attachJobStream(res.job_id, res.job.title);
+  } catch (e) {
+    showToast(e.message, "err");
+  }
+}
+
+function runCdnv(onlyBranches = null) {
+  const es = state.lang === "es";
+  const st = (state.ws && state.ws.step_status) || {};
+  const useMini = document.getElementById("cdnv-use-mini-encoder").checked && !!(state.ws && state.ws.has_mini_encoder);
+  if (!useMini && !st["1"]) {
     showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
     goStep(1); return;
   }
@@ -4158,12 +4437,20 @@ function runCdnv(onlyBranches = null) {
     engine_backend: document.getElementById("cdnv-backend").value,
     cdnv_warn: Number(document.getElementById("cdnv-warn").value),
     cdnv_high: Number(document.getElementById("cdnv-high").value),
+    use_mini_encoder: document.getElementById("cdnv-use-mini-encoder").checked,
     device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
   };
   if (Array.isArray(onlyBranches) && onlyBranches.length) {
     payload.only_branches = onlyBranches;
   }
   launchJob("cdnv", payload);
+}
+
+function onRouterTypeChange(val) {
+  const cb = document.getElementById("t-dual-anytime");
+  if (!cb) return;
+  cb.checked = (val === "mproto");
+  cb.disabled = (val !== "mproto");
 }
 
 function runTrainTree() {
@@ -4200,7 +4487,15 @@ function runTrainTree() {
     exact_w4_quant: document.getElementById("t-exact-w4").checked,
     boost_hard_examples: document.getElementById("t-boost-hard").checked,
     clean_intent: document.getElementById("t-clean-intent").checked,
-    fisher_lda: document.getElementById("t-fisher-lda").checked
+    fisher_lda: document.getElementById("t-fisher-lda").checked,
+    asvd_energy: Number(document.getElementById("t-asvd-energy").value || 0),
+    codi_distill_weight: Number(document.getElementById("t-codi-distill").value || 0),
+    codi_distill_min_weight: 0.03,
+    permute_state_lists: document.getElementById("t-permute-state").checked,
+    entropy_value_focus: document.getElementById("t-entropy-focus").checked,
+    readout_adapter: document.getElementById("t-readout-adapter").checked,
+    dual_anytime: document.getElementById("t-dual-anytime").checked,
+    devices: document.getElementById("t-devices").value.trim()
   });
 }
 
@@ -4232,6 +4527,7 @@ async function startTestServer() {
         api_key: document.getElementById("srv-key").value.trim() || "codi-dev-key",
         no_prose: document.getElementById("srv-no-prose").checked,
         filter_state: document.getElementById("srv-filter-state").checked,
+        banach_tau: Number(document.getElementById("srv-banach-tau").value || 0),
         mock: document.getElementById("srv-mock").checked
       })
     });

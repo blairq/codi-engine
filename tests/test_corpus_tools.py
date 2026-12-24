@@ -109,7 +109,17 @@ def step_gen_offline() -> None:
 
         all_en = tr_rows + ev_rows
         cats = {r["category"] for r in all_en}
-        assert cats == {"tool", "missing_param", "escalate", "prose"}, f"Unexpected categories: {cats}"
+        assert {"tool", "missing_param", "escalate", "prose"}.issubset(cats), f"Missing core categories: {cats}"
+        assert cats.issubset({"tool", "missing_param", "missing_state_entity", "escalate", "prose"}), (
+            f"Unexpected categories: {cats}"
+        )
+        # Verify v2 capacity audit scales with latent dimension D
+        from tools.train.gen_corpus import audit_group_capacity
+
+        fake_16 = [{"name": f"t_{i}", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}} for i in range(16)]
+        assert audit_group_capacity(fake_16, model_hidden_size=2048)["overall_severity"] == "high"
+        assert audit_group_capacity(fake_16, model_hidden_size=2560)["overall_severity"] == "warn"
+        assert audit_group_capacity(fake_16, model_hidden_size=4096)["overall_severity"] == "ok"
         tool_rows = [r for r in all_en if r["category"] == "tool"]
         assert any("State: {" in r["prompt"] for r in tool_rows), "Missing dynamic State: {...} in English prompts"
         assert all("<tool_call>\n<function=" in r["completion"] for r in tool_rows)

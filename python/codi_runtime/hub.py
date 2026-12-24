@@ -249,11 +249,16 @@ def inspect_toolpack(path: str | Path, *, verify_sha256: bool = True) -> dict[st
 
         lora_r = int(tf.header.lora_rank_max or tf.metadata.get("lora_r") or 0)
         profile = str(tf.metadata.get("profile") or "")
+        raw_pack_mode = str(tf.metadata.get("pack_mode") or "").strip().lower()
+        if not raw_pack_mode and isinstance(tf.trie_json, dict):
+            raw_pack_mode = str(tf.trie_json.get("pack_mode") or "").strip().lower()
+        pack_mode = "knowledge" if raw_pack_mode == "knowledge" else "tool"
         info = {
             "toolpack_version": int(tf.header.version),
             "branch_name": str(tf.router.meta.branch_name),
             "parent_branch": str(tf.router.meta.parent_branch),
             "profile": profile,
+            "pack_mode": pack_mode,
             "lora_r": lora_r,
             "hidden_size": int(tf.header.hidden_size),
             "num_layers": int(tf.header.num_layers),

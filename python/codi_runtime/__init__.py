@@ -4,12 +4,30 @@ from __future__ import annotations
 from .engine import (
     CodiModelInfo,
     CodiRuntime,
+    Codirt03Table,
     RouteDecision,
     RoutedPack,
     RouterConfig,
     ToolpackInfo,
     ToolSpecTrie,
     discover_backend_libraries,
+)
+from .epistemic import (
+    EpistemicCalibration,
+    EpistemicDetector,
+    EpistemicTelemetry,
+    ExperienceStore,
+    compute_d_maha_cls,
+    compute_exact_entropy_and_top64,
+    compute_js_top64_union,
+    compute_r_perp_raw,
+    compute_t2_bound,
+    compute_top64_from_logits,
+    compute_trajectory_stats,
+    is_payload_token,
+    parse_feedback_tags,
+    score_codirt03_details,
+    strip_epistemic_tags,
 )
 from .hub import (
     MANIFEST_FILENAME,
@@ -24,12 +42,22 @@ from .hub import (
 )
 from .metrics import PrometheusMetrics, StepTelemetryEvent
 from .scheduler import ContinuousBatchScheduler, GenerationRequest, GenerationResult, StreamChunk
+from .state_validator import (
+    extract_allowed_options_from_state,
+    parse_xml_tool_call,
+    validate_tool_call_against_state,
+)
 
 __all__ = [
     "CodiHubClient",
     "CodiModelInfo",
     "CodiRuntime",
+    "Codirt03Table",
     "ContinuousBatchScheduler",
+    "EpistemicCalibration",
+    "EpistemicDetector",
+    "EpistemicTelemetry",
+    "ExperienceStore",
     "GenerationRequest",
     "GenerationResult",
     "MANIFEST_FILENAME",
@@ -45,8 +73,22 @@ __all__ = [
     "build_codi_manifest",
     "build_hf_model_card",
     "check_manifest_compatibility",
+    "compute_d_maha_cls",
+    "compute_exact_entropy_and_top64",
+    "compute_js_top64_union",
+    "compute_r_perp_raw",
+    "compute_t2_bound",
+    "compute_top64_from_logits",
+    "compute_trajectory_stats",
     "discover_backend_libraries",
+    "extract_allowed_options_from_state",
     "inspect_bacodi",
     "inspect_codirouter",
     "inspect_toolpack",
+    "is_payload_token",
+    "parse_feedback_tags",
+    "parse_xml_tool_call",
+    "score_codirt03_details",
+    "strip_epistemic_tags",
+    "validate_tool_call_against_state",
 ]

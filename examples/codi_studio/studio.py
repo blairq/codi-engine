@@ -132,6 +132,10 @@ def safe_inspect_toolpack(path: Path) -> dict[str, Any]:
         info["path"] = str(p.resolve())
         info["name"] = p.name
         info["size_mib"] = round(size_bytes / (1024 ** 2), 2)
+        raw_mode = info.get("pack_mode")
+        if not raw_mode and isinstance(info.get("metadata"), dict):
+            raw_mode = info["metadata"].get("pack_mode")
+        info["pack_mode"] = "knowledge" if str(raw_mode or "").strip().lower() == "knowledge" else "tool"
         return info
     except Exception as exc:
         return {
@@ -139,6 +143,7 @@ def safe_inspect_toolpack(path: Path) -> dict[str, Any]:
             "path": str(p.resolve()),
             "name": p.name,
             "branch_name": p.stem,
+            "pack_mode": "tool",
             "size_bytes": size_bytes,
             "size_mib": round(size_bytes / (1024 ** 2), 2),
             "warning": str(exc),
@@ -458,6 +463,9 @@ class ManagedTestServer:
             cmd.append("--no-prose")
         if bool(cfg.get("filter_state", False)):
             cmd.append("--filter-state")
+        banach_tau = float(cfg.get("banach_tau") or 0.0)
+        if banach_tau > 0.0 and not use_mock:
+            cmd.extend(["--banach-tau", str(banach_tau)])
 
         if not use_mock:
             stop_local_vllm_teacher(log_fn=lambda m: self._logs.append(m))
@@ -465,7 +473,7 @@ class ManagedTestServer:
         with self._lock:
             if use_mock:
                 self._logs.clear()
-            self._logs.append(f"[studio] Launching codi-server on port {port} (mock={use_mock}, no_prose={no_prose})")
+            self._logs.append(f"[studio] Launching codi-server on port {port} (mock={use_mock}, no_prose={no_prose}, banach_tau={banach_tau})")
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(REPO_ROOT),
@@ -482,6 +490,7 @@ class ManagedTestServer:
                 "api_key": api_key,
                 "mock": use_mock,
                 "no_prose": no_prose,
+                "banach_tau": banach_tau,
                 "model": "" if use_mock else model_path,
                 "toolpacks_dir": toolpacks_dir,
                 "router": router_path,
@@ -533,6 +542,7 @@ class ManagedTestServer:
             "url": f"http://127.0.0.1:{port}/",
             "mock": cfg.get("mock", False),
             "no_prose": cfg.get("no_prose", False),
+            "banach_tau": cfg.get("banach_tau", 0.0),
             "api_key": cfg.get("api_key", "codi-dev-key"),
             "model": cfg.get("model", ""),
             "toolpacks_dir": cfg.get("toolpacks_dir", ""),
@@ -919,6 +929,47 @@ class StudioApp:
         shared = sorted((self.root_workdir / "base").glob("*.bacodi"))
         return str(shared[0]) if shared else ""
 
+    def compute_capacity_audit(self, active_bacodi: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
+        tree_spec_path = self.workdir / "specs" / "tree_spec.json"
+        tree_spec = self._read_json(tree_spec_path) or {}
+        branches_dict = (tree_spec.get("branches") or {}) if isinstance(tree_spec, dict) else {}
+        if not tools_schema and not branches_dict:
+            return None
+        hidden_size = 2560
+        if active_bacodi and active_bacodi.get("hidden_size"):
+            try:
+                hidden_size = int(active_bacodi["hidden_size"])
+            except Exception:
+                hidden_size = 2560
+        else:
+            bp = self.active_bacodi_path()
+            if bp:
+                info = safe_inspect_bacodi(Path(bp), verify_sha256=False)
+                if info.get("hidden_size"):
+                    try:
+                        hidden_size = int(info["hidden_size"])
+                    except Exception:
+                        hidden_size = 2560
+        try:
+            from tools.train.gen_corpus import audit_group_capacity
+
+            result = audit_group_capacity(
+                tools_schema,
+                tree_spec_path=tree_spec_path if tree_spec_path.is_file() else None,
+                model_hidden_size=hidden_size,
+            )
+            if isinstance(result, dict) and isinstance(result.get("groups"), list):
+                for grp in result["groups"]:
+                    if isinstance(grp, dict):
+                        b_meta = branches_dict.get(grp.get("group") or "")
+                        if isinstance(b_meta, dict):
+                            b_mode = str(b_meta.get("mode") or "tool").strip().lower()
+                            grp["mode"] = "knowledge" if b_mode == "knowledge" else "tool"
+            return result
+        except Exception:
+            return None
+
     def get_workspace_snapshot(self) -> dict[str, Any]:
         self._ensure_dirs()
         st = self.load_state()
@@ -951,9 +1002,13 @@ class StudioApp:
         split_summary = self._read_json(self.workdir / "split" / "split_summary.json")
         raw_train_n = self._count_jsonl(self.workdir / "raw" / "train.jsonl")
         raw_eval_n = self._count_jsonl(self.workdir / "raw" / "eval.jsonl")
+        capacity_audit = self.compute_capacity_audit(active_bacodi=active_bacodi)
 
-        # CDNV
+        # CDNV & Mini-Encoder
         cdnv_report = self._read_json(self.workdir / "cdnv_report.json")
+        mini_enc_file = self.workdir / "mini_encoder.pt"
+        has_mini_encoder = mini_enc_file.is_file()
+        mini_encoder_path = str(mini_enc_file.resolve()) if has_mini_encoder else ""
 
         # Toolpacks & Routers
         toolpacks = [
@@ -989,7 +1044,7 @@ class StudioApp:
 
         step_status = {
             "1": bool(active_bacodi and active_bacodi.get("valid")),
-            "2": len(tools_schema) > 0 and len(branches_dict) > 0,
+            "2": len(branches_dict) > 0,
             "3": split_summary is not None,
             "4": cdnv_report is not None,
             "5": len(toolpacks) > 0,
@@ -1022,8 +1077,11 @@ class StudioApp:
                 "raw_train_count": raw_train_n,
                 "raw_eval_count": raw_eval_n,
                 "split_summary": split_summary,
+                "capacity_audit": capacity_audit,
             },
             "cdnv": cdnv_report,
+            "has_mini_encoder": has_mini_encoder,
+            "mini_encoder_path": mini_encoder_path,
             "toolpacks": toolpacks,
             "branch_sync": branch_sync,
             "routers": routers,
@@ -1102,6 +1160,7 @@ class StudioApp:
             "prepare-base": "Prepare Frozen Base (.bacodi)",
             "gen-corpus": "Generate & Partition Corpus",
             "cdnv": "Native CDNV Separability Audit",
+            "mini_encoder": "Train Model-Coupled Mini-Encoder",
             "train-tree": "Train .toolpacks & Router",
             "eval": "Hold-Out Evaluation",
             "manifest": "Generate Manifest & Model Card",
@@ -1141,7 +1200,10 @@ class StudioApp:
         try:
             kind = job.kind
             if kind == "cdnv":
-                self._free_gpu_before_job(job, min_free_gb=8.0)
+                if not (bool(params.get("use_mini_encoder", False)) and (self.workdir / "mini_encoder.pt").is_file()):
+                    self._free_gpu_before_job(job, min_free_gb=8.0)
+            elif kind == "mini_encoder":
+                self._free_gpu_before_job(job, min_free_gb=6.0)
             elif kind in ("train-tree", "eval") or (kind == "prepare-base" and not str(params.get("local_bacodi") or "").strip()):
                 self._free_gpu_before_job(job, min_free_gb=0.0)
             if kind == "prepare-base":
@@ -1150,6 +1212,8 @@ class StudioApp:
                 self._job_gen_corpus(job, params)
             elif kind == "cdnv":
                 self._job_cdnv(job, params)
+            elif kind == "mini_encoder":
+                self._job_mini_encoder(job, params)
             elif kind == "train-tree":
                 self._job_train_tree(job, params)
             elif kind == "eval":
@@ -1208,6 +1272,11 @@ class StudioApp:
         router_cal = self.workdir / "split" / "router_cal.jsonl"
         if router_cal.exists():
             cmd.extend(["--vocab-corpus", str(router_cal)])
+        if bool(params.get("atomic_tool_tokens", False)):
+            cmd.append("--atomic-tool-tokens")
+        state_reader_steps = int(params.get("train_state_reader_steps") or 0)
+        if state_reader_steps > 0:
+            cmd.extend(["--train-state-reader-steps", str(state_reader_steps)])
 
         rc = self._run_subprocess(job, cmd)
         if rc == 0:
@@ -1239,6 +1308,11 @@ class StudioApp:
         missing_param_fn = str(params.get("missing_param_fn") or "ask_clarification").strip()
         escalate_fn = str(params.get("escalate_fn") or "escalate").strip()
         missing_max_ratio = float(params.get("missing_param_max_ratio") or 0.15)
+        grounding_missing_ratio = float(
+            params.get("grounding_missing_ratio")
+            if params.get("grounding_missing_ratio") is not None
+            else 0.15
+        )
         seed = int(params.get("seed") or 42)
 
         raw_train = self.workdir / "raw" / "train.jsonl"
@@ -1272,6 +1346,8 @@ class StudioApp:
             missing_param_fn,
             "--escalate-fn",
             escalate_fn,
+            "--grounding-missing-ratio",
+            str(grounding_missing_ratio),
             "--dedup-threshold",
             str(dedup_threshold),
             "--seed",
@@ -1286,6 +1362,24 @@ class StudioApp:
             cmd_gen.extend(["--api-base", api_base, "--model", teacher_model])
             if api_key:
                 cmd_gen.extend(["--api-key", api_key])
+
+        use_mini_encoder = bool(params.get("use_mini_encoder", False))
+        mini_enc_path = self.workdir / "mini_encoder.pt"
+        if use_mini_encoder:
+            if mini_enc_path.is_file():
+                online_dedup_cos = float(
+                    params.get("online_dedup_cos")
+                    if params.get("online_dedup_cos") is not None
+                    else 0.97
+                )
+                cmd_gen.extend([
+                    "--mini-encoder",
+                    str(mini_enc_path),
+                    "--online-dedup-cos",
+                    str(online_dedup_cos),
+                ])
+            else:
+                job.emit({"type": "log", "line": "[studio] mini_encoder.pt not found in workspace; proceeding without online Mini-Encoder dedup."})
 
         rc = self._run_subprocess(job, cmd_gen, redact_flags={"--api-key"})
         if rc != 0 or job.cancelled:
@@ -1324,9 +1418,53 @@ class StudioApp:
             job.emit({"type": "progress", "phase": "split_tree", "done": 2, "total": 2, "unit": "stages", "pct": 100.0, "detail": "Corpus partitioned"})
         job.finish(rc2, {"split_summary": summary})
 
-    def _job_cdnv(self, job: Job, params: dict[str, Any]) -> None:
+    def _job_mini_encoder(self, job: Job, params: dict[str, Any]) -> None:
         bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
         if not bacodi or not Path(bacodi).is_file():
+            job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found. Complete Step 1 first."})
+            job.finish(1, {"error": "No valid .bacodi base model found"})
+            return
+
+        latents_path = Path(str(params.get("latents") or (self.workdir / "router_cal_latents.npz")))
+        if not latents_path.is_file():
+            job.emit({"type": "log", "line": f"[studio] Missing latents file {latents_path}. Run CDNV once first to extract target latents."})
+            job.finish(1, {"error": f"Missing latents file: {latents_path}"})
+            return
+
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        out_pt = Path(str(params.get("output") or (self.workdir / "mini_encoder.pt")))
+        device = str(params.get("device") or "cuda:0").strip()
+        router_cal = self.workdir / "split" / "router_cal.jsonl"
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            str(CODI_TRAIN_SCRIPT),
+            "mini-encoder",
+            "--bacodi",
+            bacodi,
+            "--base",
+            base_model,
+            "--latents",
+            str(latents_path),
+            "--output",
+            str(out_pt),
+            "--device",
+            device,
+        ]
+        if router_cal.is_file():
+            cmd.extend(["--data", str(router_cal)])
+
+        rc = self._run_subprocess(job, cmd)
+        job.finish(rc, {"mini_encoder_path": str(out_pt.resolve()) if out_pt.is_file() else ""})
+
+    def _job_cdnv(self, job: Job, params: dict[str, Any]) -> None:
+        use_mini_encoder = bool(params.get("use_mini_encoder", False))
+        mini_enc_path = self.workdir / "mini_encoder.pt"
+        mini_mode = use_mini_encoder and mini_enc_path.is_file()
+
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not mini_mode and (not bacodi or not Path(bacodi).is_file()):
             job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found. Complete Step 1 first."})
             job.finish(1, {"error": "No valid .bacodi base model found"})
             return
@@ -1359,8 +1497,6 @@ class StudioApp:
             "cdnv",
             "--base",
             base_model,
-            "--bacodi",
-            bacodi,
             "--data",
             str(data_path),
             "--label-field",
@@ -1371,13 +1507,16 @@ class StudioApp:
             str(cdnv_warn),
             "--cdnv-high",
             str(cdnv_high),
-            "--save-latents",
-            str(latents_npz),
             "--out-json",
             str(out_json),
             "--device",
             device,
         ]
+        if mini_mode:
+            cmd.extend(["--mini-encoder", str(mini_enc_path)])
+            job.emit({"type": "log", "line": f"[studio] Using Mini-Encoder (< 1s mode): {mini_enc_path}"})
+        else:
+            cmd.extend(["--bacodi", bacodi, "--save-latents", str(latents_npz)])
         only_branches = params.get("only_branches")
         if isinstance(only_branches, list):
             ob_clean = [str(b).strip() for b in only_branches if str(b).strip()]
@@ -1442,7 +1581,10 @@ class StudioApp:
             cmd.extend(["--branches", ",".join(branches)])
         if bool(params.get("force", False)):
             cmd.append("--force")
-        if not train_router:
+        router_type = str(params.get("router_type") or "mproto").strip()
+        dual_anytime = bool(params.get("dual_anytime", router_type == "mproto"))
+        run_dual_router_here = train_router and dual_anytime and router_type == "mproto"
+        if not train_router or run_dual_router_here:
             cmd.append("--skip-router")
         if bool(params.get("boost_hard_examples", True)):
             cmd.append("--boost-hard-examples")
@@ -1455,17 +1597,84 @@ class StudioApp:
         cmd.extend(["--lora-plus-ratio", str(lora_plus_ratio)])
         cmd.append("--exact-w4-quant" if bool(params.get("exact_w4_quant", True)) else "--no-exact-w4-quant")
         cmd.append("--clean-intent" if bool(params.get("clean_intent", True)) else "--no-clean-intent")
-        router_type = str(params.get("router_type") or "mproto").strip()
+        cmd.append("--readout-adapter" if bool(params.get("readout_adapter", True)) else "--no-readout-adapter")
         if router_type in ("mproto", "gbdt", "mlp"):
             cmd.extend(["--router-type", router_type])
         route_layer = int(params.get("route_layer") or 31)
         cmd.extend(["--route-layer", str(route_layer)])
         cmd.append("--fisher-lda" if bool(params.get("fisher_lda", True)) else "--no-fisher-lda")
+        asvd_energy = float(params.get("asvd_energy") if params.get("asvd_energy") is not None else 0.98)
+        cmd.extend(["--asvd-energy", str(asvd_energy)])
+        codi_distill_w = float(params.get("codi_distill_weight") if params.get("codi_distill_weight") is not None else 0.15)
+        cmd.extend(["--codi-distill-weight", str(codi_distill_w)])
+        if codi_distill_w > 0.0:
+            codi_distill_min = float(params.get("codi_distill_min_weight") if params.get("codi_distill_min_weight") is not None else 0.03)
+            cmd.extend(["--codi-distill-min-weight", str(codi_distill_min)])
+        cmd.append("--permute-state-lists" if bool(params.get("permute_state_lists", True)) else "--no-permute-state-lists")
+        cmd.append("--entropy-value-focus" if bool(params.get("entropy_value_focus", False)) else "--no-entropy-value-focus")
+        devices = str(params.get("devices") or "").strip()
+        if devices:
+            cmd.extend(["--devices", devices])
 
         rc = self._run_subprocess(job, cmd)
         if rc != 0 or job.cancelled:
             job.finish(130 if job.cancelled else rc)
             return
+
+        if run_dual_router_here:
+            router_cal = self.workdir / "split" / "router_cal.jsonl"
+            if router_cal.is_file():
+                job.emit({"type": "progress", "phase": "router", "detail": "Calibrating joint router & Dual Anytime k=0 CODIRT03"})
+                cmd_joint = [
+                    self.python_exe,
+                    "-u",
+                    str(CODI_TRAIN_SCRIPT),
+                    "router",
+                    "--base",
+                    base_model,
+                    "--bacodi",
+                    bacodi,
+                    "--toolpacks",
+                    str(self.workdir / "toolpacks"),
+                    "--data",
+                    str(router_cal),
+                    "--device",
+                    device,
+                ]
+                rc_j = self._run_subprocess(job, cmd_joint)
+                if rc_j != 0 or job.cancelled:
+                    job.finish(130 if job.cancelled else rc_j)
+                    return
+
+                if ROUTER_TREE_SCRIPT.is_file():
+                    cmd_rt = [
+                        self.python_exe,
+                        "-u",
+                        str(ROUTER_TREE_SCRIPT),
+                        "--bacodi",
+                        bacodi,
+                        "--tree-spec",
+                        str(self.workdir / "specs" / "tree_spec.json"),
+                        "--data",
+                        str(router_cal),
+                        "--out-dir",
+                        str(self.workdir / "routers"),
+                        "--tokenizer",
+                        base_model,
+                        "--router-type",
+                        router_type,
+                        "--route-layer",
+                        str(route_layer),
+                        "--fisher-lda" if bool(params.get("fisher_lda", True)) else "--no-fisher-lda",
+                        "--clean-intent" if bool(params.get("clean_intent", True)) else "--no-clean-intent",
+                        "--dual-anytime",
+                        "--device",
+                        device,
+                    ]
+                    rc_rt = self._run_subprocess(job, cmd_rt)
+                    if rc_rt != 0 or job.cancelled:
+                        job.finish(130 if job.cancelled else rc_rt)
+                        return
 
         job.finish(0, {"toolpacks": [p.name for p in sorted((self.workdir / "toolpacks").glob("*.toolpack"))]})
 
@@ -1836,6 +2045,10 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 self._send_json(app.test_server.status())
                 return
 
+            if path == "/api/corpus/capacity-audit":
+                self._send_json({"capacity_audit": app.compute_capacity_audit()})
+                return
+
             if path == "/api/tools/sample-prompts":
                 by_tool: dict[str, list[str]] = {}
                 for cand in (
@@ -1969,13 +2182,23 @@ def make_handler(app: StudioApp, api_token: str = ""):
 
                 if path == "/api/cdnv/suggest-fix":
                     body = self._read_json_body()
+                    ba = str(body.get("branch_a") or "").strip()
+                    bb = str(body.get("branch_b") or "").strip()
+                    cdnv_rep = app._read_json(app.workdir / "cdnv_report.json") or {}
+                    matched_pair: dict[str, Any] | None = None
+                    for p in (cdnv_rep.get("worst_pairs") or []):
+                        if (p.get("class_a") == ba and p.get("class_b") == bb) or (p.get("class_a") == bb and p.get("class_b") == ba):
+                            matched_pair = p
+                            break
                     res = suggest_cdnv_fix(
-                        str(body.get("branch_a") or ""),
-                        str(body.get("branch_b") or ""),
+                        ba,
+                        bb,
                         float(body.get("cdnv") or 0.0),
                         app._read_json(app.workdir / "specs" / "tree_spec.json") or {},
                         app._read_json(app.workdir / "specs" / "tools_schema.json") or [],
                         force_action=str(body.get("force_action") or "").strip(),
+                        pair_metrics=matched_pair,
+                        cdnv_summary=cdnv_rep.get("summary") or {},
                         api_base=str(body.get("api_base") or "").strip().rstrip("/"),
                         model=str(body.get("model") or "").strip(),
                         api_key=str(body.get("api_key") or "").strip(),
@@ -2108,6 +2331,12 @@ def make_handler(app: StudioApp, api_token: str = ""):
                     self._send_json({"ok": True})
                     return
 
+                if path == "/api/mini-encoder/train":
+                    body = self._read_json_body()
+                    job = app.start_job("mini_encoder", body)
+                    self._send_json({"ok": True, "job_id": job.id, "job": job.to_dict()}, 202)
+                    return
+
                 if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                     parts = path.strip("/").split("/")
                     if len(parts) == 4:
@@ -2141,6 +2370,7 @@ def make_handler(app: StudioApp, api_token: str = ""):
                         "router": str(body.get("router") or ""),
                         "no_prose": bool(body.get("no_prose", False)),
                         "filter_state": bool(body.get("filter_state", False)),
+                        "banach_tau": float(body.get("banach_tau") if body.get("banach_tau") is not None else 0.70),
                         "mock": bool(body.get("mock", False)),
                     }
                     if not cfg["router"]:
