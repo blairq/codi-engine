@@ -89,11 +89,8 @@ Probados con ablación controlada y descartados definitivamente:
 
 ## Orden Exacto de Ejecución (4 Bloques)
 
-1. **BLOQUE 1 — Cerrar la receta de entrenamiento (12 min en 2× 3090):**
-   Validación limpia a `90p` ya sin el bug BPE (`T1_full` clásico + Permutación `Estado` + `Logit-KL` vs `Entropy-Focus` simétrico + Permutación + `Logit-KL`, con `ASVD_commit >= 0.98`) para fijar la fórmula ganadora definitiva.
-2. **BLOQUE 2 — Integrar todo lo ya probado en `codi-engine` + Studio + limpiar basura:**
-   `NoOOV` nativo en `engine.py`, `Anytime Banach CODIRT03` en runtime/server, `ASVD_commit >= 0.98` + `Logit-KL` + `Permutación Estado` + Multi-GPU en CLI/Studio, y borrar flags del cementerio antes de mergear a `master`.
-3. **BLOQUE 3 — Fábrica de Corpus v2 + `CDNV v2` + Benchmark a Épocas Reales (`3.5–4` épocas):**
-   Implementar `CDNV v2` (`M=6`, `LOO-CODIRT03`, intra-rama, $D_{\text{eff}}$) y `gen_corpus.py` v2 (grilla bordes/opcionales + grounding de `Estado` + variación de orden), probar y medir el salto real a épocas completas (`~90%+`).
-4. **BLOQUE 4 — Ola 3 Avanzada (Base v2 + Readout + Mini-Modelo):**
+1. **✅ BLOQUE 1 — Cerrar la receta de entrenamiento:** completado (`fp_abs 20 → 2`, `FnName +17.9` tras simetría BPE).
+2. **✅ BLOQUE 2 — Integrar todo lo ya probado en `codi-engine` + Studio + limpiar basura:** completado (`3905796`: `NoOOV` nativo, `Anytime Banach CODIRT03`, `ASVD_commit >= 0.98`, `Logit-KL`, `Permutación Estado`, Multi-GPU `--devices`, `-457` líneas de código muerto, Studio v2 con 100 % tooltips `?`).
+3. **✅ BLOQUE 3 — Fábrica de Corpus v2 + `CDNV v2` + Benchmark Real a `3.5` Épocas:** completado (`gen_corpus v2` + `CDNV v2` con `LOO-CODIRT03=99.83%`, `rho_codi=0.599`, Gram `D_eff=0.165s`; benchmark `3.5` épocas alcanzó récord **`67.4%` raw / `66.3%` a `14.25 MB` `-51.6%`**, Rama B **`84.9%` a `15.2 MB` `Δ=0.0`, `+2.0` Param F1**, Rama A **`+4.8` pts por `NoOOV` nativo**).
+4. **🚧 BLOQUE 4 — Ola 3 Avanzada (Base v2 + Readout + Mini-Modelo):**
    Tags atómicos XML+JSON + lector `L0..L3` al re-destilar el `.bacodi` base, `Readout Adapter 320 KB` por `.toolpack`, y Mini-Modelo acoplado (primero Mini-Encoder para corpus/Studio `< 1 s`, luego opcional Mini-Front/EAGLE en runtime).

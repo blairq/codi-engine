@@ -315,7 +315,21 @@ La autopsia forense completa de `T1_full` sobre los `95` casos mostró que el er
 
 ---
 
-## 10. Resumen Final: La Receta Matemática Ganadora (100 % Modular y 100 % Genérica)
+## 10. Capítulo 10 — Benchmark Real a Épocas Completas (`Bloque 3b`, `3.5` Épocas, `NoOOV` Nativo + `ASVD_commit >= 0.98` + `Trie`)
+
+Con el código limpio de Bloque 2 ya integrado en `codi-engine` (`NoOOV` nativo en `CodiRuntime.encode()`, `Anytime Banach CODIRT03`, `ASVD_commit >= 0.98`, `Logit-KL CODI` simétrico `0.15 → 0.03`, `Permutación Estado` y `minority_floor = 1.0`), entrenamos ambas ramas críticas a **`3.5` épocas completas** (sobre el corpus original sin regenerar todavía):
+
+| Modelo (`3.5` épocas, 100 % genérico y modular) | `.toolpack` (rango) | Rama A `Name/Exact` (`falta`) | Rama B `Name/Exact` (`falta`) | **Total 95 `Name/Exact`** | `Param F1` B | `fp_abs` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`F1_full_v2_raw`** *(Receta limpia v2)* | `29.45 MB (r=32.0)` | **`83.3% / 45.2%`** (`2/8`) | **`86.8% / 84.9%`** (`8/12`) | **`85.3% / 67.4%`** *(récord!)* | `72.7%` | **`1`** |
+| **`F1_full_v2_a98`** *(+ `ASVD_commit >= 0.98`)* | **`14.25 MB (r=15.4, -51.6%!)`** | `81.0% / 42.9%` (`+4.8` `NoOOV`!) | **`86.8% / 84.9%`** (**`Δ = 0.0`!**) | **`84.2% / 66.3%`** | **`74.7%` (`+2.0`!)** | **`1`** |
+
+- **Rama B (`16` tools):** **`86.8%` `FnName` / `84.9%` `FnExact`** (`97.8%` de exactitud condicional en parámetros!), **`8/12` abstenciones**, y al comprimir a **`15.20 MB` (`-48.4%`)** con `ASVD_commit >= 0.98` mantuvo **`Δ = 0.0` pts exactos** y **subió `Param F1` `+2.0` pts (`72.7% → 74.7%`)**!
+- **Rama A:** **`45.2%`** (`+7.1` pts sobre `v4` completo de 5 épocas con `fp_abs = 0`!); en la versión comprimida **`13.31 MB` (`-54.8%`)**, el **`NoOOV` nativo** integrado en `CodiRuntime.encode()` sumó **`+4.8` pts en vivo (`38.1% → 42.9%`)** a costo cero. El techo restante de Rama A (`28.6%`) corresponde íntegramente a valores semánticos con `0` ejemplos en el corpus viejo, que ataca `gen_corpus v2`.
+
+---
+
+## 11. Resumen Final: La Receta Matemática Ganadora (100 % Modular y 100 % Genérica)
 
 De más de 60 corridas controladas emerge una receta limpia, probada empíricamente y sin un solo parche de dominio:
 
