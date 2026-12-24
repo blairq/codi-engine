@@ -33,6 +33,7 @@ import argparse
 import concurrent.futures
 import json
 import queue
+import time
 import shutil
 import subprocess
 import sys
@@ -1300,13 +1301,33 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     cmd_tp.extend(["--negatives", str(negatives_path)])
 
                 print(f"[train-tree] [{dev}] Starting branch '{branch}' -> {out_tp.name}", flush=True)
-                proc = subprocess.run(cmd_tp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
-                out_text = proc.stdout or ""
+                proc = subprocess.Popen(
+                    cmd_tp,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                out_lines: list[str] = []
+                last_ping = 0.0
+                assert proc.stdout is not None
+                for raw_l in proc.stdout:
+                    ln = raw_l.rstrip("\r\n")
+                    out_lines.append(ln)
+                    now_t = time.monotonic()
+                    if ln.startswith("@@TP fase=") or ln.startswith("@@TP resultado=") or (
+                        ln.startswith("@@TP hecho=") and (now_t - last_ping >= 15.0)
+                    ):
+                        last_ping = now_t
+                        with state_lock:
+                            print(f"[train-tree] [{dev}] {branch} | {ln.replace('@@TP ', '')}", flush=True)
+                rc_child = proc.wait()
+                out_text = "\n".join(out_lines)
                 with state_lock:
-                    if proc.returncode != 0:
-                        tail = "\n".join(out_text.splitlines()[-40:])
-                        failures.append((branch, dev, proc.returncode, tail))
-                        print(f"[train-tree] [{dev}] FAILED branch '{branch}' (rc={proc.returncode}):\n{tail}", flush=True)
+                    if rc_child != 0:
+                        tail = "\n".join(out_lines[-40:])
+                        failures.append((branch, dev, rc_child, tail))
+                        print(f"[train-tree] [{dev}] FAILED branch '{branch}' (rc={rc_child}):\n{tail}", flush=True)
                     else:
                         fp = compute_branch_fingerprint(branch, tree_spec, tools_schema, split_dir, bacodi)
                         save_branch_fingerprint(toolpacks_dir, branch, fp)
