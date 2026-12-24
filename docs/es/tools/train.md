@@ -118,6 +118,7 @@ El formato `.toolpack` es disperso y almacena únicamente los pares `(layer_idx,
 |---|---|---|---:|---:|---|
 | `toolpack_lite` | `16..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `4,50 MiB` | `9,00 MiB` | Hojas chicas (1–8 tools), despliegues CPU / edge |
 | **`toolpack_std`** *(default)* | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/V/O`, `MLP_DOWN` | **`7,34 MiB`** | **`14,69 MiB`** | Mejor balance general calidad / tamaño / velocidad |
+| **`toolpack_knowledge`** | `10..31` | `GDN_OUT`, `ATTN_O`, `MLP_GATE/UP/DOWN` | `15,50 MiB` | **`31,00 MiB`** | Cartuchos de conocimiento puro (`--pack-mode knowledge`, memoria FFN clave-valor) |
 | **`toolpack_rich`** | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/K/V/O`, `MLP_GATE/UP/DOWN` | `13,34 MiB` | **`26,69 MiB`** | Ramas densas (10–30+ tools) o esquemas complejos |
 | `toolpack_all_mid` | `0..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `9,00 MiB` | `18,00 MiB` | Dominios con sintaxis muy distinta al modelo base |
 | `toolpack_full` | `0..31` | Las 10 proyecciones principales (`0..9`) | `29,06 MiB` | `58,13 MiB` | Macro-ramas de 50+ herramientas |
@@ -158,6 +159,7 @@ Durante el entrenamiento, `prefill + K pasos CODI` corren bajo `model.disable_ad
 - `--codi-distill-weight 0.15` (opcional `--codi-distill-min-weight`): destilación Logit-KL CODI intra-rama contra el plan simbólico.
 - `--permute-state-lists`: equivariancia a permutaciones de listas de entidades no ordenadas en el estado JSON durante entrenamiento.
 - `--entropy-value-focus`: pérdida 10:1 Entropy-Classified Value-Focus agnóstica al dominio (detecta automáticamente slots fundados vs texto abierto).
+- `--fact-token-weight 2.5`: refuerzo de pérdida agnóstico al dominio sobre dígitos, códigos, unidades y entidades en cartuchos `--pack-mode knowledge` con `--profile toolpack_knowledge`.
 - `--minority-floor 1.0`: piso mínimo de peso por función en `minority_balance` para no penalizar herramientas multimodales.
 - `--devices 0,1` (`train-tree`): paraleliza el entrenamiento de ramas automáticamente en múltiples GPUs.
 

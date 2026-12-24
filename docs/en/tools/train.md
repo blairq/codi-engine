@@ -118,6 +118,7 @@ Every `.toolpack` stores only the `(layer_idx, target_id)` pairs defined by its 
 |---|---|---|---:|---:|---|
 | `toolpack_lite` | `16..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `4.50 MiB` | `9.00 MiB` | Small leaves (1–8 tools), CPU / edge targets |
 | **`toolpack_std`** *(default)* | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/V/O`, `MLP_DOWN` | **`7.34 MiB`** | **`14.69 MiB`** | Best default balance of accuracy, size, and latency |
+| **`toolpack_knowledge`** | `10..31` | `GDN_OUT`, `ATTN_O`, `MLP_GATE/UP/DOWN` | `15.50 MiB` | **`31.00 MiB`** | Pure knowledge cartridges (`--pack-mode knowledge`, FFN key-value memory) |
 | **`toolpack_rich`** | `16..31` | `GDN_IN_QKV`, `GDN_OUT`, `ATTN_Q/K/V/O`, `MLP_GATE/UP/DOWN` | `13.34 MiB` | **`26.69 MiB`** | Dense branches (10–30+ tools) or rich argument schemas |
 | `toolpack_all_mid` | `0..31` | `GDN_OUT`, `ATTN_O`, `MLP_DOWN` | `9.00 MiB` | `18.00 MiB` | Syntax very far from the frozen base distribution |
 | `toolpack_full` | `0..31` | All 10 primary projections (`0..9`) | `29.06 MiB` | `58.13 MiB` | Macro-branches of 50+ tools |
@@ -158,6 +159,7 @@ During training, `prefill + K CODI steps` run under `model.disable_adapter(), to
 - `--codi-distill-weight 0.15` (optional `--codi-distill-min-weight`): intra-branch Logit-KL CODI distillation against the symbolic plan.
 - `--permute-state-lists`: domain-agnostic State-Set Permutation Equivariance (shuffles unordered entity lists in JSON state during training).
 - `--entropy-value-focus`: domain-agnostic 10:1 Entropy-Classified Value-Focus loss (auto-detects grounded vs open-prose slots from corpus).
+- `--fact-token-weight 2.5`: domain-agnostic loss boost for digits, codes, units, and mid-sentence entities when training `--pack-mode knowledge` with `--profile toolpack_knowledge`.
 - `--minority-floor 1.0`: minimum per-function weight floor for `minority_balance` so multi-mode tools are never under-weighted.
 - `--devices 0,1` (`train-tree`): parallelize branch training across multiple GPUs automatically.
 

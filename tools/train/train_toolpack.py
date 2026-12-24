@@ -83,6 +83,20 @@ TOOLPACK_PROFILES: dict[str, dict[str, Any]] = {
             LoraTargetId.MLP_DOWN,
         ],
     },
+    "toolpack_rich": {
+        "layer_range": "upper_half",
+        "targets": [
+            LoraTargetId.GDN_IN_QKV,
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_Q_PROJ,
+            LoraTargetId.ATTN_K_PROJ,
+            LoraTargetId.ATTN_V_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_GATE,
+            LoraTargetId.MLP_UP,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
     "toolpack_all_mid": {
         "layer_range": "all",
         "targets": [

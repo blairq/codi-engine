@@ -830,39 +830,42 @@ class EpistemicCalibration:
             mu_m_prose = float(np.mean(d_ms_prose))
             sigma_m_prose = max(0.15, float(np.std(d_ms_prose)))
 
-            # Finite-sample Mondrian split-conformal thresholds on route-conditional S_epist_dom
+            # Pure Mondrian split-conformal thresholds on the SHARED globally standardized S_epist_dom
+            # (Vovk 2005 / Angelopoulos & Bates 2023): keep one global nonconformity score across
+            # routes to preserve cross-route AUROC/ECE and wider knowledge cartridges, and partition
+            # only the finite-sample conformal threshold per route/class.
             a0, a1, a2, a3 = (3.0, 0.70, 0.50, 4.0)
             tau_s_def = 0.65
             has_rt = router_table is not None and d_dim == int(router_table.hidden_size)
             alpha_conf = max(1e-4, min(0.5, float(conformal_alpha)))
 
-            s_dom_tool_val: list[float] = []
-            for z, rp, dm in zip(Z_val_tool, r_perps_tool, d_ms_tool):
+            def _global_s_dom(z_raw: np.ndarray, rp: float, dm: float) -> float:
                 s_max_v = (
-                    float(score_codirt03_details(router_table, z)["s_max"])
+                    float(score_codirt03_details(router_table, z_raw)["s_max"])
                     if has_rt and router_table is not None
                     else compute_t2_bound(rp, eps_p, l_p)
                 )
-                zp = (rp - mu_perp_tool) / max(sigma_perp_tool, 1e-6)
-                zm = (dm - mu_m_tool) / max(sigma_m_tool, 1e-6)
+                zp = (rp - mu_perp) / max(sigma_perp, 1e-6)
+                zm = (dm - mu_m) / max(sigma_m, 1e-6)
                 logit_v = -a0 + a1 * max(0.0, zp) + a2 * max(0.0, zm) + a3 * max(0.0, tau_s_def - s_max_v)
-                s_dom_tool_val.append(_sigmoid(logit_v))
+                return _sigmoid(logit_v)
 
-            s_dom_prose_val: list[float] = []
-            for z, rp, dm in zip(Z_val_prose, r_perps_prose, d_ms_prose):
-                s_max_v = (
-                    float(score_codirt03_details(router_table, z)["s_max"])
-                    if has_rt and router_table is not None
-                    else compute_t2_bound(rp, eps_p, l_p)
-                )
-                zp = (rp - mu_perp_prose) / max(sigma_perp_prose, 1e-6)
-                zm = (dm - mu_m_prose) / max(sigma_m_prose, 1e-6)
-                logit_v = -a0 + a1 * max(0.0, zp) + a2 * max(0.0, zm) + a3 * max(0.0, tau_s_def - s_max_v)
-                s_dom_prose_val.append(_sigmoid(logit_v))
+            s_dom_tool_by_cls: dict[int, list[float]] = {}
+            y_val_tool = y_val[tool_val_mask]
+            for yc, z, rp, dm in zip(y_val_tool.tolist(), Z_val_tool, r_perps_tool, d_ms_tool):
+                s_dom_tool_by_cls.setdefault(int(yc), []).append(_global_s_dom(z, rp, dm))
 
-            n_tool = len(s_dom_tool_val)
-            q_tool = min(1.0, math.ceil((1.0 - alpha_conf) * (n_tool + 1)) / float(n_tool))
-            tau_e_tool = max(0.12, min(0.95, float(np.quantile(s_dom_tool_val, q_tool))))
+            s_dom_prose_val = [
+                _global_s_dom(z, rp, dm) for z, rp, dm in zip(Z_val_prose, r_perps_prose, d_ms_prose)
+            ]
+
+            tool_cls_taus: list[float] = []
+            for scs in s_dom_tool_by_cls.values():
+                if scs:
+                    nc = len(scs)
+                    qc = min(1.0, math.ceil((1.0 - alpha_conf) * (nc + 1)) / float(nc))
+                    tool_cls_taus.append(float(np.quantile(scs, qc)))
+            tau_e_tool = max(0.12, min(0.95, max(tool_cls_taus))) if tool_cls_taus else 0.60
 
             n_prose = len(s_dom_prose_val)
             q_prose = min(1.0, math.ceil((1.0 - alpha_conf) * (n_prose + 1)) / float(n_prose))
@@ -953,39 +956,39 @@ class EpistemicCalibration:
                     mu_m_prose_k0 = float(np.mean(d0_prose))
                     sigma_m_prose_k0 = max(0.15, float(np.std(d0_prose)))
 
-                    # Dual k=0 Mondrian split-conformal thresholds
+                    # Dual k=0 Pure Mondrian split-conformal thresholds on shared global k=0 S_epist_dom
                     a0, a1, a2, a3 = (3.0, 0.70, 0.50, 4.0)
                     tau_s_def = 0.65
                     has_rt0 = router_table_k0 is not None and d_dim == int(router_table_k0.hidden_size)
                     alpha_conf0 = max(1e-4, min(0.5, float(conformal_alpha)))
 
-                    s_dom_tool_k0_val: list[float] = []
-                    for z0v, rp0, dm0 in zip(Z0_val_tool, r0_tool, d0_tool):
+                    def _global_s_dom_k0(z0_raw: np.ndarray, rp0: float, dm0: float) -> float:
                         s_max0 = (
-                            float(score_codirt03_details(router_table_k0, z0v)["s_max"])
+                            float(score_codirt03_details(router_table_k0, z0_raw)["s_max"])
                             if has_rt0 and router_table_k0 is not None
                             else compute_t2_bound(rp0, eps_p_k0, l_p_k0)
                         )
-                        zp0 = (rp0 - mu_perp_tool_k0) / max(sigma_perp_tool_k0, 1e-6)
-                        zm0 = (dm0 - mu_m_tool_k0) / max(sigma_m_tool_k0, 1e-6)
+                        zp0 = (rp0 - mu_perp_k0) / max(sigma_perp_k0, 1e-6)
+                        zm0 = (dm0 - mu_m_k0) / max(sigma_m_k0, 1e-6)
                         logit0 = -a0 + a1 * max(0.0, zp0) + a2 * max(0.0, zm0) + a3 * max(0.0, tau_s_def - s_max0)
-                        s_dom_tool_k0_val.append(_sigmoid(logit0))
+                        return _sigmoid(logit0)
 
-                    s_dom_prose_k0_val: list[float] = []
-                    for z0v, rp0, dm0 in zip(Z0_val_prose, r0_prose, d0_prose):
-                        s_max0 = (
-                            float(score_codirt03_details(router_table_k0, z0v)["s_max"])
-                            if has_rt0 and router_table_k0 is not None
-                            else compute_t2_bound(rp0, eps_p_k0, l_p_k0)
-                        )
-                        zp0 = (rp0 - mu_perp_prose_k0) / max(sigma_perp_prose_k0, 1e-6)
-                        zm0 = (dm0 - mu_m_prose_k0) / max(sigma_m_prose_k0, 1e-6)
-                        logit0 = -a0 + a1 * max(0.0, zp0) + a2 * max(0.0, zm0) + a3 * max(0.0, tau_s_def - s_max0)
-                        s_dom_prose_k0_val.append(_sigmoid(logit0))
+                    s_dom_tool_k0_by_cls: dict[int, list[float]] = {}
+                    y_val_tool0 = y_val[tool_val_mask]
+                    for yc, z0v, rp0, dm0 in zip(y_val_tool0.tolist(), Z0_val_tool, r0_tool, d0_tool):
+                        s_dom_tool_k0_by_cls.setdefault(int(yc), []).append(_global_s_dom_k0(z0v, rp0, dm0))
 
-                    n_t0 = len(s_dom_tool_k0_val)
-                    q_t0 = min(1.0, math.ceil((1.0 - alpha_conf0) * (n_t0 + 1)) / float(n_t0))
-                    tau_e_tool_k0 = max(0.12, min(0.95, float(np.quantile(s_dom_tool_k0_val, q_t0))))
+                    s_dom_prose_k0_val = [
+                        _global_s_dom_k0(z0v, rp0, dm0) for z0v, rp0, dm0 in zip(Z0_val_prose, r0_prose, d0_prose)
+                    ]
+
+                    tool_cls_taus_k0: list[float] = []
+                    for scs0 in s_dom_tool_k0_by_cls.values():
+                        if scs0:
+                            nc0 = len(scs0)
+                            qc0 = min(1.0, math.ceil((1.0 - alpha_conf0) * (nc0 + 1)) / float(nc0))
+                            tool_cls_taus_k0.append(float(np.quantile(scs0, qc0)))
+                    tau_e_tool_k0 = max(0.12, min(0.95, max(tool_cls_taus_k0))) if tool_cls_taus_k0 else 0.60
 
                     n_p0 = len(s_dom_prose_k0_val)
                     q_p0 = min(1.0, math.ceil((1.0 - alpha_conf0) * (n_p0 + 1)) / float(n_p0))
@@ -1213,6 +1216,7 @@ class EpistemicDetector:
         deltas, rho_max, kappa_max = compute_trajectory_stats(z_traj)
         use_k0_space = (
             int(k_steps_used) == 0
+            and len(z_traj) <= 1
             and cal.U_r_k0 is not None
             and cal.mu_proj_k0 is not None
             and cal.inv_eigs_k0 is not None
@@ -1230,53 +1234,9 @@ class EpistemicDetector:
         rt_eff = router_table_k0 if (use_k0_space and router_table_k0 is not None) else router_table
         abtt_eff = cal.abtt_prose_k0 if (use_k0_space and cal.abtt_prose_k0 is not None) else cal.abtt_prose
 
-        # Mondrian route-conditional geometric standardization (falls back to global stats if unset)
-        if routed_to_prose:
-            if (
-                use_k0_space
-                and cal.mu_perp_prose_k0 is not None
-                and cal.sigma_perp_prose_k0 is not None
-                and cal.mu_m_prose_k0 is not None
-                and cal.sigma_m_prose_k0 is not None
-            ):
-                mu_perp_eff = float(cal.mu_perp_prose_k0)
-                sigma_perp_eff = float(cal.sigma_perp_prose_k0)
-                mu_m_eff = float(cal.mu_m_prose_k0)
-                sigma_m_eff = float(cal.sigma_m_prose_k0)
-            elif (
-                not use_k0_space
-                and cal.mu_perp_prose is not None
-                and cal.sigma_perp_prose is not None
-                and cal.mu_m_prose is not None
-                and cal.sigma_m_prose is not None
-            ):
-                mu_perp_eff = float(cal.mu_perp_prose)
-                sigma_perp_eff = float(cal.sigma_perp_prose)
-                mu_m_eff = float(cal.mu_m_prose)
-                sigma_m_eff = float(cal.sigma_m_prose)
-        else:
-            if (
-                use_k0_space
-                and cal.mu_perp_tool_k0 is not None
-                and cal.sigma_perp_tool_k0 is not None
-                and cal.mu_m_tool_k0 is not None
-                and cal.sigma_m_tool_k0 is not None
-            ):
-                mu_perp_eff = float(cal.mu_perp_tool_k0)
-                sigma_perp_eff = float(cal.sigma_perp_tool_k0)
-                mu_m_eff = float(cal.mu_m_tool_k0)
-                sigma_m_eff = float(cal.sigma_m_tool_k0)
-            elif (
-                not use_k0_space
-                and cal.mu_perp_tool is not None
-                and cal.sigma_perp_tool is not None
-                and cal.mu_m_tool is not None
-                and cal.sigma_m_tool is not None
-            ):
-                mu_perp_eff = float(cal.mu_perp_tool)
-                sigma_perp_eff = float(cal.sigma_perp_tool)
-                mu_m_eff = float(cal.mu_m_tool)
-                sigma_m_eff = float(cal.sigma_m_tool)
+        # Pure Mondrian Conformal Prediction keeps a SINGLE globally standardized nonconformity
+        # score S_epist_dom (preserving cross-route ranking, ECE, and heterogeneous knowledge vs
+        # tool cartridges), while partitioning the conformal decision threshold tau_e by route/step.
 
         assert U_raw_eff is not None and U_m_eff is not None and mu_proj_eff is not None and inv_eigs_eff is not None
         z_eval = _unit_vec(z_traj[-1]) if z_traj else np.zeros(U_raw_eff.shape[0], dtype=np.float32)

@@ -54,7 +54,8 @@ A `.toolpack` (`CODITP01`) is no longer restricted to structured XML `<tool_call
 | Capability | `--pack-mode tool` *(default)* | `--pack-mode knowledge` |
 |---|---|---|
 | **Purpose** | Function selection and strict XML argument extraction | Factual reference knowledge, technical manuals, policies, specialized prose |
-| **Training loss weighting** | Boosts `<function=...>` (`--function-weight`) and `<parameter=...>` (`--param-weight`) + `minority_balance` | Standard unconstrained prose loss (`minority_balance` disabled) |
+| **Training loss weighting** | Boosts `<function=...>` (`--function-weight`) and `<parameter=...>` (`--param-weight`) + `minority_balance` | Natural-language prose loss + optional domain-agnostic **`--fact-token-weight`** (boosts numbers, codes, units, and mid-sentence entities; `minority_balance` disabled) |
+| **Recommended profile** | `toolpack_std` (`L16..L31`, GDN/Attn + `MLP_DOWN`) | **`toolpack_knowledge`** (`L10..L31`, `GDN_OUT`, `ATTN_O`, `MLP_GATE/UP/DOWN` — targets mid-to-upper FFN key-value memory) |
 | **Section 4 (Trie JSON)** | `tools` and `sequences` extracted from corpus; `has_trie = True` | `"pack_mode": "knowledge"`, `"tools": []`, `"sequences": []`; `has_trie = False` |
 | **Speculative Trie decode** | Active (`ToolSpecTrie` proposes lossless XML bursts) | Cleanly disabled (`ToolSpecTrie` returns empty; unconstrained natural prose) |
 | **Readout residual adapter** | Optional (`--readout-adapter`) | **Strongly recommended** (`--readout-adapter --readout-rank 32`) for crisp factual recall |
@@ -91,7 +92,7 @@ Declare `"mode": "knowledge"` with `"tools": []` in `tree_spec.json` (supported 
 
 ### Training a Knowledge Cartridge (`codi_train.py`)
 
-Combine `--pack-mode knowledge`, `--readout-adapter` (modular rank-$r$ readout residual right before `lm_head`), and `--asvd-energy 0.98` (exact $r \times r$ Activation-Weighted SVD compression):
+Combine `--pack-mode knowledge`, `--profile toolpack_knowledge` (targeting mid-to-upper FFN key-value memory across `L10..L31`), `--fact-token-weight 2.5` (domain-agnostic weighting on numbers, codes, units, and proper nouns), `--readout-adapter` (modular rank-$r$ readout residual right before `lm_head`), and `--asvd-energy 0.995` (preserving crisp factual recall under exact $r \times r$ Activation-Weighted SVD compression):
 
 ```bash
 python3 tools/train/codi_train.py toolpack \
@@ -103,10 +104,11 @@ python3 tools/train/codi_train.py toolpack \
   --data ./out/split/tech_manual.jsonl \
   --negatives ./out/split/prosa_neg.jsonl \
   --output ./runs/toolpacks/tech_manual.toolpack \
-  --profile toolpack_std \
-  --lora-r 16 --lora-alpha 16 --epochs 4 \
+  --profile toolpack_knowledge \
+  --fact-token-weight 2.5 \
+  --lora-r 16 --lora-alpha 16 --epochs 5 \
   --readout-adapter --readout-rank 32 \
-  --asvd-energy 0.98 \
+  --asvd-energy 0.995 \
   --device cuda:0
 ```
 
@@ -191,6 +193,15 @@ With `--banach-tau 0.70` (default in `codi-server` and `ContinuousBatchScheduler
    - Over a 24-token prose window, the scheduler **skips `<think>...</think>` blocks, control tags, punctuation, and Spanish/English syntactic stopwords** via `is_payload_token()`, tracking peak $H_{\mathrm{payload}}^{(W)}$ and the most uncertain token (`h_payload_token`).
    - When `k=0` vs `k=K` readouts are available, `compute_js_top64_union()` computes exact Jensen-Shannon divergence over `union(top64_0, top64_K)` + tail bucket.
 
+6. **Pure Mondrian Route-Conditional Split-Conformal Thresholds & Pre-$r_\perp$ ABTT Prose De-Biasing:**
+   - Open-ended prose has systematically wider latent variance than structured tool calls; sharing a single global `tau_e` inflates false positives on in-distribution prose.
+   - `EpistemicCalibration.fit_from_latents(..., conformal_alpha=0.05, abtt_k=0, h_payload_prose_val=...)` implements **Pure Mondrian Conformal Prediction**: it keeps a **single globally standardized nonconformity score** $S_{\mathrm{epist}}^{\mathrm{dom}}$ (preserving cross-route AUROC/ECE and heterogeneous knowledge vs. tool cartridges) while partitioning the finite-sample split-conformal threshold per route/class (`tau_e_prose` on prose, `tau_e_tool = max_c q_{1-\alpha}(S_dom | c)` across all non-prose classes) at both `k=4` and `k=0` (`tau_e_tool_k0`, `tau_e_prose_k0`), plus calibrated `tau_h` on ID prose `h_payload`.
+   - When `abtt_k > 0`, it also fits the top-`k` principal nuisance directions of centered ID prose (`abtt_prose`, `abtt_prose_k0`) and projects them out + re-normalizes onto $\mathbb{S}^{D-1}$ *before* computing $r_\perp^{\mathrm{raw}}$ and $d_M^{\mathrm{cls}}$ on prose-routed queries (preserving exact $O(D)$ rotational invariance per Theorem 1).
+   - Regime `D` uses decoupled gates: `(s_epist_dom > tau_e_eff) or (routed_to_prose and s_epist_prose > tau_e)`, reporting the exact effective threshold in `telemetry.tau_e_used`.
+
+7. **Deterministic Runtime State/Schema Grounding (`codi_runtime.validate_tool_call_against_state`):**
+   - When prompts include a leading `State: {...}` / `Estado: {...}` JSON block with allowed-option lists (`available_*`, `valid_*`, `allowed_*`, `disponibles_*`, containing strings or `{id, name}` objects), `validate_tool_call_against_state(prompt, output_text, auto_rewrite=True)` deterministically validates extracted XML `<tool_call>` arguments against state in `< 0.1 ms` and can rewrite out-of-state hallucinations into `<function=ask_clarification>`.
+
 ### The 4 Cognitive Regimes (`A`, `B`, `C`, `D`)
 
 The detector fuses domain epistemic risk $S_{\mathrm{epist}}^{\mathrm{dom}}$ ($r_\perp^{\mathrm{raw}}$, $d_M^{\mathrm{cls}}$, $s_{\max}$), prose epistemic risk $S_{\mathrm{epist}}^{\mathrm{prose}}$ ($H_{\mathrm{payload}}$, $J_{\mathrm{readout}}$, active only when `routed_to_prose=True`), and aleatoric risk $S_{\mathrm{aleat}}$ (class margin $\Delta g$, curvature $\kappa_{\max}$):
@@ -202,7 +213,7 @@ $$S_{\mathrm{epist}} = \max\!\left(S_{\mathrm{epist}}^{\mathrm{dom}},\; S_{\math
 | **`A`** | `Reflejo` | $S_{\mathrm{epist}} \le \tau_e$, non-ambiguous, `k_steps_used == 0` | Familiar query resolved at `k=0` (direct frozen-base prose, zero CODI steps) |
 | **`B`** | `Razonado` | $S_{\mathrm{epist}} \le \tau_e$, non-ambiguous, `k_steps_used > 0` | In-distribution query resolved after `K`-step CODI latent reflection |
 | **`C`** | `Ambiguo` | $S_{\mathrm{epist}} \le \tau_e$ and ($\Delta g < \tau_\Delta$ or $\kappa_{\max} > 0.8$ or $S_{\mathrm{aleat}} \ge 0.55$) | Aleatoric ambiguity / boundary between known branches (ideal for clarification or `top-2` composition) |
-| **`D`** | `Frontera Epistémica` | $S_{\mathrm{epist}} > \tau_e$ (`tau_e = 0.60` default) | Out-of-distribution (OOD), inter-cluster cavity, or high factual entropy — **Zero-Shot Escalation** |
+| **`D`** | `Frontera Epistémica` | $S_{\mathrm{epist}}^{\mathrm{dom}} > \tau_e^{\mathrm{eff}}$ (Mondrian route/step threshold `tau_e_used`) or ($S_{\mathrm{epist}}^{\mathrm{prose}} > \tau_e$) | Out-of-distribution (OOD), inter-cluster cavity, or high factual entropy — **Zero-Shot Escalation** |
 
 ### Zero-Shot Escalation: Eliminating Supervised `escalate` Cartridges
 
@@ -238,7 +249,9 @@ cal = EpistemicCalibration.fit_from_latents(
     router_table=rt_main,
     Z_k0=Z_k0,
     router_table_k0=rt_k0,
-    val_fraction=0.2,
+    val_fraction=0.25,
+    conformal_alpha=0.05,
+    abtt_k=2,
     seed=42,
 )
 cal.save("./runs/routers/epistemic_cal.npz")
@@ -339,7 +352,8 @@ Returned at the top level (and inside `codi_metrics.epistemic_telemetry`) of:
   "s_epist_prose": 0.0,
   "s_epist": 0.0521,
   "s_aleat": 0.1128,
-  "calibrated": true
+  "calibrated": true,
+  "tau_e_used": 0.1942
 }
 ```
 

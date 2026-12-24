@@ -54,7 +54,8 @@ Un `.toolpack` (`CODITP01`) ya no se limita a emitir llamadas estructuradas `<to
 | Característica | `--pack-mode tool` *(default)* | `--pack-mode knowledge` |
 |---|---|---|
 | **Objetivo** | Selección de funciones y extracción estricta de argumentos XML | Conocimiento factual, manuales técnicos, políticas o prosa especializada |
-| **Ponderación de pérdida** | Multiplica tokens `<function=...>` (`--function-weight`) y `<parameter=...>` (`--param-weight`) + `minority_balance` | Pérdida de lenguaje natural sin sesgo XML (`minority_balance` desactivado) |
+| **Ponderación de pérdida** | Multiplica tokens `<function=...>` (`--function-weight`) y `<parameter=...>` (`--param-weight`) + `minority_balance` | Pérdida de lenguaje natural + **`--fact-token-weight`** agnóstico al dominio (pondera números, códigos, unidades y nombres propios; `minority_balance` desactivado) |
+| **Perfil recomendado** | `toolpack_std` (`L16..L31`, GDN/Attn + `MLP_DOWN`) | **`toolpack_knowledge`** (`L10..L31`, `GDN_OUT`, `ATTN_O`, `MLP_GATE/UP/DOWN` — memoria clave-valor FFN media-alta) |
 | **Sección 4 (Trie JSON)** | Esquema `tools` y `sequences` extraídos del corpus; `has_trie = True` | `"pack_mode": "knowledge"`, `"tools": []`, `"sequences": []`; `has_trie = False` |
 | **Especulación Trie en decode** | Activa (`ToolSpecTrie` propone ráfagas XML sin pérdida) | Desactivada limpiamente (`ToolSpecTrie` devuelve vacío; prosa libre sin restricciones) |
 | **Adaptador de readout** | Opcional (`--readout-adapter`) | **Altamente recomendado** (`--readout-adapter --readout-rank 32`) para factualidad fina |
@@ -91,7 +92,7 @@ Para declarar un cartucho de conocimiento puro dentro de un Tool Tree (compatibl
 
 ### Entrenamiento de un Cartucho de Conocimiento (`codi_train.py`)
 
-El entrenamiento combina `--pack-mode knowledge`, `--readout-adapter` (adaptador residual modular justo antes de `lm_head`) y `--asvd-energy 0.98` (compresión exacta $r \times r$ por SVD ponderada por activaciones):
+El entrenamiento combina `--pack-mode knowledge`, `--profile toolpack_knowledge` (enfocado en memoria clave-valor FFN media-alta en `L10..L31`), `--fact-token-weight 2.5` (ponderación agnóstica al dominio sobre dígitos, códigos, unidades y entidades), `--readout-adapter` (adaptador residual modular justo antes de `lm_head`) y `--asvd-energy 0.995` (compresión exacta $r \times r$ por SVD ponderada por activaciones preservando máxima precisión factual):
 
 ```bash
 python3 tools/train/codi_train.py toolpack \
@@ -103,10 +104,11 @@ python3 tools/train/codi_train.py toolpack \
   --data ./out/split/tech_manual.jsonl \
   --negatives ./out/split/prosa_neg.jsonl \
   --output ./runs/toolpacks/tech_manual.toolpack \
-  --profile toolpack_std \
-  --lora-r 16 --lora-alpha 16 --epochs 4 \
+  --profile toolpack_knowledge \
+  --fact-token-weight 2.5 \
+  --lora-r 16 --lora-alpha 16 --epochs 5 \
   --readout-adapter --readout-rank 32 \
-  --asvd-energy 0.98 \
+  --asvd-energy 0.995 \
   --device cuda:0
 ```
 
@@ -191,6 +193,15 @@ El módulo [`python/codi_runtime/epistemic.py`](../../python/codi_runtime/episte
    - El scheduler muestrea una ventana de hasta 24 tokens de prosa **ignorando bloques `<think>...</think>`, tags de control, puntuación y *stopwords* sintácticas en español e inglés** (`is_payload_token()`), registrando el máximo $H_{\mathrm{payload}}^{(W)}$ y el token más incierto (`h_payload_token`).
    - Cuando está disponible una comparación entre `k=0` y `k=K`, `compute_js_top64_union()` calcula la divergencia de Jensen-Shannon exacta sobre la unión de los `top-64` + cubeta de cola.
 
+6. **Umbrales Conformes Mondrian Puros por Ruta y De-Biasing ABTT Pre-$r_\perp$ en Prosa:**
+   - La prosa abierta tiene mayor varianza latente natural que las llamadas estructuradas a herramientas; compartir un único umbral global `tau_e` infla los falsos positivos sobre prosa en distribución.
+   - `EpistemicCalibration.fit_from_latents(..., conformal_alpha=0.05, abtt_k=0, h_payload_prose_val=...)` implementa **Predicción Conformal Mondrian Pura**: conserva una **única puntuación global de no-conformidad** $S_{\mathrm{epist}}^{\mathrm{dom}}$ (preservando el ranking AUROC/ECE y conviviendo limpiamente con cartuchos de conocimiento y de herramientas) y particiona únicamente los cuantiles conformes de muestra finita por ruta/clase (`tau_e_prose` en prosa, `tau_e_tool = max_c q_{1-\alpha}(S_dom | c)` sobre todas las clases no-prosa) tanto en `k=4` como en `k=0` (`tau_e_tool_k0`, `tau_e_prose_k0`), además de calibrar `tau_h` sobre `h_payload` de prosa ID.
+   - Cuando `abtt_k > 0`, estima las primeras `k` direcciones principales de ruido de la prosa ID centrada (`abtt_prose`, `abtt_prose_k0`), las proyecta fuera y renormaliza a $\mathbb{S}^{D-1}$ *antes* de calcular $r_\perp^{\mathrm{raw}}$ y $d_M^{\mathrm{cls}}$ en consultas ruteadas a prosa (preservando la invarianza ortogonal $O(D)$ del Teorema 1).
+   - El Régimen `D` usa compuertas desacopladas: `(s_epist_dom > tau_e_eff) or (routed_to_prose and s_epist_prose > tau_e)`, informando el umbral efectivo en `telemetry.tau_e_used`.
+
+7. **Validación Determinista de Estado/Esquema en Runtime (`codi_runtime.validate_tool_call_against_state`):**
+   - Cuando el prompt incluye un bloque JSON inicial `State: {...}` / `Estado: {...}` con listas de opciones válidas (`available_*`, `valid_*`, `allowed_*`, `disponibles_*` de strings u objetos `{id, name}`), `validate_tool_call_against_state(prompt, output_text, auto_rewrite=True)` verifica deterministamente los argumentos XML `<tool_call>` contra el estado en `< 0,1 ms` y puede reescribir alucinaciones fuera de estado en `<function=ask_clarification>`.
+
 ### Los 4 Regímenes Cognitivos (`A`, `B`, `C`, `D`)
 
 El detector combina el riesgo epistémico de dominio $S_{\mathrm{epist}}^{\mathrm{dom}}$ (función de $r_\perp^{\mathrm{raw}}$, $d_M^{\mathrm{cls}}$ y $s_{\max}$), el riesgo epistémico en prosa $S_{\mathrm{epist}}^{\mathrm{prose}}$ (función de $H_{\mathrm{payload}}$ y $J_{\mathrm{readout}}$, activo solo cuando `routed_to_prose=True`) y la incertidumbre aleatoria $S_{\mathrm{aleat}}$ (función del margen entre clases $\Delta g$ y la curvatura $\kappa_{\max}$):
@@ -202,7 +213,7 @@ $$S_{\mathrm{epist}} = \max\!\left(S_{\mathrm{epist}}^{\mathrm{dom}},\; S_{\math
 | **`A`** | `Reflejo` | $S_{\mathrm{epist}} \le \tau_e$, no ambiguo y `k_steps_used == 0` | Consulta familiar resuelta en `k=0` (prosa directa sin pasos CODI) |
 | **`B`** | `Razonado` | $S_{\mathrm{epist}} \le \tau_e$, no ambiguo y `k_steps_used > 0` | Consulta dentro de distribución resuelta tras reflexión CODI `K` pasos |
 | **`C`** | `Ambiguo` | $S_{\mathrm{epist}} \le \tau_e$ y ($\Delta g < \tau_\Delta$ o $\kappa_{\max} > 0.8$ o $S_{\mathrm{aleat}} \ge 0.55$) | Incertidumbre aleatoria / frontera entre dos ramas conocidas (ideal para clarificar o composición `top-2`) |
-| **`D`** | `Frontera Epistémica` | $S_{\mathrm{epist}} > \tau_e$ (`tau_e = 0.60` por defecto) | Consulta fuera de distribución (OOD), cavidad inter-cluster o alta entropía factual — **escalamiento Zero-Shot** |
+| **`D`** | `Frontera Epistémica` | $S_{\mathrm{epist}}^{\mathrm{dom}} > \tau_e^{\mathrm{eff}}$ (umbral Mondrian por ruta/paso `tau_e_used`) o ($S_{\mathrm{epist}}^{\mathrm{prose}} > \tau_e$) | Consulta fuera de distribución (OOD), cavidad inter-cluster o alta entropía factual — **escalamiento Zero-Shot** |
 
 ### Escalamiento Zero-Shot: por qué el Régimen `D` reemplaza cartuchos `escalate` supervisados
 
@@ -238,7 +249,9 @@ cal = EpistemicCalibration.fit_from_latents(
     router_table=rt_main,
     Z_k0=Z_k0,
     router_table_k0=rt_k0,
-    val_fraction=0.2,
+    val_fraction=0.25,
+    conformal_alpha=0.05,
+    abtt_k=2,
     seed=42,
 )
 cal.save("./runs/routers/epistemic_cal.npz")
@@ -339,7 +352,8 @@ Presente en el nivel raíz (y dentro de `codi_metrics.epistemic_telemetry`) de:
   "s_epist_prose": 0.0,
   "s_epist": 0.0521,
   "s_aleat": 0.1128,
-  "calibrated": true
+  "calibrated": true,
+  "tau_e_used": 0.1942
 }
 ```
 

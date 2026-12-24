@@ -697,6 +697,40 @@ class TestEpistemicMath(unittest.TestCase):
             self.assertIn("tau_e_used", tel_prose.to_dict())
             self.assertAlmostEqual(tel_prose.to_dict()["tau_e_used"], 0.60, places=4)
 
+    def test_13_u_valley_multi_step_traj_uses_k4_subspace(self) -> None:
+        """When Banach routes at k=0 but U-Valley completes K=4 steps (len(z_traj)>1),
+        evaluate() MUST score z_traj[-1] against the k=4 manifold U_r_raw, never U_r_k0."""
+        rng = np.random.default_rng(101)
+        d = 32
+        classes = ["prose", "audio", "knowledge"]
+        Q = _random_orthogonal(d, seed=99)
+        # k=4 manifold spans cols 0..7; k=0 manifold spans orthogonal cols 8..15
+        Z4, Z0, y = [], [], []
+        for ci in range(len(classes)):
+            base4 = Q[:, ci * 2]
+            base0 = Q[:, 8 + ci * 2]
+            for _ in range(30):
+                Z4.append(base4 + 0.05 * (Q[:, :8] @ rng.standard_normal(8)))
+                Z0.append(base0 + 0.05 * (Q[:, 8:16] @ rng.standard_normal(8)))
+                y.append(ci)
+        Z4_arr = np.asarray(Z4, dtype=np.float32)
+        Z0_arr = np.asarray(Z0, dtype=np.float32)
+        y_arr = np.asarray(y, dtype=np.int64)
+        cal = EpistemicCalibration.fit_from_latents(
+            Z4_arr, y_arr, classes, r=8, Z_k0=Z0_arr, val_fraction=0.25, seed=42
+        )
+        det = EpistemicDetector(cal)
+
+        # Case A: prose halts at k=0 -> len(z_traj)==1 -> uses U_r_k0
+        tel_k0 = det.evaluate([Z0_arr[0]], router_table=None, routed_packs=[], k_steps_used=0)
+        self.assertLess(tel_k0.r_perp_raw, 0.20)
+
+        # Case B: tool/knowledge decides at k=0 (k_steps_used=0) but U-Valley ran K=4 -> len(z_traj)==5 -> MUST use U_r_raw!
+        traj_uvalley = [Z0_arr[30], Z4_arr[30], Z4_arr[30], Z4_arr[30], Z4_arr[30]]
+        tel_uvalley = det.evaluate(traj_uvalley, router_table=None, routed_packs=["audio"], k_steps_used=0)
+        self.assertLess(tel_uvalley.r_perp_raw, 0.20)
+        self.assertNotEqual(tel_uvalley.regime, "D")
+
 
 class TestEpistemicServerE2E(unittest.TestCase):
     @classmethod
