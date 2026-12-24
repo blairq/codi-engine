@@ -422,7 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pb.add_argument("--output", dest="output_dir", default=None, help="Output directory for base .bacodi and base_meta.json.")
     p_pb.add_argument("--model-prefix", default=None, help="Filename prefix for base .bacodi files (default: base).")
     p_pb.add_argument("--profiles", default=None, help="Comma-separated .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).")
-    p_pb.add_argument("--vocab-max", type=int, default=None, help="Broad active vocabulary size (default: 49152).")
+    p_pb.add_argument("--vocab-max", type=int, default=None, help="Broad Latin+Code active vocabulary size (default: 147456; 0 = unpruned).")
     p_pb.add_argument("--codi-steps", type=int, default=None, help="CODI latent steps K (default: 4).")
     p_pb.add_argument("--data", dest="data_path", default=None, help="Optional neutral CODI pre-tuning corpus.")
     p_pb.add_argument("--vocab-corpus", dest="vocab_corpus", default=None, help="Optional corpus JSONL/dir used only to protect active vocabulary tokens (no pre-tuning).")

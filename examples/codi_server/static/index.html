@@ -3,1198 +3,707 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CODI Engine — Consola de Operaciones</title>
+<title>CODI ENGINE — Consola</title>
 <style>
   :root {
-    --bg: #0b0f14;
-    --surface: #121821;
-    --surface-2: #18212d;
-    --border: #253244;
-    --text: #e6edf5;
-    --muted: #8b9bb0;
-    --amber: #f59e0b;
-    --amber-dim: rgba(245, 158, 11, 0.14);
-    --green: #10b981;
-    --green-dim: rgba(16, 185, 129, 0.14);
-    --red: #ef4444;
-    --red-dim: rgba(239, 68, 68, 0.15);
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-    --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    --bg: #0e0f11;
+    --surface: #15171a;
+    --surface-2: #1b1e22;
+    --surface-3: #22262b;
+    --line: #262a30;
+    --line-2: #333840;
+    --text: #e9e7e3;
+    --text-2: #aeaba5;
+    --text-3: #8a8781;
+    --accent: #c8f04b;
+    --accent-ink: #141a05;
+    --accent-soft: rgba(200, 240, 75, 0.12);
+    --accent-line: rgba(200, 240, 75, 0.38);
+    --info: #79b8ff;
+    --info-soft: rgba(121, 184, 255, 0.12);
+    --info-line: rgba(121, 184, 255, 0.36);
+    --warn: #f2b84b;
+    --warn-soft: rgba(242, 184, 75, 0.12);
+    --warn-line: rgba(242, 184, 75, 0.38);
+    --danger: #f2685c;
+    --danger-soft: rgba(242, 104, 92, 0.12);
+    --danger-line: rgba(242, 104, 92, 0.4);
+    --radius: 10px;
+    --radius-sm: 7px;
+    --shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.7), 0 2px 6px -2px rgba(0, 0, 0, 0.5);
+    --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --topbar-h: 52px;
   }
 
   * { box-sizing: border-box; }
-
+  html, body { height: 100%; }
   body {
     margin: 0;
     background: var(--bg);
     color: var(--text);
-    font-family: var(--sans);
-    font-size: 14px;
-    line-height: 1.45;
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
-  }
-
-  /* Top status bar */
-  header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 18px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-  }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-family: var(--mono);
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    font-size: 13px;
-  }
-
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 9px;
-    border-radius: 4px;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 700;
-    background: var(--green-dim);
-    color: var(--green);
-    border: 1px solid rgba(16, 185, 129, 0.35);
-  }
-
-  .status-pill.offline {
-    background: var(--red-dim);
-    color: var(--red);
-    border-color: rgba(239, 68, 68, 0.4);
-  }
-
-  .status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: currentColor;
-  }
-
-  .meta-pills {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .pill {
-    font-family: var(--mono);
-    font-size: 12px;
-    padding: 3px 9px;
-    border-radius: 4px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    color: var(--muted);
-  }
-
-  .pill strong { color: var(--text); }
-  .pill.amber strong { color: var(--amber); }
-
-  .top-controls {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .api-key-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 3px 8px;
-  }
-
-  .api-key-wrap label {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-  }
-
-  .api-key-wrap input {
-    background: transparent;
-    border: none;
-    color: var(--amber);
-    font-family: var(--mono);
-    font-size: 12px;
-    width: 140px;
-    outline: none;
-  }
-
-  a.metrics-link {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--green);
-    text-decoration: none;
-    padding: 4px 10px;
-    border: 1px solid rgba(16, 185, 129, 0.35);
-    border-radius: 4px;
-    background: var(--green-dim);
-  }
-  a.metrics-link:hover { filter: brightness(1.15); }
-
-  /* Main 2-column layout */
-  main {
-    flex: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 340px;
-    gap: 14px;
-    padding: 14px 18px;
-    max-width: 1540px;
-    width: 100%;
-    margin: 0 auto;
-  }
-
-  @media (max-width: 980px) {
-    main { grid-template-columns: 1fr; }
-  }
-
-  .panel {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    display: flex;
-    flex-direction: column;
+    font: 14px/1.5 var(--sans);
+    -webkit-font-smoothing: antialiased;
     overflow: hidden;
   }
+  ::selection { background: rgba(200, 240, 75, 0.28); color: var(--text); }
+  * { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 10px; border: 3px solid var(--bg); }
+  ::-webkit-scrollbar-track { background: transparent; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: 0.5; }
+  textarea, input { caret-color: var(--accent); }
+  a { color: inherit; }
+  .num { font-variant-numeric: tabular-nums; font-family: var(--mono); }
+  .i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  .i-sm { width: 14px; height: 14px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-  .panel-header {
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
+  /* ---------- Top bar ---------- */
+  .topbar {
+    height: var(--topbar-h);
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    background: rgba(255, 255, 255, 0.015);
-  }
-
-  .panel-title {
-    font-family: var(--mono);
-    font-size: 12px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-  }
-
-  /* Quick examples + Burst toolbar */
-  .toolbar {
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .chip-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    align-items: center;
-  }
-
-  button {
-    font-family: var(--sans);
-    cursor: pointer;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    padding: 6px 10px;
-    font-size: 12px;
-    transition: border-color 0.12s, background 0.12s;
-  }
-
-  button:hover:not(:disabled) {
-    border-color: var(--amber);
-    background: #1f2a38;
-  }
-
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-
-  button.burst-btn {
-    font-family: var(--mono);
-    font-weight: 700;
-    color: var(--amber);
-    border-color: rgba(245, 158, 11, 0.45);
-    background: var(--amber-dim);
-  }
-
-  button.primary-btn {
-    font-family: var(--mono);
-    font-weight: 700;
-    background: var(--green);
-    color: #062118;
-    border-color: var(--green);
-    padding: 8px 16px;
-  }
-
-  /* Chat log */
-  .chat-log {
-    flex: 1;
-    min-height: 360px;
-    max-height: 58vh;
-    overflow-y: auto;
-    padding: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .msg {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    max-width: 92%;
-  }
-
-  .msg.user { align-self: flex-end; }
-  .msg.assistant { align-self: flex-start; width: 100%; }
-
-  .msg-bubble {
-    padding: 10px 12px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .msg.user .msg-bubble {
-    background: #1b2838;
-    border-color: #2f4561;
-  }
-
-  .msg-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    font-family: var(--mono);
-    font-size: 11px;
-  }
-
-  .badge {
-    padding: 2px 6px;
-    border-radius: 3px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    color: var(--muted);
-  }
-  .badge strong { color: var(--green); }
-  .badge.amber strong { color: var(--amber); }
-
-  /* Structured tool_call card */
-  .tool-card {
-    background: #0d151e;
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    border-left: 3px solid var(--amber);
-    border-radius: 5px;
-    padding: 9px 11px;
-    font-family: var(--mono);
-    font-size: 12px;
-    margin-top: 4px;
-  }
-
-  .tool-card-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    color: var(--amber);
-    font-weight: 700;
-    margin-bottom: 6px;
-  }
-
-  .tool-params {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .tool-param {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    padding: 3px 7px;
-    border-radius: 3px;
-    color: var(--text);
-  }
-
-  .tool-param span { color: var(--muted); }
-
-  /* Burst comparison table */
-  .burst-box {
-    border-top: 1px solid var(--border);
-    padding: 10px 14px;
-    background: #0f151d;
-    display: none;
-  }
-
-  .burst-box.visible { display: block; }
-
-  .burst-summary {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    font-family: var(--mono);
-    font-size: 12px;
-    margin-bottom: 8px;
-    color: var(--amber);
-  }
-
-  table.burst-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-family: var(--mono);
-    font-size: 11.5px;
-  }
-
-  table.burst-table th, table.burst-table td {
-    text-align: left;
-    padding: 5px 7px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  table.burst-table th {
-    color: var(--muted);
-    font-weight: 600;
-  }
-
-  /* Composer */
-  .composer {
-    border-top: 1px solid var(--border);
-    padding: 10px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+    gap: 16px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--line);
     background: var(--surface);
+    position: relative;
+    z-index: 20;
   }
-
-  .composer-row {
-    display: flex;
-    gap: 8px;
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: 0.02em; font-size: 13.5px; white-space: nowrap; }
+  .brand-mark { width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; }
+  .brand-mark .i { stroke-width: 2.2; }
+  .status {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 3px 10px 3px 8px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line);
   }
-
-  .composer textarea {
-    flex: 1;
-    resize: none;
-    height: 44px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text);
-    padding: 9px 11px;
-    font-family: var(--sans);
-    font-size: 13.5px;
-    outline: none;
+  .status.offline { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-line); }
+  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 0 currentColor; animation: pulse 2.4s var(--ease) infinite; }
+  .status.offline .status-dot { animation: none; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(200, 240, 75, 0.45); } 70% { box-shadow: 0 0 0 7px rgba(200, 240, 75, 0); } 100% { box-shadow: 0 0 0 0 rgba(200, 240, 75, 0); } }
+  .top-stats { display: flex; align-items: center; gap: 18px; min-width: 0; overflow: hidden; }
+  .stat { display: flex; flex-direction: column; line-height: 1.15; min-width: 0; }
+  .stat-k { font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; }
+  .stat-v { font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+  .top-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+  .icon-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 32px; min-width: 32px; padding: 0 9px;
+    border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--text-2);
+    transition: background 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease);
+    text-decoration: none; font-size: 12.5px;
   }
-
-  .composer textarea:focus { border-color: var(--amber); }
-
-  .composer-opts {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 12px;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--muted);
+  .icon-btn:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+  .icon-btn.bordered { border-color: var(--line-2); }
+  .settings { position: relative; }
+  .settings > summary { list-style: none; }
+  .settings > summary::-webkit-details-marker { display: none; }
+  .settings-pop {
+    position: absolute; right: 0; top: 40px; width: 280px; padding: 14px;
+    background: var(--surface-2); border: 1px solid var(--line-2); border-radius: var(--radius);
+    box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 8px; z-index: 40;
   }
-
-  .composer-opts select, .composer-opts input[type="number"] {
-    background: var(--bg);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 3px;
-    padding: 2px 6px;
-    font-family: var(--mono);
-    font-size: 11.5px;
+  .settings-pop label { font-size: 12px; color: var(--text-2); }
+  .field {
+    width: 100%; height: 34px; padding: 0 10px; border-radius: 8px;
+    background: var(--bg); border: 1px solid var(--line-2); outline: none;
+    transition: border-color 160ms var(--ease);
   }
+  .field:focus { border-color: var(--accent-line); }
+  .field::placeholder { color: var(--text-3); }
+  .hint { font-size: 11.5px; color: var(--text-3); }
+  #sideToggle { display: none; }
 
-  /* Side telemetry panel */
-  .metrics-grid {
+  /* ---------- Layout ---------- */
+  .app {
+    height: calc(100vh - var(--topbar-h));
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    padding: 12px;
+    grid-template-columns: minmax(0, 1fr) 372px;
   }
+  .chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+  .chat-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 20px; border-bottom: 1px solid var(--line);
+  }
+  .chat-title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .chat-title .route-now { font-weight: 500; color: var(--text-3); font-size: 12px; }
 
-  .kpi {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    padding: 8px 10px;
-  }
+  .log { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 20px 12px; scroll-behavior: smooth; }
+  .log-inner { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }
 
-  .kpi-label {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    text-transform: uppercase;
-    color: var(--muted);
-    margin-bottom: 3px;
+  /* Empty state */
+  .empty { max-width: 620px; margin: 6vh auto 0; text-align: left; }
+  .empty h1 { font-size: 22px; line-height: 1.25; margin: 0 0 8px; font-weight: 650; letter-spacing: -0.01em; }
+  .empty p { margin: 0 0 18px; color: var(--text-2); max-width: 60ch; }
+  .suggest { display: flex; flex-wrap: wrap; gap: 8px; }
+  .quick-btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 8px 12px; border-radius: 999px; border: 1px solid var(--line-2);
+    background: var(--surface); color: var(--text); font-size: 13px;
+    transition: border-color 160ms var(--ease), background 160ms var(--ease), transform 160ms var(--ease);
   }
+  .quick-btn:hover { border-color: var(--accent-line); background: var(--surface-2); }
+  .quick-btn:active { transform: translateY(1px); }
+  .quick-btn .i { color: var(--text-3); }
 
-  .kpi-value {
-    font-family: var(--mono);
-    font-size: 18px;
-    font-weight: 700;
-    color: var(--text);
+  /* Messages */
+  .msg { display: flex; flex-direction: column; gap: 8px; animation: rise 220ms var(--ease) both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .msg.user { align-items: flex-end; }
+  .msg.user .bubble {
+    max-width: min(640px, 85%); padding: 10px 14px; border-radius: 14px 14px 4px 14px;
+    background: var(--surface-3); border: 1px solid var(--line-2); white-space: pre-wrap; word-break: break-word;
   }
+  .msg-tag { font-size: 11px; color: var(--text-3); display: inline-flex; align-items: center; gap: 6px; }
+  .msg.assistant .body { max-width: 74ch; color: var(--text); word-break: break-word; }
+  .body p { margin: 0 0 10px; }
+  .body p:last-child { margin-bottom: 0; }
+  .body ul, .body ol { margin: 4px 0 10px; padding-left: 22px; }
+  .body li { margin: 3px 0; }
+  .body h3, .body h4 { margin: 14px 0 6px; font-size: 14.5px; }
+  .body strong { color: #fff; font-weight: 650; }
+  .body code { font-family: var(--mono); font-size: 12.5px; padding: 1px 5px; border-radius: 5px; background: var(--surface-3); border: 1px solid var(--line); }
+  .body pre { margin: 8px 0 12px; padding: 12px 14px; border-radius: var(--radius-sm); background: #0a0b0c; border: 1px solid var(--line); overflow-x: auto; }
+  .body pre code { padding: 0; border: 0; background: none; font-size: 12.5px; line-height: 1.55; }
+  .caret { display: inline-block; width: 7px; height: 15px; margin-left: 2px; vertical-align: -2px; background: var(--accent); animation: blink 1s steps(2) infinite; border-radius: 1px; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .typing { display: inline-flex; gap: 4px; padding: 6px 0; }
+  .typing span { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); animation: dots 1.1s var(--ease) infinite; }
+  .typing span:nth-child(2) { animation-delay: 0.15s; }
+  .typing span:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes dots { 0%, 80%, 100% { opacity: 0.25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-3px); } }
+  .err { color: var(--danger); background: var(--danger-soft); border: 1px solid var(--danger-line); padding: 9px 12px; border-radius: var(--radius-sm); font-size: 13px; }
 
-  .kpi-value.green { color: var(--green); }
-  .kpi-value.amber { color: var(--amber); }
+  details.think { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); margin-bottom: 10px; }
+  details.think > summary { cursor: pointer; padding: 7px 11px; font-size: 12px; color: var(--text-2); list-style: none; display: flex; align-items: center; gap: 6px; }
+  details.think > summary::-webkit-details-marker { display: none; }
+  details.think[open] > summary .i { transform: rotate(180deg); }
+  details.think .think-body { padding: 0 12px 10px; color: var(--text-2); font-size: 13px; white-space: pre-wrap; }
 
-  .slots-bar-wrap {
-    padding: 0 12px 10px;
-  }
+  /* Tool call card */
+  .tool-card { border: 1px solid var(--accent-line); border-radius: var(--radius); background: linear-gradient(180deg, rgba(200, 240, 75, 0.06), rgba(200, 240, 75, 0.015)); overflow: hidden; max-width: 560px; }
+  .tool-card.clarify { border-color: var(--warn-line); background: linear-gradient(180deg, rgba(242, 184, 75, 0.07), rgba(242, 184, 75, 0.015)); }
+  .tool-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+  .tool-head .fn { font-family: var(--mono); font-weight: 600; color: var(--accent); }
+  .tool-card.clarify .tool-head .fn { color: var(--warn); }
+  .tool-head .lbl { color: var(--text-3); margin-left: auto; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .tool-params { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; padding: 10px 12px; font-size: 13px; }
+  .tool-params .k { font-family: var(--mono); color: var(--text-3); font-size: 12px; }
+  .tool-params .v { font-family: var(--mono); color: var(--text); font-size: 12.5px; word-break: break-word; }
 
-  .slots-bar-bg {
-    height: 8px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    overflow: hidden;
+  /* Message meta row */
+  .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-3); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+    border-radius: 999px; border: 1px solid var(--line-2); background: var(--surface); color: var(--text-2);
+    font-size: 11.5px; white-space: nowrap;
   }
-
-  .slots-bar-fill {
-    height: 100%;
-    width: 0%;
-    background: linear-gradient(90deg, var(--green), var(--amber));
-    transition: width 0.2s ease;
-  }
-
-  /* Hidden States & CODI telemetry inspector */
-  .hs-block {
-    border-top: 1px solid var(--border);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .hs-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--amber);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-
-  .hs-mini-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 6px;
-  }
-
-  .hs-cell {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 5px 7px;
-    font-family: var(--mono);
-  }
-
-  .hs-cell .lbl { font-size: 10px; color: var(--muted); }
-  .hs-cell .val { font-size: 13px; font-weight: 700; color: var(--text); }
-  .hs-cell .val.ok { color: var(--green); }
-  .hs-cell .val.warn { color: var(--red); }
-
-  .cos-rows {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-family: var(--mono);
-    font-size: 10.5px;
-  }
-
-  .cos-row {
-    display: grid;
-    grid-template-columns: 54px 1fr 42px;
-    align-items: center;
-    gap: 6px;
-    color: var(--muted);
-  }
-
-  .cos-bar-bg {
-    height: 6px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 3px;
-    overflow: hidden;
-  }
-
-  .cos-bar-fill {
-    height: 100%;
-    width: 0%;
-    background: var(--amber);
-    transition: width 0.2s ease;
-  }
-
-  .spark-wrap {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 6px;
-  }
-
-  .spark-legend {
-    display: flex;
-    justify-content: space-between;
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    margin-bottom: 4px;
-  }
-
-  /* Tool Tree Hot-Plug panel */
-  .tt-block {
-    border-top: 1px solid var(--border);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .tt-form {
-    display: flex;
-    gap: 6px;
-  }
-
-  .tt-form input {
-    flex: 1;
-    min-width: 0;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text);
-    padding: 5px 8px;
-    font-family: var(--mono);
-    font-size: 11px;
-    outline: none;
-  }
-
-  .tt-form input:focus { border-color: var(--amber); }
-
-  .tt-status {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    color: var(--muted);
-    min-height: 14px;
-  }
-
-  .tt-list {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    max-height: 300px;
-    overflow-y: auto;
-  }
-
-  .tt-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 5px 8px;
-    font-family: var(--mono);
-    font-size: 11px;
-  }
-
-  .tt-item-info {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .tt-branch {
-    color: var(--amber);
-    font-weight: 700;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .tt-meta {
-    color: var(--muted);
-    font-size: 10px;
-  }
-
-  .tt-del-btn {
-    padding: 2px 7px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--red);
-    border-color: rgba(239, 68, 68, 0.35);
-    background: var(--red-dim);
-  }
-
-  /* Interactive Layer Sample Prompts Bar */
-  .layer-prompts-panel {
-    border-top: 1px solid var(--border);
-    padding: 9px 14px;
-    background: #0e141c;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .lp-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
-  }
-
-  .lp-empty {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-  }
-
-  .lp-group {
-    background: var(--surface);
-    border: 1px solid rgba(16, 185, 129, 0.35);
-    border-radius: 5px;
-    padding: 7px 9px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .lp-group.is-off {
-    border-color: rgba(245, 158, 11, 0.45);
-    border-style: dashed;
-    background: rgba(245, 158, 11, 0.04);
-  }
-
-  .lp-group-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .lp-group-title {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--text);
-  }
-
-  .lp-badge-on {
-    padding: 2px 8px;
-    border-radius: 3px;
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 700;
-    background: var(--green-dim);
-    color: var(--green);
-    border: 1px solid rgba(16, 185, 129, 0.45);
-    cursor: pointer;
-    transition: filter 0.12s, transform 0.08s;
-  }
-
-  .lp-badge-on:hover:not(:disabled) {
-    filter: brightness(1.25);
-    border-color: var(--green);
-  }
-
-  .lp-badge-off {
-    padding: 2px 8px;
-    border-radius: 3px;
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 700;
-    background: var(--amber-dim);
-    color: var(--amber);
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    cursor: pointer;
-    transition: filter 0.12s, transform 0.08s;
-  }
-
-  .lp-badge-off:hover:not(:disabled) {
-    filter: brightness(1.25);
-    border-color: var(--amber);
-  }
-
-  .lp-hint {
-    font-family: var(--sans);
-    font-weight: 400;
-    font-size: 11px;
-    color: var(--amber);
-  }
-
-  .lp-dismiss-btn {
-    padding: 1px 6px;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-    background: transparent;
-    border-color: transparent;
-  }
-
-  .lp-dismiss-btn:hover {
-    color: var(--text);
-    border-color: var(--border);
-  }
-
-  .lp-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .lp-chip {
-    display: inline-flex;
-    align-items: stretch;
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    background: var(--surface-2);
-    overflow: hidden;
-    max-width: 100%;
-  }
-
-  .lp-chip-send {
-    border: none;
-    border-radius: 0;
-    background: transparent;
-    padding: 4px 8px;
-    font-size: 11.5px;
-    text-align: left;
-    color: var(--text);
-  }
-
-  .lp-chip-send:hover:not(:disabled) {
-    background: #1f2a38;
-  }
-
-  .lp-chip-tool {
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    margin-left: 5px;
-  }
-
-  .lp-chip-cmp {
-    border: none;
-    border-left: 1px solid var(--border);
-    border-radius: 0;
-    background: rgba(245, 158, 11, 0.08);
-    color: var(--amber);
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 700;
-    padding: 4px 7px;
-    white-space: nowrap;
-  }
-
-  .lp-chip-cmp:hover:not(:disabled) {
-    background: var(--amber-dim);
-  }
-
-  /* Side-by-side ON vs OFF comparison card */
-  .ab-compare-card {
-    background: #0d141d;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .ab-compare-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    font-weight: 700;
-  }
-
-  .ab-compare-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-
-  @media (max-width: 720px) {
-    .ab-compare-grid { grid-template-columns: 1fr; }
-  }
-
-  .ab-col {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    padding: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .ab-col.col-on { border-color: rgba(16, 185, 129, 0.45); }
-  .ab-col.col-off { border-color: rgba(245, 158, 11, 0.45); }
-
-  .ab-col-title {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 700;
-  }
-
-  .ab-verdict {
-    font-family: var(--mono);
-    font-size: 11px;
-    padding: 5px 8px;
-    border-radius: 4px;
-  }
-
-  .ab-verdict.ok {
-    background: var(--green-dim);
-    color: var(--green);
-    border: 1px solid rgba(16, 185, 129, 0.35);
-  }
-
-  .ab-verdict.warn {
-    background: var(--amber-dim);
-    color: var(--amber);
-    border: 1px solid rgba(245, 158, 11, 0.35);
-  }
-
-  /* Epistemic telemetry pill & feedback buttons */
-  .ep-wrap {
-    margin-top: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .ep-bar {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    font-family: var(--mono);
-    font-size: 10.5px;
-  }
-  .ep-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 8px;
-    border-radius: 999px;
-    cursor: pointer;
-    user-select: none;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-    font-family: var(--mono);
-    font-size: 10.5px;
-  }
-  .ep-pill.reg-A { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.14); color: #34d399; }
-  .ep-pill.reg-B { border-color: rgba(59, 130, 246, 0.55); background: rgba(59, 130, 246, 0.14); color: #60a5fa; }
-  .ep-pill.reg-C { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.14); color: #fbbf24; }
-  .ep-pill.reg-D { border-color: rgba(239, 68, 68, 0.65); background: rgba(239, 68, 68, 0.16); color: #f87171; font-weight: 700; }
-  .ep-fb-btn {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: 10px;
-    padding: 2px 7px;
-    border-radius: 4px;
-    cursor: pointer;
-  }
-  .ep-fb-btn:hover { color: var(--text); border-color: var(--text); }
-  .ep-fb-btn.sent-ok { border-color: rgba(16, 185, 129, 0.6); color: #34d399; }
-  .ep-fb-btn.sent-bad { border-color: rgba(239, 68, 68, 0.6); color: #f87171; }
-  .ep-details {
-    display: none;
-    background: #0b1119;
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    padding: 6px 8px;
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    line-height: 1.5;
-  }
+  .chip strong { color: var(--text); font-weight: 600; }
+  .chip.route-tool { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); }
+  .chip.route-tool strong { color: var(--accent); }
+  .chip.route-know { border-color: var(--info-line); background: var(--info-soft); color: var(--info); }
+  .chip.route-know strong { color: var(--info); }
+  .chip.reg { cursor: pointer; }
+  .chip.reg-A { border-color: var(--accent-line); color: var(--accent); }
+  .chip.reg-B { border-color: var(--info-line); color: var(--info); }
+  .chip.reg-C { border-color: var(--warn-line); color: var(--warn); }
+  .chip.reg-D { border-color: var(--danger-line); color: var(--danger); background: var(--danger-soft); }
+  .fb-btn { height: 22px; width: 24px; display: inline-grid; place-items: center; border-radius: 6px; border: 1px solid var(--line-2); background: var(--surface); color: var(--text-3); transition: all 160ms var(--ease); }
+  .fb-btn:hover { color: var(--text); border-color: var(--text-3); }
+  .fb-btn.sent-ok { color: var(--accent); border-color: var(--accent-line); }
+  .fb-btn.sent-bad { color: var(--danger); border-color: var(--danger-line); }
+  .ep-details { display: none; width: 100%; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--line); font-family: var(--mono); font-size: 11px; line-height: 1.6; color: var(--text-2); word-break: break-word; }
   .ep-details.open { display: block; }
 
-  details.raw-prom {
-    border-top: 1px solid var(--border);
-    padding: 10px 12px;
-    font-family: var(--mono);
-    font-size: 11px;
-  }
+  /* ON vs OFF compare */
+  .ab-card { border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+  .ab-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 600; }
+  .ab-head span.sub { margin-left: auto; color: var(--text-3); font-weight: 400; font-size: 12px; }
+  .ab-grid { display: grid; grid-template-columns: 1fr 1fr; }
+  .ab-col { padding: 12px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .ab-col + .ab-col { border-left: 1px solid var(--line); }
+  .ab-col-title { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600; }
+  .ab-col.on .ab-col-title .t { color: var(--accent); }
+  .ab-col.off .ab-col-title .t { color: var(--warn); }
+  .ab-col .body { font-size: 13px; max-width: none; }
+  .ab-verdict { padding: 9px 12px; font-size: 12.5px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+  .ab-verdict.ok { color: var(--accent); background: var(--accent-soft); }
+  .ab-verdict.warn { color: var(--warn); background: var(--warn-soft); }
 
-  details.raw-prom summary {
-    cursor: pointer;
-    color: var(--muted);
-    user-select: none;
+  /* ---------- Layer prompts tray ---------- */
+  .layer-prompts-panel { border-top: 1px solid var(--line); background: var(--surface); }
+  .lp-header {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    padding: 9px 20px; background: none; border: 0; text-align: left;
   }
+  .lp-header:hover { background: var(--surface-2); }
+  .lp-header .ttl { font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .lp-header .meta-txt { font-size: 12px; color: var(--text-3); }
+  .lp-header .chev { margin-left: auto; color: var(--text-3); transition: transform 220ms var(--ease); }
+  .layer-prompts-panel.collapsed .lp-header .chev { transform: rotate(-90deg); }
+  .lp-body-wrap { display: grid; grid-template-rows: 1fr; transition: grid-template-rows 260ms var(--ease); }
+  .layer-prompts-panel.collapsed .lp-body-wrap { grid-template-rows: 0fr; }
+  .lp-body-wrap > div { overflow: hidden; }
+  #layerPromptsBody { max-height: 34vh; overflow-y: auto; padding: 0 20px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .lp-empty { color: var(--text-3); font-size: 12.5px; padding: 2px 0 4px; }
+  .lp-group { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); transition: border-color 200ms var(--ease), opacity 200ms var(--ease); }
+  .lp-group.is-off { border-style: dashed; }
+  .lp-group-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 4px; }
+  .lp-collapse { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; background: none; border: 0; padding: 4px 6px; border-radius: 6px; text-align: left; }
+  .lp-collapse:hover { background: var(--surface-2); }
+  .lp-collapse .chev { color: var(--text-3); transition: transform 200ms var(--ease); }
+  .lp-group:not(.open) .lp-collapse .chev { transform: rotate(-90deg); }
+  .lp-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lp-count { font-size: 11.5px; color: var(--text-3); white-space: nowrap; }
+  .kind { display: inline-flex; align-items: center; gap: 4px; height: 19px; padding: 0 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em; white-space: nowrap; }
+  .kind.tool { color: var(--accent); background: var(--accent-soft); }
+  .kind.know { color: var(--info); background: var(--info-soft); }
+  .lp-toggle-btn {
+    height: 24px; padding: 0 10px; border-radius: 999px; font-size: 11.5px; font-weight: 650; letter-spacing: 0.02em;
+    border: 1px solid; white-space: nowrap; transition: all 180ms var(--ease);
+  }
+  .lp-badge-on { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+  .lp-badge-on:hover { filter: brightness(1.08); }
+  .lp-badge-off { color: var(--warn); background: var(--warn-soft); border-color: var(--warn-line); }
+  .lp-badge-off:hover { background: rgba(242, 184, 75, 0.2); }
+  .lp-dismiss-btn { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; background: none; border: 0; color: var(--text-3); }
+  .lp-dismiss-btn:hover { background: var(--surface-3); color: var(--text); }
+  .lp-hint { font-size: 11.5px; color: var(--warn); padding: 0 12px 6px 34px; }
+  .lp-chips { display: none; flex-direction: column; gap: 4px; padding: 0 8px 8px 34px; }
+  .lp-group.open .lp-chips { display: flex; }
+  .lp-chip { display: flex; align-items: stretch; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--surface); transition: border-color 160ms var(--ease); }
+  .lp-chip:hover { border-color: var(--line-2); }
+  .lp-chip-send { flex: 1; min-width: 0; text-align: left; background: none; border: 0; padding: 7px 10px; font-size: 13px; display: flex; align-items: center; gap: 8px; }
+  .lp-chip-send:hover:not(:disabled) { background: var(--surface-2); }
+  .lp-chip-send .q { flex: 1; min-width: 0; }
+  .lp-chip-tool { font-family: var(--mono); font-size: 11px; color: var(--text-3); white-space: nowrap; }
+  .lp-chip-state { font-size: 10.5px; color: var(--info); white-space: nowrap; }
+  .lp-chip-cmp { display: inline-flex; align-items: center; gap: 5px; border: 0; border-left: 1px solid var(--line); background: none; color: var(--text-2); font-size: 11.5px; padding: 0 10px; white-space: nowrap; }
+  .lp-chip-cmp:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
 
-  details.raw-prom pre {
-    margin: 8px 0 0;
-    max-height: 260px;
-    overflow: auto;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    padding: 8px;
-    border-radius: 4px;
-    color: #9dd4b8;
-    font-size: 10.5px;
+  /* ---------- Composer (always visible) ---------- */
+  .composer { padding: 10px 20px 14px; border-top: 1px solid var(--line); background: var(--bg); }
+  .composer-box {
+    max-width: 860px; margin: 0 auto; border: 1px solid var(--line-2); border-radius: 14px; background: var(--surface);
+    transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
+  }
+  .composer-box:focus-within { border-color: var(--accent-line); box-shadow: 0 0 0 3px rgba(200, 240, 75, 0.08); }
+  #promptInput {
+    width: 100%; min-height: 48px; max-height: 200px; resize: none; display: block;
+    padding: 13px 14px 6px; background: transparent; border: 0; outline: none; line-height: 1.5;
+  }
+  #promptInput::placeholder { color: var(--text-3); }
+  .composer-bar { display: flex; align-items: center; gap: 6px; padding: 6px 8px 8px; flex-wrap: wrap; }
+  .tog { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line-2); font-size: 12px; color: var(--text-2); cursor: pointer; user-select: none; transition: all 160ms var(--ease); }
+  .tog input { position: absolute; opacity: 0; pointer-events: none; }
+  .tog:hover { color: var(--text); border-color: var(--text-3); }
+  .tog:has(input:checked) { color: var(--text); background: var(--surface-3); border-color: var(--line-2); }
+  .tog .dot { width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--text-3); transition: all 160ms var(--ease); }
+  .tog:has(input:checked) .dot { background: var(--accent); border-color: var(--accent); }
+  .tog:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .opts { position: relative; }
+  .opts > summary { list-style: none; }
+  .opts > summary::-webkit-details-marker { display: none; }
+  .opts-pop {
+    position: absolute; bottom: 38px; left: 0; width: 320px; padding: 14px; z-index: 30;
+    background: var(--surface-2); border: 1px solid var(--line-2); border-radius: var(--radius); box-shadow: var(--shadow);
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; font-size: 12px; color: var(--text-2);
+  }
+  .opts-pop label.col { display: flex; flex-direction: column; gap: 4px; }
+  .opts-pop .row { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; }
+  .opts-pop select, .opts-pop input[type=number] { height: 30px; padding: 0 8px; border-radius: 7px; background: var(--bg); border: 1px solid var(--line-2); }
+  #sysPromptWrap { grid-column: 1 / -1; }
+  #sysPromptInput { width: 100%; min-height: 64px; padding: 8px 10px; border-radius: 7px; background: var(--bg); border: 1px solid var(--line-2); resize: vertical; font-size: 12.5px; }
+  .spacer { flex: 1; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px; border-radius: 9px;
+    border: 1px solid var(--line-2); background: var(--surface-2); color: var(--text); font-size: 12.5px; font-weight: 550;
+    transition: background 160ms var(--ease), border-color 160ms var(--ease), transform 120ms var(--ease);
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-3); border-color: var(--text-3); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .btn.primary:hover:not(:disabled) { background: #d6f76a; border-color: #d6f76a; }
+  .btn.sm { height: 28px; padding: 0 10px; font-size: 12px; }
+  .kbd { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+
+  /* ---------- Sidebar ---------- */
+  .side { border-left: 1px solid var(--line); background: var(--surface); overflow-y: auto; min-height: 0; }
+  .sec { border-bottom: 1px solid var(--line); }
+  .sec-head, .sec > summary {
+    display: flex; align-items: center; gap: 8px; padding: 12px 16px;
+    font-size: 12px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2);
+  }
+  details.sec > summary { cursor: pointer; list-style: none; user-select: none; }
+  details.sec > summary::-webkit-details-marker { display: none; }
+  details.sec > summary:hover { color: var(--text); background: var(--surface-2); }
+  details.sec > summary .chev { margin-left: auto; color: var(--text-3); transition: transform 200ms var(--ease); }
+  details.sec:not([open]) > summary .chev { transform: rotate(-90deg); }
+  .sec-head .aside-r, .sec > summary .aside-r { margin-left: auto; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--text-3); font-size: 12px; }
+  details.sec > summary .aside-r { margin-left: auto; margin-right: 6px; }
+  .sec-body { padding: 0 16px 14px; }
+
+  /* Layer rack */
+  .rack { display: flex; flex-direction: column; gap: 6px; }
+  .rack-group { font-size: 11.5px; color: var(--text-3); display: flex; align-items: center; gap: 8px; padding: 8px 2px 2px; }
+  .rack-group .line { flex: 1; height: 1px; background: var(--line); }
+  .layer {
+    display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px;
+    padding: 9px 10px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--bg);
+    transition: border-color 220ms var(--ease), background 220ms var(--ease);
+  }
+  .layer.on { border-color: var(--accent-line); background: linear-gradient(90deg, rgba(200, 240, 75, 0.07), rgba(200, 240, 75, 0) 70%), var(--bg); }
+  .layer.on.know { border-color: var(--info-line); background: linear-gradient(90deg, rgba(121, 184, 255, 0.08), rgba(121, 184, 255, 0) 70%), var(--bg); }
+  .layer.nested { margin-left: 14px; }
+  .layer-info { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .layer-name { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; }
+  .layer-name span.n { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .layer-meta { font-size: 11.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .layer.on .layer-meta { color: var(--text-2); }
+  .switch { position: relative; width: 34px; height: 20px; flex-shrink: 0; }
+  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
+  .switch .track { position: absolute; inset: 0; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--line-2); transition: background 200ms var(--ease), border-color 200ms var(--ease); }
+  .switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--text-3); transition: transform 240ms var(--ease), background 200ms var(--ease); }
+  .switch input:checked + .track { background: var(--accent); border-color: var(--accent); }
+  .switch input:checked + .track::after { transform: translateX(14px); background: var(--accent-ink); }
+  .switch.info input:checked + .track { background: var(--info); border-color: var(--info); }
+  .switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .switch input:disabled + .track { opacity: 0.5; }
+  .switch input:indeterminate + .track::after { transform: translateX(7px); }
+  .layer-ask { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 8px; border: 1px solid transparent; background: none; color: var(--text-3); }
+  .layer-ask:hover { color: var(--text); background: var(--surface-3); }
+  .tools-list { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .tool-pill { font-family: var(--mono); font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2); }
+  button.tool-pill:hover { color: var(--text); border-color: var(--line-2); }
+  .switch-row { display: flex; align-items: center; gap: 10px; padding: 9px 10px; margin-top: 8px; border-radius: var(--radius); border: 1px solid var(--line); font-size: 12.5px; }
+  .switch-row .t { flex: 1; }
+  .switch-row .t small { display: block; color: var(--text-3); font-size: 11.5px; }
+  .tt-status { min-height: 18px; margin-top: 8px; font-size: 12px; color: var(--text-3); transition: color 200ms var(--ease); }
+  details.load { margin-top: 8px; }
+  details.load > summary { list-style: none; cursor: pointer; font-size: 12px; color: var(--text-2); display: inline-flex; align-items: center; gap: 6px; padding: 4px 2px; }
+  details.load > summary::-webkit-details-marker { display: none; }
+  details.load > summary:hover { color: var(--text); }
+  .tt-form { display: flex; gap: 6px; margin-top: 6px; }
+
+  /* KPIs */
+  .kpis { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .kpi { padding: 9px 11px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); min-width: 0; }
+  .kpi:nth-child(2n) { border-right: 0; }
+  .kpi:nth-last-child(-n + 2) { border-bottom: 0; }
+  .kpi-label { font-size: 11px; color: var(--text-3); }
+  .kpi-value { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi-value.accent { color: var(--accent); }
+  .slots { margin-top: 12px; }
+  .slots-top { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-3); margin-bottom: 5px; }
+  .slots-bar-bg { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+  .slots-bar-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; transition: width 300ms var(--ease); }
+  .hs-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .hs-cell { padding: 7px 9px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+  .hs-cell .lbl { font-size: 11px; color: var(--text-3); }
+  .hs-cell .val { font-size: 13.5px; font-weight: 600; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .spark { margin-top: 10px; padding: 8px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+  .spark-legend { display: flex; gap: 12px; font-size: 11px; color: var(--text-3); margin-bottom: 4px; }
+  .spark-legend i { display: inline-block; width: 10px; height: 2px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  #abCompareList { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+  .ab-run { padding: 7px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); font-size: 12px; }
+  .ab-run.latest { border-color: var(--line-2); }
+  .ab-run .r1 { display: flex; justify-content: space-between; gap: 8px; }
+  .ab-run .r2 { display: flex; justify-content: space-between; gap: 8px; color: var(--text-3); font-size: 11px; margin-top: 2px; }
+  .ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .delta-good { color: var(--accent); }
+  .delta-bad { color: var(--danger); }
+  .burst-btns { display: flex; gap: 6px; margin-bottom: 10px; }
+  .burst-box { display: none; }
+  .burst-box.visible { display: block; }
+  .burst-summary { font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
+  .burst-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .burst-table th { text-align: left; color: var(--text-3); font-weight: 500; padding: 4px 4px; border-bottom: 1px solid var(--line); }
+  .burst-table td { padding: 4px 4px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .burst-table td.p { max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+  #rawPromPre { margin: 0; max-height: 280px; overflow: auto; padding: 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--text-2); }
+  .muted { color: var(--text-3); }
+
+  /* ---------- Responsive ---------- */
+  @media (max-width: 1120px) {
+    .app { grid-template-columns: minmax(0, 1fr); }
+    .side {
+      position: fixed; top: var(--topbar-h); right: 0; bottom: 0; width: min(380px, 92vw); z-index: 25;
+      transform: translateX(102%); transition: transform 280ms var(--ease); box-shadow: var(--shadow);
+    }
+    body.side-open .side { transform: none; }
+    #sideToggle { display: inline-flex; }
+    .top-stats .stat.hide-md { display: none; }
+  }
+  @media (max-width: 720px) {
+    .top-stats { display: none; }
+    .ab-grid { grid-template-columns: 1fr; }
+    .ab-col + .ab-col { border-left: 0; border-top: 1px solid var(--line); }
+    .log { padding: 16px 12px 8px; }
+    .composer { padding: 8px 10px 10px; }
+    .lp-header, #layerPromptsBody { padding-left: 12px; padding-right: 12px; }
+    .chat-head { padding: 8px 12px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
   }
 </style>
 </head>
 <body>
-<header>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></symbol>
+  <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 3v18"/><path d="M6 7h12"/><path d="M6 7 3 13a3 3 0 0 0 6 0z"/><path d="m18 7-3 6a3 3 0 0 0 6 0z"/><path d="M8 21h8"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.3-9.3M17 6l3 3M14 9l2 2"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5V21h16"/></symbol>
+  <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.5-.5-.5-2.5z"/></symbol>
+  <symbol id="i-msg" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9z"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3"/><path d="M18 3v4h-4"/><path d="M20 12a8 8 0 0 1-14 5.3"/><path d="M6 21v-4h4"/></symbol>
+</svg>
+
+<header class="topbar">
   <div class="brand">
-    <span>CODI ENGINE // OPS</span>
-    <span id="statusPill" class="status-pill"><span class="status-dot"></span><span id="statusText">CONECTANDO</span></span>
+    <span class="brand-mark"><svg class="i"><use href="#i-loop"/></svg></span>
+    <span>CODI ENGINE</span>
   </div>
-
-  <div class="meta-pills">
-    <span class="pill">BACKEND <strong id="hdrBackend">—</strong></span>
-    <span class="pill">MODELO <strong id="hdrModel">—</strong></span>
-    <span class="pill amber">SLOTS <strong id="hdrSlots">0/0</strong></span>
+  <span id="statusPill" class="status"><span class="status-dot"></span><span id="statusText">Conectando</span></span>
+  <div class="top-stats">
+    <div class="stat"><span class="stat-k">Backend</span><span class="stat-v" id="hdrBackend">—</span></div>
+    <div class="stat"><span class="stat-k">Modelo</span><span class="stat-v" id="hdrModel">—</span></div>
+    <div class="stat hide-md"><span class="stat-k">Slots</span><span class="stat-v num" id="hdrSlots">0/0</span></div>
+    <div class="stat hide-md"><span class="stat-k">Throughput</span><span class="stat-v num" id="hdrTps">0 t/s</span></div>
   </div>
-
-  <div class="top-controls">
-    <div class="api-key-wrap">
-      <label for="apiKeyInput">API KEY</label>
-      <input id="apiKeyInput" type="password" value="codi-dev-key" autocomplete="off" />
-    </div>
-    <a class="metrics-link" href="/metrics" target="_blank">/metrics</a>
+  <div class="top-actions">
+    <details class="settings" id="settingsDetails">
+      <summary class="icon-btn" title="Clave de API"><svg class="i"><use href="#i-key"/></svg><span class="sr-only">Clave de API</span></summary>
+      <div class="settings-pop">
+        <label for="apiKeyInput">Clave de API</label>
+        <input id="apiKeyInput" class="field" type="password" value="codi-dev-key" autocomplete="off" spellcheck="false" />
+        <span class="hint">Se envía como Bearer y X-API-Key. Se guarda solo en este navegador.</span>
+      </div>
+    </details>
+    <a class="icon-btn" href="/metrics" target="_blank" rel="noopener" title="Métricas Prometheus"><svg class="i"><use href="#i-activity"/></svg><span>/metrics</span></a>
+    <button id="sideToggle" class="icon-btn bordered" type="button" title="Mostrar panel de capas y telemetría"><svg class="i"><use href="#i-panel"/></svg></button>
   </div>
 </header>
 
-<main>
-  <!-- Left: Chat & Burst -->
-  <section class="panel">
-    <div class="panel-header">
-      <span class="panel-title">Consola Interactiva &amp; Continuous Batching</span>
-      <button id="clearBtn" type="button">Limpiar</button>
+<div class="app">
+  <main class="chat">
+    <div class="chat-head">
+      <div class="chat-title"><svg class="i"><use href="#i-msg"/></svg>Consola <span class="route-now" id="activeLayersLbl"></span></div>
+      <button id="clearBtn" class="icon-btn" type="button" title="Borrar conversación"><svg class="i"><use href="#i-trash"/></svg><span>Limpiar</span></button>
     </div>
 
-    <div class="toolbar">
-      <div class="chip-row">
-        <button type="button" class="quick-btn" data-prompt="Explain in one sentence how CODI latent reasoning works.">Charla general (prosa)</button>
-        <button type="button" class="quick-btn" data-prompt="What actions or tools are currently active?">Consultar capacidades</button>
-        <button type="button" class="quick-btn" data-prompt="Summarize the current system status briefly.">Estado general</button>
-      </div>
-      <div class="chip-row">
-        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
-          <input id="useStateCheck" type="checkbox" checked /> Incluir estado de muestra
-        </label>
-        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
-          <input id="keepContextCheck" type="checkbox" /> Mantener contexto
-        </label>
-        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
-          <input id="useSysPromptCheck" type="checkbox" /> System prompt demo
-        </label>
-        <button id="burst4Btn" type="button" class="burst-btn">Ráfaga ×4</button>
-        <button id="burst8Btn" type="button" class="burst-btn">Ráfaga ×8</button>
-      </div>
-      <div id="sysPromptWrap" style="display:none;width:100%;margin-top:6px">
-        <textarea id="sysPromptInput" rows="2" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:6px 8px;font-family:var(--mono);font-size:11.5px;resize:vertical">Contexto de prueba: estamos probando en vivo el motor codi-engine con capas hot-plug (.toolpack). Usá las herramientas activas cuando corresponda y respondé en texto claro cuando no haya ninguna capa aplicable.</textarea>
-      </div>
+    <div id="chatLog" class="log" aria-live="polite">
+      <div class="log-inner" id="logInner"></div>
     </div>
 
-    <div id="chatLog" class="chat-log"></div>
-
-    <div id="burstBox" class="burst-box">
-      <div id="burstSummary" class="burst-summary"></div>
-      <table class="burst-table">
-        <thead>
-          <tr><th>#</th><th>Prompt</th><th>TTFT</th><th>Total</th><th>tok/s</th><th>Modo</th><th>Estado</th></tr>
-        </thead>
-        <tbody id="burstTbody"></tbody>
-      </table>
-    </div>
-
-    <div id="layerPromptsPanel" class="layer-prompts-panel">
-      <div class="lp-header">
-        <span>Preguntas típicas de capas</span>
-        <span id="lpSummaryMeta" style="font-weight:400;text-transform:none;">Activá una capa en Tool Tree para ver sus preguntas</span>
-      </div>
-      <div id="layerPromptsBody" class="lp-empty">Sin capas activadas aún. Al activar una capa sus preguntas quedan fijadas aquí para probarlas con ON y luego con OFF.</div>
-    </div>
+    <section id="layerPromptsPanel" class="layer-prompts-panel">
+      <button type="button" class="lp-header" id="lpToggle" aria-expanded="true" aria-controls="layerPromptsBody">
+        <span class="ttl"><svg class="i"><use href="#i-list"/></svg>Preguntas típicas de capas</span>
+        <span id="lpSummaryMeta" class="meta-txt">Activá una capa para ver sus preguntas</span>
+        <svg class="i chev"><use href="#i-chev"/></svg>
+      </button>
+      <div class="lp-body-wrap"><div>
+        <div id="layerPromptsBody"><div class="lp-empty">Sin capas activadas aún. Al activar una capa sus preguntas quedan fijadas acá para probarlas con ON y después con OFF.</div></div>
+      </div></div>
+    </section>
 
     <div class="composer">
-      <div class="composer-row">
-        <textarea id="promptInput" placeholder="Escribí una consulta o hacé clic en una pregunta típica de capa (Enter para enviar)..."></textarea>
-        <button id="compareComposerBtn" type="button" class="burst-btn" title="Comparar este prompt con la última capa activa ON vs OFF">⚖️ Probar ON vs OFF</button>
-        <button id="sendBtn" type="button" class="primary-btn">ENVIAR</button>
-      </div>
-      <div class="composer-opts">
-        <label>Prioridad:
-          <select id="prioritySel">
-            <option value="1">Normal (P1)</option>
-            <option value="0">Crítica (P0)</option>
-          </select>
-        </label>
-        <label>max_tokens:
-          <input id="maxTokensInput" type="number" value="96" min="8" max="512" style="width:64px" />
-        </label>
-        <label><input id="streamCheck" type="checkbox" checked /> SSE Streaming</label>
-        <label><input id="telemetryCheck" type="checkbox" checked /> Inspector Hidden States</label>
-      </div>
-    </div>
-  </section>
-
-  <!-- Right: Tool Tree (Top) + Prometheus Telemetry -->
-  <aside class="panel">
-    <div class="tt-block" id="toolTreePanel" style="border-top:none;" title="Hot-Plug Tool Tree API (/v1/toolpacks)">
-      <div class="hs-head">
-        <span>Tool Tree (Hot-Plug)</span>
-        <span style="color:var(--muted)">Packs: <strong id="ttPacksCount" style="color:var(--green)">0</strong> · Multi: <strong id="ttMultiCount" style="color:var(--amber)">0</strong></span>
-      </div>
-      <div class="tt-form">
-        <input id="toolpackPathInput" type="text" placeholder="/ruta/rama.toolpack" autocomplete="off" />
-        <button id="loadToolpackBtn" type="button" class="burst-btn">+ Cargar</button>
-      </div>
-      <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;margin-top:4px;border-radius:5px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28);cursor:pointer;font-size:12px;">
-        <input id="disableProseChk" type="checkbox" style="width:15px;height:15px;accent-color:var(--amber);cursor:pointer;flex-shrink:0;" />
-        <span><strong>Solo tools (bloquear prosa)</strong> <span style="color:var(--muted)">· enmascara clase 0</span></span>
-      </label>
-      <div id="ttStatusMsg" class="tt-status"></div>
-      <div id="toolpackList" class="tt-list">
-        <div class="tt-meta">Sin .toolpack cargados (modo base / prosa)</div>
-      </div>
-    </div>
-
-    <div class="panel-header" style="border-top:1px solid var(--border);">
-      <span class="panel-title">Telemetría Prometheus (1s)</span>
-      <span id="uptimeLbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">0s</span>
-    </div>
-
-    <div class="metrics-grid">
-      <div class="kpi"><div class="kpi-label">Running / Waiting</div><div id="kpiRunWait" class="kpi-value green">0 / 0</div></div>
-      <div class="kpi"><div class="kpi-label">Batch Actual</div><div id="kpiBatch" class="kpi-value amber">0</div></div>
-      <div class="kpi"><div class="kpi-label">Throughput</div><div id="kpiTps" class="kpi-value green">0.0 t/s</div></div>
-      <div class="kpi"><div class="kpi-label">TTFT p50</div><div id="kpiTtft" class="kpi-value">0 ms</div></div>
-      <div class="kpi"><div class="kpi-label">Tokens Gen</div><div id="kpiGenToks" class="kpi-value">0</div></div>
-      <div class="kpi"><div class="kpi-label">Requests OK</div><div id="kpiReqsOk" class="kpi-value">0</div></div>
-      <div class="kpi"><div class="kpi-label">VRAM Pesos</div><div id="kpiWeights" class="kpi-value">—</div></div>
-      <div class="kpi"><div class="kpi-label">VRAM Estado</div><div id="kpiState" class="kpi-value">—</div></div>
-    </div>
-
-    <div class="slots-bar-wrap">
-      <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:4px;">
-        <span>OCUPACIÓN DE SLOTS</span>
-        <span id="slotsPct">0/0</span>
-      </div>
-      <div class="slots-bar-bg"><div id="slotsBarFill" class="slots-bar-fill"></div></div>
-    </div>
-
-    <div class="hs-block">
-      <div class="hs-head">
-        <span>Hidden States &amp; CODI</span>
-        <span id="hsNanBadge" style="color:var(--green)">NaN/Inf: 0</span>
-      </div>
-      <div class="hs-mini-grid">
-        <div class="hs-cell"><div class="lbl">||h||₂ (decode)</div><div id="hsL2" class="val">0.00</div></div>
-        <div class="hs-cell"><div class="lbl">max|h| (decode)</div><div id="hsMaxAbs" class="val">0.00</div></div>
-        <div class="hs-cell"><div class="lbl">logit_margin</div><div id="hsMargin" class="val ok">0.00</div></div>
-        <div class="hs-cell"><div class="lbl">entropy</div><div id="hsEntropy" class="val">0.00</div></div>
-      </div>
-
-      <div class="spark-wrap">
-        <div class="spark-legend">
-          <span style="color:var(--amber)">— logit_margin</span>
-          <span style="color:var(--green)">— ||h||₂</span>
+      <div class="composer-box">
+        <label for="promptInput" class="sr-only">Mensaje</label>
+        <textarea id="promptInput" rows="1" placeholder="Escribí una consulta… (Enter envía, Shift+Enter nueva línea)"></textarea>
+        <div class="composer-bar">
+          <details class="opts" id="optsDetails">
+            <summary class="icon-btn" title="Opciones de generación"><svg class="i"><use href="#i-sliders"/></svg><span>Opciones</span></summary>
+            <div class="opts-pop">
+              <label class="col">Prioridad
+                <select id="prioritySel">
+                  <option value="1">Normal (P1)</option>
+                  <option value="0">Crítica (P0)</option>
+                </select>
+              </label>
+              <label class="col">max_tokens
+                <input id="maxTokensInput" type="number" value="200" min="8" max="1024" />
+              </label>
+              <label class="row"><input id="streamCheck" type="checkbox" checked /> Streaming SSE</label>
+              <label class="row"><input id="telemetryCheck" type="checkbox" checked /> Telemetría de estados internos</label>
+              <label class="row"><input id="useSysPromptCheck" type="checkbox" /> Nota de operador (system)</label>
+              <div id="sysPromptWrap" style="display:none">
+                <textarea id="sysPromptInput">Contexto de prueba: estamos probando en vivo el motor con capas hot-plug (.toolpack). Usá las herramientas activas cuando corresponda y respondé en texto claro cuando no haya ninguna capa aplicable.</textarea>
+              </div>
+            </div>
+          </details>
+          <label class="tog" title="Agrega el estado de muestra (JSON) de la capa al enviar sus preguntas típicas"><input id="useStateCheck" type="checkbox" checked /><span class="dot"></span>Estado de muestra</label>
+          <label class="tog" title="Envía el historial de la conversación"><input id="keepContextCheck" type="checkbox" /><span class="dot"></span>Contexto</label>
+          <span class="spacer"></span>
+          <button id="compareComposerBtn" type="button" class="btn" title="Comparar este prompt con la última capa usada, ON vs OFF"><svg class="i"><use href="#i-scale"/></svg>ON vs OFF</button>
+          <button id="sendBtn" type="button" class="btn primary" title="Enviar (Enter)"><svg class="i"><use href="#i-send"/></svg>Enviar</button>
         </div>
-        <svg id="hsSparkSvg" viewBox="0 0 280 54" width="100%" height="54" preserveAspectRatio="none">
-          <polyline id="sparkMarginLine" fill="none" stroke="#f59e0b" stroke-width="1.6" points="" />
-          <polyline id="sparkNormLine" fill="none" stroke="#10b981" stroke-width="1.4" points="" />
-        </svg>
       </div>
+    </div>
+  </main>
 
-      <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
-        <div class="hs-head" style="margin-bottom:6px;">
-          <span>Comparador Hot-Plug (A/B)</span>
-          <div style="display:flex;gap:4px;">
-            <button id="replayPromptBtn" type="button" class="burst-btn" style="padding:2px 7px;font-size:11px;" title="Re-enviar el último prompt con las capas actuales">🔁 Re-probar</button>
-            <button id="clearAbBtn" type="button" class="burst-btn" style="padding:2px 6px;font-size:11px;">Limpiar</button>
+  <aside class="side" id="sidePanel">
+    <section class="sec" id="toolTreePanel" title="Hot-Plug Tool Tree API (/v1/toolpacks)">
+      <div class="sec-head">
+        <svg class="i"><use href="#i-layers"/></svg>Tool Tree (Hot-Plug)
+        <span class="aside-r"><span class="num" id="ttPacksCount">0</span> activas · multi <span class="num" id="ttMultiCount">0</span></span>
+      </div>
+      <div class="sec-body">
+        <div id="toolpackList" class="rack"><div class="muted" style="font-size:12.5px">Sin .toolpack cargados (modo base / prosa).</div></div>
+        <label class="switch-row">
+          <span class="switch"><input id="disableProseChk" type="checkbox" /><span class="track"></span></span>
+          <span class="t">Solo herramientas<small>Bloquea la prosa en el router (clase 0)</small></span>
+        </label>
+        <details class="load">
+          <summary><svg class="i i-sm"><use href="#i-plus"/></svg>Cargar .toolpack por ruta</summary>
+          <div class="tt-form">
+            <input id="toolpackPathInput" class="field" type="text" placeholder="/ruta/rama.toolpack" autocomplete="off" spellcheck="false" />
+            <button id="loadToolpackBtn" type="button" class="btn sm">Cargar</button>
           </div>
+        </details>
+        <div id="ttStatusMsg" class="tt-status" role="status"></div>
+      </div>
+    </section>
+
+    <details class="sec" open>
+      <summary><svg class="i"><use href="#i-activity"/></svg>Rendimiento <span class="aside-r num" id="uptimeLbl">0s</span><svg class="i chev"><use href="#i-chev"/></svg></summary>
+      <div class="sec-body">
+        <div class="kpis">
+          <div class="kpi"><div class="kpi-label">En curso / espera</div><div id="kpiRunWait" class="kpi-value">0 / 0</div></div>
+          <div class="kpi"><div class="kpi-label">Batch actual</div><div id="kpiBatch" class="kpi-value">0</div></div>
+          <div class="kpi"><div class="kpi-label">Throughput</div><div id="kpiTps" class="kpi-value accent">0 t/s</div></div>
+          <div class="kpi"><div class="kpi-label">TTFT p50</div><div id="kpiTtft" class="kpi-value">0 ms</div></div>
+          <div class="kpi"><div class="kpi-label">Tokens generados</div><div id="kpiGenToks" class="kpi-value">0</div></div>
+          <div class="kpi"><div class="kpi-label">Requests OK</div><div id="kpiReqsOk" class="kpi-value">0</div></div>
+          <div class="kpi"><div class="kpi-label">VRAM pesos</div><div id="kpiWeights" class="kpi-value">—</div></div>
+          <div class="kpi"><div class="kpi-label">VRAM estado</div><div id="kpiState" class="kpi-value">—</div></div>
         </div>
-        <div id="abCompareList" style="display:flex;flex-direction:column;gap:5px;font-size:11px;max-height:175px;overflow-y:auto;">
-          <div class="tt-meta">Enviá un prompt, tildá/destildá capas y tocá 🔁 Re-probar para comparar TTFT, tok/s, confianza y tool llamada.</div>
+        <div class="slots">
+          <div class="slots-top"><span>Ocupación de slots</span><span id="slotsPct" class="num">0/0</span></div>
+          <div class="slots-bar-bg"><div id="slotsBarFill" class="slots-bar-fill"></div></div>
         </div>
       </div>
-    </div>
+    </details>
 
-    <details id="rawPromDetails" class="raw-prom">
-      <summary>Ver texto crudo /metrics (Prometheus 0.0.4)</summary>
-      <pre id="rawPromPre">Cargando...</pre>
+    <details class="sec">
+      <summary><svg class="i"><use href="#i-cpu"/></svg>Estados internos <span class="aside-r num" id="hsNanBadge">NaN/Inf: 0</span><svg class="i chev"><use href="#i-chev"/></svg></summary>
+      <div class="sec-body">
+        <div class="hs-grid">
+          <div class="hs-cell"><div class="lbl">‖h‖₂ (decode)</div><div id="hsL2" class="val">0.00</div></div>
+          <div class="hs-cell"><div class="lbl">max|h| (decode)</div><div id="hsMaxAbs" class="val">0.00</div></div>
+          <div class="hs-cell"><div class="lbl">Margen de logit</div><div id="hsMargin" class="val">0.00</div></div>
+          <div class="hs-cell"><div class="lbl">Entropía</div><div id="hsEntropy" class="val">0.00</div></div>
+        </div>
+        <div class="spark">
+          <div class="spark-legend"><span><i style="background:var(--warn)"></i>margen de logit</span><span><i style="background:var(--accent)"></i>‖h‖₂</span></div>
+          <svg id="hsSparkSvg" viewBox="0 0 280 54" width="100%" height="54" preserveAspectRatio="none" role="img" aria-label="Últimos 40 pasos: margen de logit y norma del estado oculto">
+            <polyline id="sparkMarginLine" fill="none" stroke="#f2b84b" stroke-width="1.6" points="" />
+            <polyline id="sparkNormLine" fill="none" stroke="#c8f04b" stroke-width="1.4" points="" />
+          </svg>
+        </div>
+      </div>
+    </details>
+
+    <details class="sec">
+      <summary><svg class="i"><use href="#i-scale"/></svg>Comparador A/B<svg class="i chev"><use href="#i-chev"/></svg></summary>
+      <div class="sec-body">
+        <div style="display:flex;gap:6px;margin-bottom:8px;">
+          <button id="replayPromptBtn" type="button" class="btn sm" title="Re-enviar el último prompt con las capas actuales"><svg class="i i-sm"><use href="#i-refresh"/></svg>Re-probar último</button>
+          <button id="clearAbBtn" type="button" class="btn sm">Limpiar</button>
+        </div>
+        <div id="abCompareList"><div class="muted" style="font-size:12px">Enviá un prompt, encendé o apagá capas y tocá «Re-probar último» para comparar TTFT, tok/s y resultado.</div></div>
+      </div>
+    </details>
+
+    <details class="sec">
+      <summary><svg class="i"><use href="#i-zap"/></svg>Ráfaga concurrente<svg class="i chev"><use href="#i-chev"/></svg></summary>
+      <div class="sec-body">
+        <div class="burst-btns">
+          <button id="burst4Btn" type="button" class="btn sm">Ráfaga ×4</button>
+          <button id="burst8Btn" type="button" class="btn sm">Ráfaga ×8</button>
+        </div>
+        <div id="burstBox" class="burst-box">
+          <div id="burstSummary" class="burst-summary"></div>
+          <table class="burst-table">
+            <thead><tr><th>#</th><th>Prompt</th><th>TTFT</th><th>tok/s</th><th>Modo</th><th></th></tr></thead>
+            <tbody id="burstTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+
+    <details id="rawPromDetails" class="sec">
+      <summary><svg class="i"><use href="#i-ext"/></svg>/metrics crudo<svg class="i chev"><use href="#i-chev"/></svg></summary>
+      <div class="sec-body"><pre id="rawPromPre">Cargando…</pre></div>
     </details>
   </aside>
-</main>
+</div>
 
 <script>
 (() => {
-  const apiKeyInput = document.getElementById('apiKeyInput');
+  const $ = (id) => document.getElementById(id);
+  const apiKeyInput = $('apiKeyInput');
   const savedKey = localStorage.getItem('codi_api_key');
   if (savedKey && savedKey.trim()) apiKeyInput.value = savedKey;
   apiKeyInput.addEventListener('input', () => localStorage.setItem('codi_api_key', apiKeyInput.value));
 
-  const chatLog = document.getElementById('chatLog');
-  const promptInput = document.getElementById('promptInput');
-  const sendBtn = document.getElementById('sendBtn');
-  const clearBtn = document.getElementById('clearBtn');
-  const burst4Btn = document.getElementById('burst4Btn');
-  const burst8Btn = document.getElementById('burst8Btn');
-  const burstBox = document.getElementById('burstBox');
-  const burstSummary = document.getElementById('burstSummary');
-  const burstTbody = document.getElementById('burstTbody');
+  const chatLog = $('chatLog');
+  const logInner = $('logInner');
+  const promptInput = $('promptInput');
+  const sendBtn = $('sendBtn');
+  const burst4Btn = $('burst4Btn');
+  const burst8Btn = $('burst8Btn');
+  const burstBox = $('burstBox');
+  const burstSummary = $('burstSummary');
+  const burstTbody = $('burstTbody');
+
+  const S = {
+    chatHistory: [],
+    pinned: new Map(),       // layerName -> { name, path, pack_id, pack_mode, loaded, prompts, tools, dismissed }
+    catalog: new Map(),
+    lastLayer: '',
+    openGroups: new Set(),
+    rackSig: '',
+    traySig: '',
+    lastPrompt: '',
+    abRuns: [],
+    activePacks: [],
+    busy: false,
+  };
+
+  const ico = (name, cls) => `<svg class="i${cls ? ' ' + cls : ''}"><use href="#i-${name}"/></svg>`;
 
   function authHeaders() {
     const k = apiKeyInput.value.trim();
     const h = { 'Content-Type': 'application/json' };
-    if (k) {
-      h['Authorization'] = 'Bearer ' + k;
-      h['X-API-Key'] = k;
-    }
+    if (k) { h['Authorization'] = 'Bearer ' + k; h['X-API-Key'] = k; }
     return h;
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   function fmtBytes(b) {
@@ -1204,362 +713,337 @@
     return (b / 1e3).toFixed(0) + ' KB';
   }
 
-  function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  function scrollToBottom(force) {
+    const nearBottom = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 160;
+    if (force || nearBottom) chatLog.scrollTop = chatLog.scrollHeight;
   }
 
-  function renderContent(text) {
-    const tcMatch = text.match(/<tool_call>([\s\S]*?)<\/tool_call>/);
-    if (!tcMatch) {
-      return '<div class="msg-bubble">' + escapeHtml(text) + '</div>';
-    }
-    const inner = tcMatch[1];
-    const fnMatch = inner.match(/<function=([^>\n]+)>/);
-    const fnName = fnMatch ? fnMatch[1].trim() : 'tool_call';
-    const params = [];
-    const paramRe = /<parameter=([^>\n]+)>([\s\S]*?)<\/parameter>/g;
-    let m;
-    while ((m = paramRe.exec(inner)) !== null) {
-      params.push({ k: m[1].trim(), v: m[2].trim() });
-    }
-    const before = text.slice(0, tcMatch.index).trim();
-    const after = text.slice(tcMatch.index + tcMatch[0].length).trim();
+  // ---------------------------------------------------------------- Markdown
+  function mdInline(s) {
+    let t = escapeHtml(s);
+    const codes = [];
+    t = t.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+    t = t.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+    t = t.replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>');
+    t = t.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[Number(i)]}</code>`);
+    return t;
+  }
+
+  function mdBlocks(src) {
+    const lines = src.split('\n');
     let html = '';
-    if (before) html += '<div class="msg-bubble">' + escapeHtml(before) + '</div>';
-    html += '<div class="tool-card"><div class="tool-card-head"><span>TOOL_CALL :: ' + escapeHtml(fnName) + '</span><span>EXEC</span></div>';
-    if (params.length) {
-      html += '<div class="tool-params">' + params.map(p =>
-        '<div class="tool-param"><span>' + escapeHtml(p.k) + '=</span>' + escapeHtml(p.v) + '</div>'
-      ).join('') + '</div>';
-    } else {
-      html += '<pre style="margin:0;color:var(--text)">' + escapeHtml(inner.trim()) + '</pre>';
+    let para = [];
+    let list = null;
+    const flushPara = () => { if (para.length) { html += `<p>${mdInline(para.join(' '))}</p>`; para = []; } };
+    const flushList = () => { if (list) { html += `<${list.tag}>${list.items.map(it => `<li>${mdInline(it)}</li>`).join('')}</${list.tag}>`; list = null; } };
+    for (const raw of lines) {
+      const line = raw.replace(/\s+$/, '');
+      const ul = line.match(/^\s*[*\-•]\s+(.*)$/);
+      const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+      const hd = line.match(/^\s*#{1,4}\s+(.*)$/);
+      if (!line.trim()) { flushPara(); flushList(); continue; }
+      if (hd) { flushPara(); flushList(); html += `<h4>${mdInline(hd[1])}</h4>`; continue; }
+      if (ul || ol) {
+        flushPara();
+        const tag = ul ? 'ul' : 'ol';
+        if (!list || list.tag !== tag) { flushList(); list = { tag, items: [] }; }
+        list.items.push((ul || ol)[1]);
+        continue;
+      }
+      if (list && /^\s{2,}\S/.test(raw)) { list.items[list.items.length - 1] += ' ' + line.trim(); continue; }
+      flushList();
+      para.push(line.trim());
     }
-    html += '</div>';
-    if (after) html += '<div class="msg-bubble">' + escapeHtml(after) + '</div>';
+    flushPara(); flushList();
     return html;
   }
 
-  function renderRouteBadge(metrics) {
+  function renderMarkdown(text) {
+    const parts = String(text || '').split('```');
+    return parts.map((p, i) => {
+      if (i % 2 === 1) return `<pre><code>${escapeHtml(p.replace(/^[\w+-]*\n/, ''))}</code></pre>`;
+      return mdBlocks(p);
+    }).join('');
+  }
+
+  // -------------------------------------------------------- Message rendering
+  function splitThink(text) {
+    let t = String(text || '');
+    t = t.replace(/^\s*<think>\s*<\/think>\s*/, '');
+    const m = t.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
+    if (!m) return { think: '', rest: t, open: false };
+    return { think: m[1].trim(), rest: t.slice(m[0].length).trim(), open: m[2] !== '</think>' };
+  }
+
+  function renderToolCard(inner) {
+    const fnMatch = inner.match(/<function=([^>\n]+)>/);
+    const fnName = fnMatch ? fnMatch[1].trim() : 'tool_call';
+    const params = [];
+    const re = /<parameter=([^>\n]+)>([\s\S]*?)<\/parameter>/g;
+    let m;
+    while ((m = re.exec(inner)) !== null) params.push({ k: m[1].trim(), v: m[2].trim() });
+    const clarify = fnName === 'ask_clarification';
+    const label = clarify ? 'Pide aclaración' : 'Tool call';
+    const body = params.length
+      ? `<div class="tool-params">${params.map(p => `<span class="k">${escapeHtml(p.k)}</span><span class="v">${escapeHtml(p.v)}</span>`).join('')}</div>`
+      : `<div class="tool-params"><span class="v" style="grid-column:1/-1">${escapeHtml(inner.trim())}</span></div>`;
+    return `<div class="tool-card${clarify ? ' clarify' : ''}">
+      <div class="tool-head">${ico(clarify ? 'msg' : 'wrench')}<span class="fn">${escapeHtml(fnName)}</span><span class="lbl">${label}</span></div>
+      ${body}
+    </div>`;
+  }
+
+  function renderContent(text, streaming) {
+    const { think, rest, open } = splitThink(text);
+    let html = '';
+    if (think) {
+      html += `<details class="think"${open ? ' open' : ''}><summary>${ico('chev', 'i-sm')}Razonamiento</summary><div class="think-body">${escapeHtml(think)}</div></details>`;
+    }
+    const tcRe = /<tool_call>([\s\S]*?)(<\/tool_call>|$)/g;
+    let last = 0;
+    let m;
+    let any = false;
+    while ((m = tcRe.exec(rest)) !== null) {
+      any = true;
+      const before = rest.slice(last, m.index).trim();
+      if (before) html += `<div class="body">${renderMarkdown(before)}</div>`;
+      html += renderToolCard(m[1]);
+      last = m.index + m[0].length;
+      if (!m[0].length) break;
+    }
+    const tail = any ? rest.slice(last).trim() : rest;
+    if (tail) html += `<div class="body">${renderMarkdown(tail)}${streaming ? '<span class="caret"></span>' : ''}</div>`;
+    else if (streaming && !any) html += '<div class="typing"><span></span><span></span><span></span></div>';
+    return html || '<div class="body muted">(respuesta vacía)</div>';
+  }
+
+  function isKnowledgeLayer(name) {
+    const c = S.catalog.get(name) || S.pinned.get(name);
+    return (c?.pack_mode || '') === 'knowledge';
+  }
+
+  function renderRouteChip(metrics) {
     const packs = Array.isArray(metrics?.routed_packs) ? metrics.routed_packs : [];
-    if (packs.length === 0) {
-      return '<span class="badge">ROUTE <strong>PROSA</strong></span>';
-    }
-    if (packs.length === 1) {
-      const p = packs[0];
-      const w = Number(p.weight ?? 1.0).toFixed(2);
-      return `<span class="badge amber">ROUTE <strong>${escapeHtml(p.name)} (${w})</strong></span>`;
-    }
-    const p0 = packs[0];
-    const p1 = packs[1];
-    const w0 = Number(p0.weight ?? 0.5).toFixed(2);
-    const w1 = Number(p1.weight ?? 0.5).toFixed(2);
-    return `<span class="badge amber">MULTI <strong>${escapeHtml(p0.name)} (${w0}) + ${escapeHtml(p1.name)} (${w1})</strong></span>`;
+    if (!packs.length) return `<span class="chip" title="Respondió el modelo base, sin capas">${ico('msg', 'i-sm')}<strong>Prosa</strong></span>`;
+    return packs.map(p => {
+      const know = isKnowledgeLayer(p.name);
+      return `<span class="chip ${know ? 'route-know' : 'route-tool'}" title="Capa enrutada y su peso">${ico(know ? 'book' : 'layers', 'i-sm')}<strong>${escapeHtml(p.name)}</strong> ${Number(p.weight ?? 1).toFixed(2)}</span>`;
+    }).join('');
   }
 
-  function renderMetricsBadges(metrics) {
-    return (
-      renderRouteBadge(metrics) +
-      `<span class="badge">TTFT <strong>${metrics.ttft_ms}ms</strong></span>` +
-      `<span class="badge">Total <strong>${metrics.total_ms}ms</strong></span>` +
-      `<span class="badge"><strong>${metrics.decode_tps}</strong> tok/s</span>` +
-      `<span class="badge amber"><strong>${escapeHtml(metrics.batch_mode || 'single')}</strong></span>`
-    );
+  function regimeTitle(ep) {
+    const r = String(ep?.regime || 'A').toUpperCase();
+    return ({ A: 'A · Reflejo', B: 'B · Razonado', C: 'C · Ambiguo', D: 'D · Frontera epistémica' })[r] || r;
   }
 
-  function epistemicRegimeTitle(ep) {
-    const reg = String(ep?.regime || 'A').toUpperCase();
-    if (reg === 'A') return 'A · Reflejo';
-    if (reg === 'B') return 'B · Razonado';
-    if (reg === 'C') return 'C · Ambiguo';
-    return 'D · ⚠ Frontera Epistémica';
-  }
-
-  function renderEpistemicBadgeInline(ep) {
-    if (!ep || !ep.regime) return '';
-    const reg = String(ep.regime).toUpperCase();
-    const risk = Number(ep.s_epist ?? 0).toFixed(3);
-    return `<span class="ep-pill reg-${escapeHtml(reg)}" style="cursor:default;">${escapeHtml(epistemicRegimeTitle(ep))} · risk ${risk}</span>`;
-  }
-
-  async function sendEpistemicFeedback(episodeId, verdict, statusEl, btnEl) {
+  async function sendEpistemicFeedback(episodeId, verdict, btn, other) {
     if (!episodeId) return;
     try {
-      const resp = await fetch('v1/epistemic/feedback', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ episode_id: episodeId, verdict })
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        if (statusEl) statusEl.textContent = `⚠ ${err.error?.message || resp.statusText}`;
-        return;
-      }
-      if (btnEl) btnEl.classList.add(verdict === 'ok' ? 'sent-ok' : 'sent-bad');
-      if (statusEl) statusEl.textContent = verdict === 'ok' ? '✓ Bien registrado' : '✗ Mal registrado';
-    } catch (e) {
-      if (statusEl) statusEl.textContent = `⚠ ${e.message}`;
+      const resp = await fetch('v1/epistemic/feedback', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ episode_id: episodeId, verdict }) });
+      if (resp.ok) { btn.classList.add(verdict === 'ok' ? 'sent-ok' : 'sent-bad'); other.classList.remove('sent-ok', 'sent-bad'); }
+    } catch (_) {}
+  }
+
+  function buildMetaRow(metrics, ep) {
+    const row = document.createElement('div');
+    row.className = 'meta';
+    let html = '';
+    if (metrics) {
+      html += renderRouteChip(metrics);
+      html += `<span class="chip" title="Tiempo al primer token">TTFT <strong class="num">${Number(metrics.ttft_ms || 0).toFixed(0)} ms</strong></span>`;
+      html += `<span class="chip" title="Velocidad de decodificación"><strong class="num">${Number(metrics.decode_tps || 0).toFixed(0)}</strong> tok/s</span>`;
+      if (metrics.banach_steps_used !== undefined) html += `<span class="chip" title="Pasos latentes CODI ejecutados">k=<strong class="num">${metrics.banach_steps_used}</strong></span>`;
     }
+    row.innerHTML = html;
+    if (ep && ep.regime) {
+      const reg = String(ep.regime).toUpperCase();
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = `chip reg reg-${reg}`;
+      pill.title = 'Ver métricas del detector epistémico';
+      pill.innerHTML = `${escapeHtml(regimeTitle(ep))} · riesgo <strong class="num">${Number(ep.s_epist ?? 0).toFixed(2)}</strong>`;
+      const ok = document.createElement('button');
+      ok.type = 'button'; ok.className = 'fb-btn'; ok.title = 'Respuesta correcta'; ok.innerHTML = ico('check', 'i-sm');
+      const bad = document.createElement('button');
+      bad.type = 'button'; bad.className = 'fb-btn'; bad.title = 'Respuesta incorrecta'; bad.innerHTML = ico('x', 'i-sm');
+      const det = document.createElement('div');
+      det.className = 'ep-details';
+      const f = (v, d = 3) => Number(v ?? 0).toFixed(d);
+      det.textContent = `episode_id=${ep.episode_id || ''} · capa=${ep.routed_pack || 'prosa'} · calibrado=${ep.calibrated ? 'sí' : 'fallback'} · ` +
+        `S_epist=${f(ep.s_epist)} · S_aleat=${f(ep.s_aleat)} · r⊥=${f(ep.r_perp_raw)} · d_M=${f(ep.d_maha_cls, 2)} · s_max=${f(ep.s_max)} · ` +
+        `T2=${f(ep.t2_bound)} · H_tok0=${f(ep.h_tok_0, 2)} · H_payload=${f(ep.h_payload, 2)}${ep.h_payload_token ? ` (${ep.h_payload_token})` : ''} · k=${ep.k_steps_used ?? 0}`;
+      pill.addEventListener('click', () => det.classList.toggle('open'));
+      ok.addEventListener('click', () => sendEpistemicFeedback(ep.episode_id, 'ok', ok, bad));
+      bad.addEventListener('click', () => sendEpistemicFeedback(ep.episode_id, 'wrong', bad, ok));
+      row.append(pill, ok, bad, det);
+    }
+    return row;
   }
 
-  function buildEpistemicNode(ep) {
-    if (!ep || !ep.regime) return null;
-    const reg = String(ep.regime).toUpperCase();
-    const epId = String(ep.episode_id || '');
-    const shortId = epId.length > 14 ? epId.slice(0, 14) + '…' : epId;
-    const risk = Number(ep.s_epist ?? 0).toFixed(3);
-    const aleat = Number(ep.s_aleat ?? 0).toFixed(3);
-    const rPerp = Number(ep.r_perp_raw ?? 0).toFixed(3);
-    const dm = Number(ep.d_maha_cls ?? 0).toFixed(2);
-    const hPay = Number(ep.h_payload ?? 0).toFixed(2);
-    const kSteps = Number(ep.k_steps_used ?? 0);
+  function hideEmpty() { const e = $('emptyState'); if (e) e.remove(); }
 
-    const wrap = document.createElement('div');
-    wrap.className = 'ep-wrap';
-
-    const bar = document.createElement('div');
-    bar.className = 'ep-bar';
-
-    const pill = document.createElement('button');
-    pill.type = 'button';
-    pill.className = `ep-pill reg-${reg}`;
-    pill.title = 'Click para ver métricas epistémicas completas';
-    pill.textContent = `${epistemicRegimeTitle(ep)} · risk=${risk} · r⊥=${rPerp} · H_pay=${hPay} · k=${kSteps} · ${shortId}`;
-
-    const btnOk = document.createElement('button');
-    btnOk.type = 'button';
-    btnOk.className = 'ep-fb-btn';
-    btnOk.textContent = '✓ Bien';
-
-    const btnBad = document.createElement('button');
-    btnBad.type = 'button';
-    btnBad.className = 'ep-fb-btn';
-    btnBad.textContent = '✗ Mal';
-
-    const fbStatus = document.createElement('span');
-    fbStatus.style.color = 'var(--muted)';
-
-    const details = document.createElement('div');
-    details.className = 'ep-details';
-    details.textContent =
-      `episode_id=${epId} | pack=${ep.routed_pack || 'prose'} | calibrated=${ep.calibrated ? 'yes' : 'fallback'} | ` +
-      `S_epist=${risk} (dom=${Number(ep.s_epist_dom ?? 0).toFixed(3)}, prose=${Number(ep.s_epist_prose ?? 0).toFixed(3)}) | ` +
-      `S_aleat=${aleat} | r_perp=${rPerp} | d_M=${dm} | s_max=${Number(ep.s_max ?? 0).toFixed(3)} | ` +
-      `T2=${Number(ep.t2_bound ?? 0).toFixed(3)} | delta_g=${Number(ep.delta_g ?? 0).toFixed(3)} | ` +
-      `rho_max=${Number(ep.rho_max ?? 0).toFixed(3)} | kappa_max=${Number(ep.kappa_max ?? 0).toFixed(3)} | ` +
-      `H_tok0=${Number(ep.h_tok_0 ?? 0).toFixed(2)} | H_payload=${hPay}` +
-      (ep.h_payload_token ? ` (${ep.h_payload_token})` : '');
-
-    pill.addEventListener('click', () => details.classList.toggle('open'));
-    btnOk.addEventListener('click', () => sendEpistemicFeedback(epId, 'ok', fbStatus, btnOk));
-    btnBad.addEventListener('click', () => sendEpistemicFeedback(epId, 'wrong', fbStatus, btnBad));
-
-    bar.appendChild(pill);
-    bar.appendChild(btnOk);
-    bar.appendChild(btnBad);
-    bar.appendChild(fbStatus);
-    wrap.appendChild(bar);
-    wrap.appendChild(details);
-    return wrap;
-  }
-
-  function appendMessage(role, content, metrics) {
+  function appendMessage(role, content, opts = {}) {
+    hideEmpty();
     const wrap = document.createElement('div');
     wrap.className = 'msg ' + role;
-    wrap.innerHTML = role === 'user'
-      ? '<div class="msg-bubble">' + escapeHtml(content) + '</div>'
-      : renderContent(content);
-    if (metrics) {
-      const b = document.createElement('div');
-      b.className = 'msg-badges';
-      b.innerHTML = renderMetricsBadges(metrics);
-      wrap.appendChild(b);
+    if (role === 'user') {
+      const tag = opts.tag ? `<span class="msg-tag">${opts.tag}</span>` : '';
+      wrap.innerHTML = `${tag}<div class="bubble">${escapeHtml(content)}</div>`;
+    } else {
+      wrap.innerHTML = `<div class="content">${opts.html ?? renderContent(content, opts.streaming)}</div>`;
     }
-    chatLog.appendChild(wrap);
-    chatLog.scrollTop = chatLog.scrollHeight;
+    logInner.appendChild(wrap);
+    scrollToBottom(true);
     return wrap;
   }
 
-  let chatHistory = [];
-  const pinnedLayerPrompts = new Map(); // layerName -> { name, path, pack_id, loaded, prompts, dismissed }
-  const catalogByName = new Map();
-  let lastInteractedLayer = '';
+  function setAssistant(node, html) { node.querySelector('.content').innerHTML = html; }
 
+  function renderEmpty() {
+    logInner.innerHTML = `<div class="empty" id="emptyState">
+      <h1>Probá el motor en vivo</h1>
+      <p>Charlá en español o inglés con el modelo base. Encendé capas en el panel de la derecha y usá sus preguntas típicas (abajo) para ver cómo cambia el enrutamiento con la capa ON y con la capa OFF.</p>
+      <div class="suggest">
+        <button type="button" class="quick-btn" data-prompt="¿Qué es un perro?">${ico('msg')}¿Qué es un perro?</button>
+        <button type="button" class="quick-btn" data-prompt="Che, ¿cómo andás?">${ico('msg')}Che, ¿cómo andás?</button>
+        <button type="button" class="quick-btn" data-prompt="Explicame la fotosíntesis en dos frases">${ico('msg')}Explicame la fotosíntesis</button>
+        <button type="button" class="quick-btn" data-prompt="Explain gravity in two sentences.">${ico('msg')}Explain gravity</button>
+      </div>
+    </div>`;
+    logInner.querySelectorAll('.quick-btn').forEach(b => b.addEventListener('click', () => sendChat(b.dataset.prompt)));
+  }
+
+  // ------------------------------------------------------------- Chat send
   function buildUserPayload(rawText, sampleState) {
-    const useState = document.getElementById('useStateCheck')?.checked;
-    const useSys = document.getElementById('useSysPromptCheck')?.checked;
+    const useState = $('useStateCheck')?.checked;
+    const useSys = $('useSysPromptCheck')?.checked;
     const parts = [];
     if (useSys) {
-      const sysTxt = (document.getElementById('sysPromptInput')?.value || '').trim();
+      const sysTxt = ($('sysPromptInput')?.value || '').trim();
       if (sysTxt) parts.push(`Operator note: ${sysTxt}`);
     }
-    if (useState && sampleState && typeof sampleState === 'object' && Object.keys(sampleState).length > 0 && !rawText.startsWith('State:') && !rawText.startsWith('Estado:')) {
+    if (useState && sampleState && typeof sampleState === 'object' && Object.keys(sampleState).length > 0 && !/^(State|Estado):/.test(rawText)) {
       parts.push(`State: ${JSON.stringify(sampleState)}`);
-      parts.push(`Request: ${rawText}`);
-    } else {
-      parts.push(rawText);
     }
+    parts.push(rawText);
     return parts.join('\n');
   }
 
   function buildRequestMessages(userPayload) {
-    const keepCtx = document.getElementById('keepContextCheck')?.checked;
     const msgs = [];
-    if (keepCtx && chatHistory.length > 0) {
-      for (const m of chatHistory) msgs.push(m);
-    }
+    if ($('keepContextCheck')?.checked) for (const m of S.chatHistory) msgs.push(m);
     msgs.push({ role: 'user', content: userPayload });
     return msgs;
   }
 
-  async function sendChat(text, sampleState) {
+  function setBusy(b) {
+    S.busy = b;
+    sendBtn.disabled = b;
+    const c = $('compareComposerBtn'); if (c) c.disabled = b;
+    document.querySelectorAll('.lp-chip-send, .lp-chip-cmp').forEach(x => { x.disabled = b; });
+  }
+
+  async function sendChat(text, sampleState, tagHtml) {
     const prompt = (text !== undefined ? text : promptInput.value).trim();
-    if (!prompt) return;
-    if (text === undefined) promptInput.value = '';
-    appendMessage('user', prompt);
-
-    const priority = parseInt(document.getElementById('prioritySel').value, 10);
-    const maxTokens = parseInt(document.getElementById('maxTokensInput').value, 10) || 96;
-    const useStream = document.getElementById('streamCheck').checked;
-    const includeTelemetry = document.getElementById('telemetryCheck').checked;
+    if (!prompt || S.busy) return;
+    if (text === undefined) { promptInput.value = ''; autoGrow(); }
     const userPayload = buildUserPayload(prompt, sampleState);
-    const reqMessages = buildRequestMessages(userPayload);
+    const stateNote = userPayload !== prompt && sampleState ? `${ico('list', 'i-sm')} con estado de muestra` : '';
+    appendMessage('user', prompt, { tag: tagHtml || stateNote });
+    S.lastPrompt = prompt;
 
-    const assistantNode = appendMessage('assistant', '...');
-    sendBtn.disabled = true;
+    const priority = parseInt($('prioritySel').value, 10);
+    const maxTokens = parseInt($('maxTokensInput').value, 10) || 200;
+    const useStream = $('streamCheck').checked;
+    const includeTelemetry = $('telemetryCheck').checked;
+    const node = appendMessage('assistant', '', { streaming: true });
+    setBusy(true);
 
     try {
       const resp = await fetch('v1/chat/completions', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({
-          messages: reqMessages,
-          max_tokens: maxTokens,
-          priority,
-          stream: useStream,
-          include_telemetry: includeTelemetry
-        })
+        body: JSON.stringify({ messages: buildRequestMessages(userPayload), max_tokens: maxTokens, priority, stream: useStream, include_telemetry: includeTelemetry })
       });
-
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: { message: resp.statusText } }));
-        assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">HTTP ' +
-          resp.status + ': ' + escapeHtml(err.error?.message || resp.statusText) + '</div>';
+        setAssistant(node, `<div class="err">HTTP ${resp.status}: ${escapeHtml(err.error?.message || resp.statusText)}</div>`);
         return;
       }
-
+      let acc = '';
+      let metrics = null;
+      let ep = null;
       if (!useStream) {
         const data = await resp.json();
-        const content = data.choices?.[0]?.message?.content || '';
-        if (document.getElementById('keepContextCheck')?.checked) {
-          chatHistory.push({ role: 'user', content: userPayload });
-          chatHistory.push({ role: 'assistant', content });
-          if (chatHistory.length > 16) chatHistory = chatHistory.slice(-16);
-        }
-        assistantNode.innerHTML = renderContent(content);
-        if (data.codi_metrics) {
-          const b = document.createElement('div');
-          b.className = 'msg-badges';
-          b.innerHTML = renderMetricsBadges(data.codi_metrics);
-          assistantNode.appendChild(b);
-        }
-        const epNode = buildEpistemicNode(data.epistemic_telemetry || data.codi_metrics?.epistemic_telemetry);
-        if (epNode) assistantNode.appendChild(epNode);
-        recordAbRun(prompt, content, data.codi_metrics);
-        return;
-      }
-
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      let acc = '';
-      let finalMetrics = null;
-      let finalEpistemic = null;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') continue;
-          try {
-            const evt = JSON.parse(payload);
-            const delta = evt.choices?.[0]?.delta?.content;
-            if (delta) {
-              acc += delta;
-              assistantNode.innerHTML = '<div class="msg-bubble">' + escapeHtml(acc) + '</div>';
-              chatLog.scrollTop = chatLog.scrollHeight;
-            }
-            if (evt.codi_metrics) finalMetrics = evt.codi_metrics;
-            if (evt.epistemic_telemetry) finalEpistemic = evt.epistemic_telemetry;
-          } catch (_) {}
+        acc = data.choices?.[0]?.message?.content || '';
+        metrics = data.codi_metrics || null;
+        ep = data.epistemic_telemetry || metrics?.epistemic_telemetry || null;
+      } else {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let pending = false;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            const t = line.trim();
+            if (!t.startsWith('data:')) continue;
+            const payload = t.slice(5).trim();
+            if (payload === '[DONE]') continue;
+            try {
+              const evt = JSON.parse(payload);
+              const delta = evt.choices?.[0]?.delta?.content;
+              if (delta) acc += delta;
+              if (evt.codi_metrics) metrics = evt.codi_metrics;
+              if (evt.epistemic_telemetry) ep = evt.epistemic_telemetry;
+            } catch (_) {}
+          }
+          if (!pending) {
+            pending = true;
+            requestAnimationFrame(() => { pending = false; setAssistant(node, renderContent(acc, true)); scrollToBottom(false); });
+          }
         }
       }
-
-      if (document.getElementById('keepContextCheck')?.checked) {
-        chatHistory.push({ role: 'user', content: userPayload });
-        chatHistory.push({ role: 'assistant', content: acc });
-        if (chatHistory.length > 16) chatHistory = chatHistory.slice(-16);
+      if ($('keepContextCheck')?.checked) {
+        S.chatHistory.push({ role: 'user', content: userPayload }, { role: 'assistant', content: acc });
+        if (S.chatHistory.length > 16) S.chatHistory = S.chatHistory.slice(-16);
       }
-      assistantNode.innerHTML = renderContent(acc);
-      if (finalMetrics) {
-        const b = document.createElement('div');
-        b.className = 'msg-badges';
-        b.innerHTML = renderMetricsBadges(finalMetrics);
-        assistantNode.appendChild(b);
-      }
-      const epNodeStream = buildEpistemicNode(finalEpistemic || finalMetrics?.epistemic_telemetry);
-      if (epNodeStream) assistantNode.appendChild(epNodeStream);
-      recordAbRun(prompt, acc, finalMetrics);
+      setAssistant(node, renderContent(acc, false));
+      node.appendChild(buildMetaRow(metrics, ep || metrics?.epistemic_telemetry));
+      recordAbRun(prompt, acc, metrics);
     } catch (e) {
-      assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">Error: ' + escapeHtml(e.message) + '</div>';
+      setAssistant(node, `<div class="err">Error: ${escapeHtml(e.message)}</div>`);
     } finally {
-      sendBtn.disabled = false;
-      chatLog.scrollTop = chatLog.scrollHeight;
+      setBusy(false);
+      scrollToBottom(false);
     }
   }
 
+  // --------------------------------------------------- ON vs OFF comparison
   function renderCompareSide(label, side, isOn) {
-    const cls = isOn ? 'col-on' : 'col-off';
-    const badgeColor = isOn ? 'var(--green)' : 'var(--amber)';
-    const tcBadge = side.has_tool_call
-      ? `<span class="badge amber">TOOL <strong>${escapeHtml(side.tool_name || 'tool_call')}</strong></span>`
-      : '<span class="badge">TOOL <strong>ninguna (prosa)</strong></span>';
-    const rPacks = Array.isArray(side.routed_packs) && side.routed_packs.length
-      ? side.routed_packs.map(p => `${escapeHtml(p.name)} (${Number(p.weight ?? 1).toFixed(2)})`).join(', ')
-      : 'PROSA';
-    const lat = Number(side.latency_ms || 0).toFixed(1);
-    const epBadge = renderEpistemicBadgeInline(side.epistemic_telemetry);
-    return `<div class="ab-col ${cls}">
-      <div class="ab-col-title">
-        <span style="color:${badgeColor}">${escapeHtml(label)}</span>
-        <span style="color:var(--muted);font-weight:400;">${lat}ms</span>
-      </div>
-      <div class="msg-badges">
-        ${tcBadge}
-        <span class="badge">ROUTE <strong>${rPacks}</strong></span>
-        ${epBadge}
-      </div>
-      <div>${renderContent(side.text || '')}</div>
+    const routeMetrics = { routed_packs: side.routed_packs || [] };
+    const ep = side.epistemic_telemetry;
+    const reg = ep?.regime ? `<span class="chip reg-${escapeHtml(String(ep.regime).toUpperCase())}">${escapeHtml(regimeTitle(ep))}</span>` : '';
+    return `<div class="ab-col ${isOn ? 'on' : 'off'}">
+      <div class="ab-col-title"><span class="t">${escapeHtml(label)}</span><span class="muted num">${Number(side.latency_ms || 0).toFixed(0)} ms</span></div>
+      <div class="meta">${renderRouteChip(routeMetrics)}${reg}</div>
+      ${renderContent(side.text || '', false)}
     </div>`;
   }
 
   async function compareLayerOnOff(layer, promptText, sampleState) {
     const prompt = String(promptText || '').trim();
-    if (!prompt || !layer) return;
-    lastInteractedLayer = layer.name;
-    appendMessage('user', `[⚖️ ON vs OFF · ${layer.name}] ${prompt}`);
-    const assistantNode = appendMessage('assistant', `Comparando capa "${layer.name}" ON vs OFF...`);
-    sendBtn.disabled = true;
-    const cmpBtn = document.getElementById('compareComposerBtn');
-    if (cmpBtn) cmpBtn.disabled = true;
+    if (!prompt || !layer || S.busy) return;
+    S.lastLayer = layer.name;
+    appendMessage('user', prompt, { tag: `${ico('scale', 'i-sm')} ON vs OFF · ${escapeHtml(layer.name)}` });
+    const node = appendMessage('assistant', '', { html: `<div class="typing"><span></span><span></span><span></span></div>` });
+    setBusy(true);
     try {
-      const maxTokens = parseInt(document.getElementById('maxTokensInput').value, 10) || 128;
-      const userPayload = buildUserPayload(prompt, sampleState);
+      const maxTokens = parseInt($('maxTokensInput').value, 10) || 200;
       const resp = await fetch('v1/toolpacks/compare', {
         method: 'POST',
         headers: authHeaders(),
@@ -1567,803 +1051,556 @@
           path: layer.path || '',
           pack_id: layer.pack_id || null,
           branch_name: layer.name || '',
-          messages: [{ role: 'user', content: userPayload }],
+          messages: [{ role: 'user', content: buildUserPayload(prompt, sampleState) }],
           max_tokens: maxTokens,
           filter_state: false
         })
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">HTTP ' +
-          resp.status + ': ' + escapeHtml(data.error?.message || resp.statusText) + '</div>';
+        setAssistant(node, `<div class="err">HTTP ${resp.status}: ${escapeHtml(data.error?.message || resp.statusText)}</div>`);
         return;
       }
       const verified = Boolean(data.layer_effect_verified);
-      const isKnowledge = data.pack_mode === 'knowledge';
-      const branchLbl = escapeHtml(data.branch_name || layer.name);
-      const verdictHtml = verified
-        ? (isKnowledge
-            ? `<div class="ab-verdict ok">✓ Efecto de capa de conocimiento verificado: "${branchLbl}" activa con ON y desactivada con OFF (estado previo restaurado).</div>`
-            : `<div class="ab-verdict ok">✓ Efecto de capa verificado: "${branchLbl}" activa con ON y desactivada con OFF (estado previo restaurado).</div>`)
-        : (isKnowledge
-            ? `<div class="ab-verdict warn">⚠ No se detectó diferencia de respuesta/enrutamiento entre ON y OFF para "${branchLbl}" (estado previo restaurado).</div>`
-            : `<div class="ab-verdict warn">⚠ No se detectó diferencia de tool_call/enrutamiento entre ON y OFF para "${branchLbl}" (estado previo restaurado).</div>`);
-      assistantNode.innerHTML = `<div class="ab-compare-card">
-        <div class="ab-compare-head">
-          <span>⚖️ Comparación Hot-Plug · ${escapeHtml(data.branch_name || layer.name)}</span>
-          <span style="color:var(--muted);font-weight:400;">Mismo prompt · ON vs OFF</span>
-        </div>
-        <div class="ab-compare-grid">
-          ${renderCompareSide('Con capa ON', data.on || {}, true)}
-          ${renderCompareSide('Con capa OFF', data.off || {}, false)}
-        </div>
-        ${verdictHtml}
-      </div>`;
-      await refreshToolpacks();
+      const name = escapeHtml(data.branch_name || layer.name);
+      const verdict = verified
+        ? `<div class="ab-verdict ok">${ico('check')}La capa «${name}» cambia la respuesta: actúa con ON y desaparece con OFF. Estado previo restaurado.</div>`
+        : `<div class="ab-verdict warn">${ico('x')}No hubo diferencia de respuesta ni de enrutamiento entre ON y OFF para «${name}». Estado previo restaurado.</div>`;
+      setAssistant(node, `<div class="ab-card">
+        <div class="ab-head">${ico('scale')}Hot-plug · ${name}<span class="sub">mismo prompt</span></div>
+        <div class="ab-grid">${renderCompareSide('Capa ON', data.on || {}, true)}${renderCompareSide('Capa OFF', data.off || {}, false)}</div>
+        ${verdict}
+      </div>`);
+      await refreshToolpacks(true);
     } catch (e) {
-      assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">Error: ' + escapeHtml(e.message) + '</div>';
+      setAssistant(node, `<div class="err">Error: ${escapeHtml(e.message)}</div>`);
     } finally {
-      sendBtn.disabled = false;
-      if (cmpBtn) cmpBtn.disabled = false;
-      chatLog.scrollTop = chatLog.scrollHeight;
+      setBusy(false);
+      scrollToBottom(false);
     }
   }
 
-  function renderLayerPromptsPanel() {
-    const bodyEl = document.getElementById('layerPromptsBody');
-    const metaEl = document.getElementById('lpSummaryMeta');
-    if (!bodyEl) return;
+  // ---------------------------------------------------- Layer prompts tray
+  function promptsTrayEntries() {
+    return Array.from(S.pinned.values()).filter(e => !e.dismissed && (e.prompts || []).length > 0);
+  }
 
-    const visible = Array.from(pinnedLayerPrompts.values()).filter(entry => !entry.dismissed && (entry.prompts || []).length > 0);
-    if (visible.length === 0) {
-      bodyEl.className = 'lp-empty';
-      bodyEl.textContent = 'Sin capas activadas aún. Al activar una capa sus preguntas típicas aparecen aquí y permanecen visibles al apagarla para probar que ya no dispara tool calling.';
-      if (metaEl) metaEl.textContent = 'Activá una capa en Tool Tree para ver sus preguntas';
+  function renderLayerPromptsPanel(force) {
+    const bodyEl = $('layerPromptsBody');
+    const metaEl = $('lpSummaryMeta');
+    const visible = promptsTrayEntries();
+    const sig = JSON.stringify(visible.map(v => [v.name, v.loaded, (v.prompts || []).length])) + '|' + [...S.openGroups].join(',') + '|' + S.busy;
+    if (!force && sig === S.traySig) return;
+    S.traySig = sig;
+
+    if (!visible.length) {
+      bodyEl.innerHTML = '<div class="lp-empty">Sin capas activadas aún. Al activar una capa sus preguntas quedan fijadas acá para probarlas con ON y después con OFF.</div>';
+      metaEl.textContent = 'Activá una capa para ver sus preguntas';
       return;
     }
-
-    const onCount = visible.filter(v => v.loaded).length;
-    const offCount = visible.length - onCount;
-    if (metaEl) {
-      metaEl.textContent = `${onCount} ON · ${offCount} OFF fijada(s)`;
+    const on = visible.filter(v => v.loaded).length;
+    metaEl.textContent = `${on} ON · ${visible.length - on} OFF`;
+    if (!visible.some(v => S.openGroups.has(v.name))) {
+      const pick = visible.find(v => v.name === S.lastLayer) || visible[0];
+      S.openGroups.add(pick.name);
     }
 
-    bodyEl.className = '';
-    bodyEl.style.display = 'flex';
-    bodyEl.style.flexDirection = 'column';
-    bodyEl.style.gap = '7px';
     bodyEl.innerHTML = visible.map(layer => {
-      const isKnowledge = layer.pack_mode === 'knowledge';
-      const modePill = isKnowledge
-        ? '<span style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38);">📚 Conocimiento</span>'
-        : '';
-      const offHint = isKnowledge
-        ? 'Capa apagada — hacé clic de nuevo para comprobar que el modelo pierde el conocimiento especializado'
-        : 'Capa apagada — hacé clic de nuevo para comprobar que ya no dispara tool calling';
-      const badgeHtml = layer.loaded
-        ? `<button type="button" class="lp-badge-on lp-toggle-btn" data-toggle-layer="${escapeHtml(layer.name)}" title="Clic para apagar (OFF) la capa ${escapeHtml(layer.name)}">ON</button>`
-        : `<button type="button" class="lp-badge-off lp-toggle-btn" data-toggle-layer="${escapeHtml(layer.name)}" title="Clic para encender (ON) la capa ${escapeHtml(layer.name)}">OFF (capa apagada)</button><span class="lp-hint">${offHint}</span>`;
-      const chipsHtml = (layer.prompts || []).slice(0, 6).map((sp, idx) => {
-        const promptText = String(sp.prompt || '');
-        const toolTag = sp.expected_tool ? `<span class="lp-chip-tool">[${escapeHtml(sp.expected_tool)}]</span>` : '';
+      const know = layer.pack_mode === 'knowledge';
+      const open = S.openGroups.has(layer.name);
+      const kind = know ? `<span class="kind know">${ico('book', 'i-sm')}Conocimiento</span>` : `<span class="kind tool">${ico('wrench', 'i-sm')}Herramientas</span>`;
+      const badge = layer.loaded
+        ? `<button type="button" class="lp-toggle-btn lp-badge-on" data-toggle-layer="${escapeHtml(layer.name)}" title="Apagar la capa ${escapeHtml(layer.name)}">ON</button>`
+        : `<button type="button" class="lp-toggle-btn lp-badge-off" data-toggle-layer="${escapeHtml(layer.name)}" title="Encender la capa ${escapeHtml(layer.name)}">OFF (capa apagada)</button>`;
+      const hint = layer.loaded ? '' : `<div class="lp-hint">${know
+        ? 'Capa apagada: probá las mismas preguntas para ver que el modelo pierde el conocimiento especializado.'
+        : 'Capa apagada: probá las mismas preguntas para ver que ya no dispara tool calling.'}</div>`;
+      const chips = (layer.prompts || []).slice(0, 8).map((sp, idx) => {
+        const tool = sp.expected_tool ? `<span class="lp-chip-tool">${escapeHtml(sp.expected_tool)}</span>` : '';
+        const st = sp.state && Object.keys(sp.state).length ? `<span class="lp-chip-state" title="Incluye estado de muestra">+estado</span>` : '';
         return `<div class="lp-chip">
-          <button type="button" class="lp-chip-send" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Enviar esta pregunta ahora">${escapeHtml(promptText)}${toolTag}</button>
-          <button type="button" class="lp-chip-cmp" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Comparar ON vs OFF en un clic">⚖️ ON vs OFF</button>
+          <button type="button" class="lp-chip-send" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Enviar esta pregunta"${S.busy ? ' disabled' : ''}><span class="q">${escapeHtml(sp.prompt)}</span>${st}${tool}</button>
+          <button type="button" class="lp-chip-cmp" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Comparar ON vs OFF con esta pregunta"${S.busy ? ' disabled' : ''}>${ico('scale', 'i-sm')}ON/OFF</button>
         </div>`;
       }).join('');
-      return `<div class="lp-group ${layer.loaded ? '' : 'is-off'}">
+      return `<div class="lp-group${layer.loaded ? '' : ' is-off'}${open ? ' open' : ''}" data-group="${escapeHtml(layer.name)}">
         <div class="lp-group-head">
-          <div class="lp-group-title">
-            <span>${escapeHtml(layer.name)}</span>
-            ${modePill}
-            ${badgeHtml}
-          </div>
-          <button type="button" class="lp-dismiss-btn" data-dismiss="${escapeHtml(layer.name)}" title="Quitar preguntas fijadas de ${escapeHtml(layer.name)}">×</button>
+          <button type="button" class="lp-collapse" data-collapse="${escapeHtml(layer.name)}" aria-expanded="${open}">
+            ${ico('chev', 'chev')}<span class="lp-name">${escapeHtml(layer.name)}</span>${kind}<span class="lp-count">${(layer.prompts || []).length} preguntas</span>
+          </button>
+          ${badge}
+          <button type="button" class="lp-dismiss-btn" data-dismiss="${escapeHtml(layer.name)}" title="Quitar ${escapeHtml(layer.name)} de la bandeja">${ico('x', 'i-sm')}</button>
         </div>
-        <div class="lp-chips">${chipsHtml}</div>
+        ${hint}
+        <div class="lp-chips">${chips}</div>
       </div>`;
     }).join('');
-
-    bodyEl.querySelectorAll('.lp-chip-send').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const lName = btn.dataset.layer;
-        const idx = Number(btn.dataset.idx);
-        const layer = pinnedLayerPrompts.get(lName);
-        if (!layer || !layer.prompts?.[idx]) return;
-        lastInteractedLayer = lName;
-        const sp = layer.prompts[idx];
-        sendChat(sp.prompt, sp.state || null);
-      });
-    });
-
-    bodyEl.querySelectorAll('.lp-chip-cmp').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const lName = btn.dataset.layer;
-        const idx = Number(btn.dataset.idx);
-        const layer = pinnedLayerPrompts.get(lName);
-        if (!layer || !layer.prompts?.[idx]) return;
-        const sp = layer.prompts[idx];
-        compareLayerOnOff(layer, sp.prompt, sp.state || null);
-      });
-    });
-
-    bodyEl.querySelectorAll('.lp-toggle-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const lName = btn.dataset.toggleLayer;
-        if (!lName) return;
-        btn.disabled = true;
-        try {
-          await toggleLayerByName(lName);
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    });
-
-    bodyEl.querySelectorAll('.lp-dismiss-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const lName = btn.dataset.dismiss;
-        const layer = pinnedLayerPrompts.get(lName);
-        if (layer) {
-          layer.dismissed = true;
-          renderLayerPromptsPanel();
-        }
-      });
-    });
   }
 
-  const FALLBACK_BURST_PROMPTS = [
-    'Explain how CODI latent reasoning works.',
-    'Summarize the current engine state.',
-    'Check available tools in this session.',
-    'Give a concise status report.',
-    'List active capabilities.',
-    'Describe continuous batching in one sentence.',
-    'Provide a quick health check summary.',
-    'Respond in plain prose with a brief greeting.'
-  ];
-
-  function getBurstPrompts() {
-    const fromLayers = [];
-    for (const entry of pinnedLayerPrompts.values()) {
-      if (entry.loaded && Array.isArray(entry.prompts)) {
-        for (const sp of entry.prompts) {
-          if (sp && sp.prompt) fromLayers.push(sp.prompt);
-        }
-      }
+  $('layerPromptsBody').addEventListener('click', async (ev) => {
+    const t = ev.target.closest('button');
+    if (!t) return;
+    if (t.dataset.collapse) {
+      const n = t.dataset.collapse;
+      if (S.openGroups.has(n)) S.openGroups.delete(n); else S.openGroups.add(n);
+      renderLayerPromptsPanel(true);
+      return;
     }
-    return fromLayers.length ? fromLayers : FALLBACK_BURST_PROMPTS;
+    if (t.dataset.toggleLayer) {
+      t.disabled = true;
+      try { await toggleLayerByName(t.dataset.toggleLayer); } finally { t.disabled = false; }
+      return;
+    }
+    if (t.dataset.dismiss) {
+      const l = S.pinned.get(t.dataset.dismiss);
+      if (l) { l.dismissed = true; renderLayerPromptsPanel(true); }
+      return;
+    }
+    const lName = t.dataset.layer;
+    const layer = lName ? S.pinned.get(lName) : null;
+    const sp = layer?.prompts?.[Number(t.dataset.idx)];
+    if (!sp) return;
+    S.lastLayer = lName;
+    if (t.classList.contains('lp-chip-cmp')) compareLayerOnOff(layer, sp.prompt, sp.state || null);
+    else sendChat(sp.prompt, sp.state || null, `${ico('layers', 'i-sm')} ${escapeHtml(lName)}${sp.state && $('useStateCheck').checked ? ' · con estado de muestra' : ''}`);
+  });
+
+  const lpPanel = $('layerPromptsPanel');
+  if (localStorage.getItem('codi_lp_collapsed') === '1') { lpPanel.classList.add('collapsed'); $('lpToggle').setAttribute('aria-expanded', 'false'); }
+  $('lpToggle').addEventListener('click', () => {
+    const c = lpPanel.classList.toggle('collapsed');
+    $('lpToggle').setAttribute('aria-expanded', String(!c));
+    localStorage.setItem('codi_lp_collapsed', c ? '1' : '0');
+  });
+
+  function openLayerInTray(name) {
+    const e = S.pinned.get(name);
+    if (!e) return;
+    e.dismissed = false;
+    S.openGroups.add(name);
+    S.lastLayer = name;
+    lpPanel.classList.remove('collapsed');
+    $('lpToggle').setAttribute('aria-expanded', 'true');
+    renderLayerPromptsPanel(true);
+    const g = $('layerPromptsBody').querySelector(`[data-group="${CSS.escape(name)}"]`);
+    if (g) g.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    document.body.classList.remove('side-open');
   }
 
-  async function runBurst(n) {
-    burst4Btn.disabled = true;
-    burst8Btn.disabled = true;
-    burstBox.classList.add('visible');
-    burstSummary.textContent = `Disparando ráfaga simultánea de ${n} requests...`;
-    burstTbody.innerHTML = '';
-
-    const pool = getBurstPrompts();
-    const t0 = performance.now();
-    const tasks = Array.from({ length: n }, (_, i) => {
-      const prompt = pool[i % pool.length];
-      return fetch('v1/chat/completions', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({
-          messages: [{ role: 'user', content: buildUserPayload(prompt) }],
-          max_tokens: 64,
-          priority: 0,
-          stream: false
-        })
-      }).then(async r => {
-        const data = await r.json().catch(() => ({}));
-        return { idx: i + 1, prompt, ok: r.ok, status: r.status, data };
-      }).catch(err => ({ idx: i + 1, prompt, ok: false, status: 'ERR', error: err.message }));
-    });
-
-    const results = await Promise.all(tasks);
-    const wallMs = performance.now() - t0;
-    let totalToks = 0;
-    let okCount = 0;
-
-    burstTbody.innerHTML = results.map(r => {
-      if (r.ok && r.data.codi_metrics) {
-        okCount++;
-        const cm = r.data.codi_metrics;
-        const toks = r.data.usage?.completion_tokens || 0;
-        totalToks += toks;
-        return `<tr>
-          <td>#${r.idx}</td>
-          <td>${escapeHtml(r.prompt.slice(0, 40))}</td>
-          <td>${cm.ttft_ms}ms</td>
-          <td>${cm.total_ms}ms</td>
-          <td>${cm.decode_tps}</td>
-          <td>${escapeHtml(cm.batch_mode)} (b=${cm.max_batch_seen || 1})</td>
-          <td style="color:var(--green)">OK (${toks}t)</td>
-        </tr>`;
-      }
-      return `<tr>
-        <td>#${r.idx}</td>
-        <td>${escapeHtml(r.prompt.slice(0, 40))}</td>
-        <td colspan="4">${escapeHtml(r.data?.error?.message || r.error || 'Error')}</td>
-        <td style="color:var(--red)">HTTP ${r.status}</td>
-      </tr>`;
-    }).join('');
-
-    const aggTps = wallMs > 0 ? ((totalToks * 1000) / wallMs).toFixed(1) : '0.0';
-    burstSummary.textContent =
-      `Ráfaga ×${n}: ${okCount}/${n} OK | Wall: ${wallMs.toFixed(0)}ms | Tokens totales: ${totalToks} | Throughput agregado: ${aggTps} tok/s`;
-
-    burst4Btn.disabled = false;
-    burst8Btn.disabled = false;
+  // ------------------------------------------------------------ Layer rack
+  function setStatus(msg, tone) {
+    const el = $('ttStatusMsg');
+    el.style.color = tone === 'ok' ? 'var(--accent)' : tone === 'warn' ? 'var(--warn)' : tone === 'err' ? 'var(--danger)' : 'var(--text-3)';
+    el.textContent = msg;
   }
 
-  async function pollTelemetry() {
-    const statusPill = document.getElementById('statusPill');
-    const statusText = document.getElementById('statusText');
-    try {
-      const hResp = await fetch('health');
-      if (!hResp.ok) throw new Error('health failed');
-      const health = await hResp.json();
-      statusPill.classList.remove('offline');
-      statusText.textContent = 'ONLINE';
-      document.getElementById('hdrBackend').textContent = health.backend;
-      document.getElementById('hdrModel').textContent = health.model;
-
-      const sResp = await fetch('api/stats', { headers: authHeaders() });
-      if (sResp.ok) {
-        const st = await sResp.json();
-        const m = st.metrics;
-        const hw = st.hardware;
-        document.getElementById('hdrSlots').textContent = `${m.state_slots_used}/${m.state_slots_max}`;
-        document.getElementById('uptimeLbl').textContent = `${m.uptime_seconds}s`;
-        document.getElementById('kpiRunWait').textContent = `${m.num_requests_running} / ${m.num_requests_waiting}`;
-        document.getElementById('kpiBatch').textContent = String(m.batch_size_current);
-        document.getElementById('kpiTps').textContent = `${m.tokens_per_second_current} t/s`;
-        document.getElementById('kpiTtft').textContent = `${m.ttft_p50_ms} ms`;
-        document.getElementById('kpiGenToks').textContent = String(m.generation_tokens_total);
-        document.getElementById('kpiReqsOk').textContent = String(m.requests_total.ok || 0);
-        document.getElementById('kpiWeights').textContent = fmtBytes(hw.vram_weights_bytes);
-        document.getElementById('kpiState').textContent = fmtBytes(hw.vram_state_bytes);
-        const pct = m.state_slots_max > 0 ? Math.min(100, (m.state_slots_used / m.state_slots_max) * 100) : 0;
-        document.getElementById('slotsPct').textContent = `${m.state_slots_used}/${m.state_slots_max}`;
-        document.getElementById('slotsBarFill').style.width = pct + '%';
-
-        if (m.telemetry) {
-          const tel = m.telemetry;
-          const l2 = tel.hidden_l2_norm?.decode ?? tel.hidden_l2_norm?.codi ?? 0;
-          const maxA = tel.hidden_max_abs?.decode ?? tel.hidden_max_abs?.codi ?? 0;
-          document.getElementById('hsL2').textContent = Number(l2).toFixed(2);
-          document.getElementById('hsMaxAbs').textContent = Number(maxA).toFixed(2);
-          document.getElementById('hsMargin').textContent = Number(tel.logit_margin_last || 0).toFixed(2);
-          document.getElementById('hsEntropy').textContent = Number(tel.logit_entropy || 0).toFixed(2);
-          const anom = tel.numerical_anomalies_total || {};
-          const totAnom = (anom.nan || 0) + (anom.inf || 0) + (anom.overflow || 0);
-          const nanEl = document.getElementById('hsNanBadge');
-          nanEl.textContent = `NaN/Inf: ${totAnom}`;
-          nanEl.style.color = totAnom > 0 ? 'var(--red)' : 'var(--green)';
-        }
-
-        if (m.tooltree) {
-          document.getElementById('ttPacksCount').textContent = String(m.tooltree.loaded_packs || 0);
-          document.getElementById('ttMultiCount').textContent = String(m.tooltree.multi_branch_total || 0);
-        }
+  function syncPinned(catalog) {
+    for (const item of catalog) {
+      const existing = S.pinned.get(item.name);
+      const prompts = Array.isArray(item.sample_prompts) && item.sample_prompts.length ? item.sample_prompts : (existing?.prompts || []);
+      const base = {
+        name: item.name,
+        path: item.path || existing?.path || '',
+        pack_mode: item.pack_mode || existing?.pack_mode || 'tool',
+        tools: item.tools || existing?.tools || [],
+        prompts,
+      };
+      if (item.loaded) {
+        const justOn = !existing || !existing.loaded;
+        S.pinned.set(item.name, { ...base, pack_id: item.pack_id || null, loaded: true, dismissed: justOn ? false : Boolean(existing?.dismissed) });
+        if (justOn && existing) S.openGroups.add(item.name);
+        if (!S.lastLayer) S.lastLayer = item.name;
+      } else if (existing) {
+        S.pinned.set(item.name, { ...existing, ...base, pack_id: null, loaded: false });
       }
-
-      await refreshToolpacks();
-
-      const tResp = await fetch('api/telemetry?limit=40', { headers: authHeaders() });
-      if (tResp.ok) {
-        const tData = await tResp.json();
-        const evs = tData.events || [];
-        if (evs.length >= 2) {
-          const w = 280, h = 50, pad = 3;
-          const margins = evs.map(e => Number(e.logit_margin || 0));
-          const norms = evs.map(e => Number(e.hidden_l2_norm || 0));
-          const maxM = Math.max(1, ...margins);
-          const maxN = Math.max(1, ...norms);
-          const toPts = (arr, maxV) => arr.map((v, i) => {
-            const x = ((i / (arr.length - 1)) * (w - pad * 2) + pad).toFixed(1);
-            const y = (h - pad - (v / maxV) * (h - pad * 2)).toFixed(1);
-            return `${x},${y}`;
-          }).join(' ');
-          document.getElementById('sparkMarginLine').setAttribute('points', toPts(margins, maxM));
-          document.getElementById('sparkNormLine').setAttribute('points', toPts(norms, maxN));
-        }
-      }
-
-      if (document.getElementById('rawPromDetails').open) {
-        const pResp = await fetch('metrics');
-        if (pResp.ok) {
-          document.getElementById('rawPromPre').textContent = await pResp.text();
-        }
-      }
-    } catch (_) {
-      statusPill.classList.add('offline');
-      statusText.textContent = 'OFFLINE';
     }
   }
 
-  async function refreshToolpacks() {
-    const listEl = document.getElementById('toolpackList');
+  function renderLeaf(item, nested) {
+    const know = item.pack_mode === 'knowledge';
+    const realTools = (item.tools || []).filter(t => t !== 'ask_clarification');
+    const sizeMb = ((item.file_bytes || 0) / 1048576).toFixed(1);
+    const meta = item.loaded
+      ? `Activa · ${sizeMb} MiB · r=${item.lora_rank_max || 0} · id ${item.pack_id}`
+      : `Apagada · ${sizeMb} MiB`;
+    const hasPrompts = (item.sample_prompts || []).length > 0;
+    const tools = realTools.length
+      ? `<div class="tools-list">${realTools.map(t => `<button type="button" class="tool-pill" data-tool-probe="${escapeHtml(t)}" data-branch="${escapeHtml(item.name)}" title="Escribir una pregunta típica para ${escapeHtml(t)}">${escapeHtml(t)}</button>`).join('')}</div>`
+      : '';
+    return `<div class="layer${item.loaded ? ' on' : ''}${know ? ' know' : ''}${nested ? ' nested' : ''}">
+      <span class="switch${know ? ' info' : ''}"><input type="checkbox" class="tt-toggle-chk" ${item.loaded ? 'checked' : ''}
+        data-path="${escapeHtml(item.path || '')}" data-pack-id="${item.pack_id || ''}" data-name="${escapeHtml(item.name)}"
+        aria-label="${item.loaded ? 'Apagar' : 'Encender'} capa ${escapeHtml(item.name)}" /><span class="track"></span></span>
+      <div class="layer-info">
+        <div class="layer-name"><span class="n">${escapeHtml(item.name)}</span>${know ? `<span class="kind know">${ico('book', 'i-sm')}Conocimiento</span>` : ''}</div>
+        <div class="layer-meta">${escapeHtml(meta)}</div>
+      </div>
+      <button type="button" class="layer-ask" data-open-tray="${escapeHtml(item.name)}" title="${hasPrompts ? 'Ver sus preguntas típicas' : 'Sin preguntas típicas'}"${hasPrompts ? '' : ' disabled'}>${ico('list')}</button>
+      ${tools}
+    </div>`;
+  }
+
+  function renderRack(catalog) {
+    const listEl = $('toolpackList');
+    if (!catalog.length) {
+      listEl.innerHTML = '<div class="muted" style="font-size:12.5px">Sin .toolpack disponibles (modo base / prosa). Cargá uno por ruta.</div>';
+      return;
+    }
+    const roots = catalog.filter(it => !it.parent_branch);
+    const groups = {};
+    catalog.filter(it => it.parent_branch).forEach(it => { (groups[it.parent_branch] = groups[it.parent_branch] || []).push(it); });
+    let html = roots.map(it => renderLeaf(it, false)).join('');
+    Object.entries(groups).sort((a, b) => a[0].localeCompare(b[0])).forEach(([g, items]) => {
+      const n = items.filter(i => i.loaded).length;
+      html += `<div class="rack-group">
+        <span class="switch"><input type="checkbox" class="tt-group-chk" ${n === items.length ? 'checked' : ''} data-group="${escapeHtml(g)}" data-partial="${n > 0 && n < items.length ? '1' : '0'}" aria-label="Encender o apagar el sub-árbol ${escapeHtml(g)}" /><span class="track"></span></span>
+        <span>${escapeHtml(g)} · ${n}/${items.length} activas</span><span class="line"></span>
+      </div>`;
+      html += items.map(it => renderLeaf(it, true)).join('');
+    });
+    listEl.innerHTML = html;
+    listEl.querySelectorAll('.tt-group-chk').forEach(c => { if (c.dataset.partial === '1') c.indeterminate = true; });
+  }
+
+  async function refreshToolpacks(force) {
     try {
       const resp = await fetch('v1/toolpacks', { headers: authHeaders() });
       if (!resp.ok) return;
       const payload = await resp.json();
-      const dpChk = document.getElementById('disableProseChk');
-      if (dpChk && payload.router_config) {
-        dpChk.checked = Boolean(payload.router_config.disable_prose);
-      }
+      const dp = $('disableProseChk');
+      if (dp && payload.router_config && document.activeElement !== dp) dp.checked = Boolean(payload.router_config.disable_prose);
       const packs = payload.data || [];
-      lastActivePacks = packs.map(p => p.branch_name);
+      S.activePacks = packs.map(p => p.branch_name);
       const catalog = payload.catalog || packs.map(p => ({
-        name: p.branch_name,
-        path: p.path || '',
-        file_bytes: p.file_bytes || 0,
-        loaded: true,
-        pack_id: p.pack_id,
-        lora_rank_max: p.lora_rank_max || 0,
-        parent_branch: p.parent_branch || '',
-        pack_mode: p.pack_mode || 'tool',
-        sample_prompts: p.sample_prompts || []
+        name: p.branch_name, path: p.path || '', file_bytes: p.file_bytes || 0, loaded: true, pack_id: p.pack_id,
+        lora_rank_max: p.lora_rank_max || 0, parent_branch: p.parent_branch || '', pack_mode: p.pack_mode || 'tool',
+        sample_prompts: p.sample_prompts || [], tools: p.tools || []
       }));
-      catalogByName.clear();
-      for (const item of catalog) {
-        catalogByName.set(item.name, item);
-        const existing = pinnedLayerPrompts.get(item.name);
-        const prompts = Array.isArray(item.sample_prompts) && item.sample_prompts.length
-          ? item.sample_prompts
-          : (existing?.prompts || []);
-        const packMode = item.pack_mode || existing?.pack_mode || 'tool';
-        if (item.loaded) {
-          const justActivated = !existing || !existing.loaded;
-          pinnedLayerPrompts.set(item.name, {
-            name: item.name,
-            path: item.path || existing?.path || '',
-            pack_id: item.pack_id || null,
-            pack_mode: packMode,
-            loaded: true,
-            prompts,
-            dismissed: justActivated ? false : Boolean(existing?.dismissed)
-          });
-          if (!lastInteractedLayer) lastInteractedLayer = item.name;
-        } else if (existing) {
-          // CRITICAL: keep pinned prompts visible when layer is turned OFF!
-          pinnedLayerPrompts.set(item.name, {
-            ...existing,
-            path: item.path || existing.path || '',
-            pack_id: null,
-            pack_mode: packMode,
-            loaded: false,
-            prompts
-          });
-        }
-      }
-      renderLayerPromptsPanel();
-      document.getElementById('ttPacksCount').textContent = `${packs.length}/${catalog.length}`;
-      if (catalog.length === 0) {
-        listEl.innerHTML = '<div class="tt-meta">Sin .toolpack disponibles (modo base / prosa)</div>';
-        return;
-      }
-      const rootItems = catalog.filter(it => !it.parent_branch);
-      const groups = {};
-      catalog.filter(it => it.parent_branch).forEach(it => {
-        const g = it.parent_branch;
-        if (!groups[g]) groups[g] = [];
-        groups[g].push(it);
-      });
-
-      const renderLeaf = (item, indented) => {
-        const indent = indented ? 'padding-left:20px;border-left:2px solid rgba(167,139,250,0.35);margin-left:8px;' : '';
-        const sizeMb = ((item.file_bytes || 0) / (1024 * 1024)).toFixed(1);
-        const checked = item.loaded ? 'checked' : '';
-        const stateColor = item.loaded ? 'var(--green)' : 'var(--muted)';
-        const stateLabel = item.loaded ? `ACTIVA · id=${item.pack_id} · r=${item.lora_rank_max}` : 'inactiva (clic para cargar)';
-        const realTools = (item.tools || []).filter(t => t !== 'ask_clarification');
-        const isKnowledge = item.pack_mode === 'knowledge';
-        const modePill = isKnowledge
-          ? '<span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38);vertical-align:middle;">📚 Conocimiento</span>'
-          : '';
-        const chipsHtml = realTools.length
-          ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;padding-left:23px;">${realTools.map(t => `<button type="button" class="burst-btn tt-probe-btn" data-branch="${escapeHtml(item.name)}" data-tool="${escapeHtml(t)}" style="padding:1px 6px;font-size:10px;opacity:.9;" title="Enviar pregunta de prueba para ${escapeHtml(t)}">⚡ ${escapeHtml(t)}</button>`).join('')}</div>`
-          : '';
-        return `<div class="tt-item" style="${indent};opacity:${item.loaded ? '1' : '0.72'};flex-direction:column;align-items:stretch;">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
-              <input type="checkbox" class="tt-toggle-chk" ${checked}
-                data-path="${escapeHtml(item.path)}"
-                data-pack-id="${item.pack_id || ''}"
-                data-name="${escapeHtml(item.name)}"
-                style="width:15px;height:15px;accent-color:var(--green);cursor:pointer;flex-shrink:0;" />
-              <div class="tt-item-info">
-                <span class="tt-branch">${escapeHtml(item.name)}${modePill}</span>
-                <span class="tt-meta" style="color:${stateColor}">${sizeMb} MiB · ${stateLabel}</span>
-              </div>
-            </label>
-            <button type="button" class="burst-btn tt-probe-btn" data-branch="${escapeHtml(item.name)}" data-tool="${escapeHtml(realTools[0] || item.name)}" style="padding:2px 7px;font-size:10.5px;flex-shrink:0;" title="Probar esta capa ahora">⚡ Probar</button>
-          </div>
-          ${chipsHtml}
-        </div>`;
-      };
-
-      let html = rootItems.map(it => renderLeaf(it, false)).join('');
-      Object.entries(groups).sort((a, b) => a[0].localeCompare(b[0])).forEach(([gName, items]) => {
-        const nLoaded = items.filter(it => it.loaded).length;
-        const allOn = nLoaded === items.length;
-        const partial = nLoaded > 0 && nLoaded < items.length;
-        html += `<div class="tt-item" style="background:rgba(139,92,246,0.08);border:1px dashed rgba(167,139,250,0.45);margin-top:6px;">
-          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
-            <input type="checkbox" class="tt-group-chk" ${allOn ? 'checked' : ''}
-              data-group="${escapeHtml(gName)}"
-              data-partial="${partial ? '1' : '0'}"
-              style="width:15px;height:15px;accent-color:#a78bfa;cursor:pointer;flex-shrink:0;" />
-            <div class="tt-item-info">
-              <span class="tt-branch" style="color:#c4b5fd;">▸ ${escapeHtml(gName)} <span style="font-weight:400;font-size:11px;opacity:.8;">(sub-router)</span></span>
-              <span class="tt-meta" style="color:${nLoaded > 0 ? '#c4b5fd' : 'var(--muted)'}">${nLoaded}/${items.length} hojas activas · clic para ${allOn ? 'bajar' : 'subir'} en cascada</span>
-            </div>
-          </label>
-        </div>`;
-        html += items.map(it => renderLeaf(it, true)).join('');
-      });
-
-      listEl.innerHTML = html;
-      listEl.querySelectorAll('.tt-probe-btn').forEach(btn => {
-        btn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          const tName = ev.currentTarget.dataset.tool || '';
-          const bName = ev.currentTarget.dataset.branch || '';
-          const human = tName.replace(/_/g, ' ');
-          const sample = tName === 'escalate'
-            ? 'Necesito hablar con un operador humano urgente por un problema complejo.'
-            : `Por favor ejecutá ${human} en el sistema (${bName}).`;
-          promptInput.value = sample;
-          sendChat();
-        });
-      });
-
-      listEl.querySelectorAll('.tt-group-chk').forEach(gchk => {
-        if (gchk.dataset.partial === '1') gchk.indeterminate = true;
-        gchk.addEventListener('change', async (ev) => {
-          const el = ev.currentTarget;
-          const gName = el.dataset.group;
-          const stEl = document.getElementById('ttStatusMsg');
-          el.disabled = true;
-          try {
-            stEl.style.color = 'var(--muted)';
-            stEl.textContent = `${el.checked ? 'Activando' : 'Bajando'} sub-árbol ${gName}...`;
-            const r = await fetch('v1/toolpacks/group', {
-              method: 'POST',
-              headers: authHeaders(),
-              body: JSON.stringify({ parent_branch: gName, loaded: el.checked })
-            });
-            const d = await r.json().catch(() => ({}));
-            if (!r.ok) {
-              stEl.style.color = 'var(--red)';
-              stEl.textContent = `Error: ${d.error?.message || r.statusText}`;
-              return;
-            }
-            stEl.style.color = el.checked ? 'var(--green)' : 'var(--amber)';
-            stEl.textContent = `Sub-árbol ${gName}: ${(d.affected || []).length} hoja(s) ${el.checked ? 'activadas' : 'bajadas'}`;
-          } finally {
-            el.disabled = false;
-            await refreshToolpacks();
-          }
-        });
-      });
-      listEl.querySelectorAll('.tt-toggle-chk').forEach(chk => {
-        chk.addEventListener('change', async (ev) => {
-          const el = ev.currentTarget;
-          const stEl = document.getElementById('ttStatusMsg');
-          lastInteractedLayer = el.dataset.name || lastInteractedLayer;
-          el.disabled = true;
-          try {
-            if (el.checked) {
-              const path = el.dataset.path;
-              if (!path) {
-                el.checked = false;
-                stEl.style.color = 'var(--red)';
-                stEl.textContent = 'Sin ruta de archivo para recargar esta capa';
-                return;
-              }
-              stEl.style.color = 'var(--muted)';
-              stEl.textContent = `Cargando ${el.dataset.name}...`;
-              const r = await fetch('v1/toolpacks/load', {
-                method: 'POST',
-                headers: authHeaders(),
-                body: JSON.stringify({ path })
-              });
-              const d = await r.json().catch(() => ({}));
-              if (!r.ok) {
-                el.checked = false;
-                stEl.style.color = 'var(--red)';
-                stEl.textContent = `Error: ${d.error?.message || r.statusText}`;
-                return;
-              }
-              const loadedName = d.toolpack?.branch_name || el.dataset.name;
-              const sp = d.sample_prompts || d.toolpack?.sample_prompts || catalogByName.get(loadedName)?.sample_prompts || [];
-              pinnedLayerPrompts.set(loadedName, {
-                name: loadedName,
-                path,
-                pack_id: d.toolpack?.pack_id || null,
-                loaded: true,
-                prompts: sp,
-                dismissed: false
-              });
-              renderLayerPromptsPanel();
-              stEl.style.color = 'var(--green)';
-              stEl.textContent = `Capa activada: ${loadedName}`;
-            } else {
-              const pid = Number(el.dataset.packId);
-              if (pid > 0) {
-                await unloadToolpack(pid);
-              }
-            }
-          } finally {
-            el.disabled = false;
-            await refreshToolpacks();
-          }
-        });
-      });
+      S.catalog.clear();
+      for (const it of catalog) S.catalog.set(it.name, it);
+      syncPinned(catalog);
+      $('ttPacksCount').textContent = `${packs.length}/${catalog.length}`;
+      $('activeLayersLbl').textContent = packs.length ? `· ${packs.length} capa${packs.length > 1 ? 's' : ''} activa${packs.length > 1 ? 's' : ''}` : '· solo modelo base';
+      const sig = JSON.stringify(catalog.map(c => [c.name, c.loaded, c.pack_id, c.lora_rank_max, (c.sample_prompts || []).length, c.parent_branch]));
+      if (force || sig !== S.rackSig) { S.rackSig = sig; renderRack(catalog); }
+      renderLayerPromptsPanel(force);
     } catch (_) {}
   }
 
-  async function loadToolpackFromInput() {
-    const inp = document.getElementById('toolpackPathInput');
-    const stEl = document.getElementById('ttStatusMsg');
-    const path = (inp.value || '').trim();
-    if (!path) {
-      stEl.style.color = 'var(--red)';
-      stEl.textContent = 'Ingresá la ruta del .toolpack';
-      return;
-    }
-    stEl.style.color = 'var(--muted)';
-    stEl.textContent = 'Cargando...';
+  async function loadLayer(path, name) {
+    setStatus(`Cargando ${name || path}…`);
+    const r = await fetch('v1/toolpacks/load', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ path }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { setStatus(`No se pudo cargar: ${d.error?.message || r.statusText}`, 'err'); return null; }
+    const loadedName = d.toolpack?.branch_name || name || path;
+    const cat = S.catalog.get(loadedName);
+    const sp = d.sample_prompts || d.toolpack?.sample_prompts || cat?.sample_prompts || S.pinned.get(loadedName)?.prompts || [];
+    S.pinned.set(loadedName, {
+      name: loadedName, path, pack_id: d.toolpack?.pack_id || null,
+      pack_mode: d.toolpack?.pack_mode || cat?.pack_mode || 'tool', tools: cat?.tools || [],
+      loaded: true, prompts: sp, dismissed: false
+    });
+    S.openGroups.add(loadedName);
+    S.lastLayer = loadedName;
+    setStatus(`Capa encendida: ${loadedName}`, 'ok');
+    return loadedName;
+  }
+
+  async function unloadToolpack(packId, name) {
     try {
-      const resp = await fetch('v1/toolpacks/load', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ path })
-      });
+      const resp = await fetch(`v1/toolpacks/${packId}`, { method: 'DELETE', headers: authHeaders() });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        stEl.style.color = 'var(--red)';
-        stEl.textContent = `HTTP ${resp.status}: ${data.error?.message || resp.statusText}`;
-        return;
-      }
-      inp.value = '';
-      const loadedName = data.toolpack?.branch_name || path;
-      const sp = data.sample_prompts || data.toolpack?.sample_prompts || [];
-      if (loadedName) {
-        lastInteractedLayer = loadedName;
-        pinnedLayerPrompts.set(loadedName, {
-          name: loadedName,
-          path,
-          pack_id: data.toolpack?.pack_id || null,
-          loaded: true,
-          prompts: sp,
-          dismissed: false
-        });
-        renderLayerPromptsPanel();
-      }
-      stEl.style.color = 'var(--green)';
-      stEl.textContent = `Cargado: ${loadedName}`;
-      await refreshToolpacks();
-    } catch (e) {
-      stEl.style.color = 'var(--red)';
-      stEl.textContent = `Error: ${e.message}`;
-    }
+      if (!resp.ok) { setStatus(`No se pudo apagar: ${data.error?.message || resp.statusText}`, 'err'); return; }
+      setStatus(`Capa apagada: ${name || 'pack ' + packId}`, 'warn');
+    } catch (e) { setStatus(`Error: ${e.message}`, 'err'); }
   }
 
   async function toggleLayerByName(layerName) {
-    const stEl = document.getElementById('ttStatusMsg');
-    const cat = catalogByName.get(layerName);
-    const pin = pinnedLayerPrompts.get(layerName);
+    const cat = S.catalog.get(layerName);
+    const pin = S.pinned.get(layerName);
     const isLoaded = Boolean(cat ? cat.loaded : pin?.loaded);
     const packId = Number(cat?.pack_id || pin?.pack_id || 0);
     const path = String(cat?.path || pin?.path || '');
-    lastInteractedLayer = layerName || lastInteractedLayer;
+    S.lastLayer = layerName || S.lastLayer;
     try {
-      if (isLoaded) {
-        if (packId > 0) {
-          await unloadToolpack(packId);
-        }
-      } else {
-        if (!path) {
-          if (stEl) {
-            stEl.style.color = 'var(--red)';
-            stEl.textContent = 'Sin ruta de archivo para recargar esta capa';
-          }
-          return;
-        }
-        if (stEl) {
-          stEl.style.color = 'var(--muted)';
-          stEl.textContent = `Cargando ${layerName}...`;
-        }
-        const r = await fetch('v1/toolpacks/load', {
-          method: 'POST',
-          headers: authHeaders(),
-          body: JSON.stringify({ path })
-        });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          if (stEl) {
-            stEl.style.color = 'var(--red)';
-            stEl.textContent = `Error: ${d.error?.message || r.statusText}`;
-          }
-          return;
-        }
-        const loadedName = d.toolpack?.branch_name || layerName;
-        const sp = d.sample_prompts || d.toolpack?.sample_prompts || cat?.sample_prompts || pin?.prompts || [];
-        pinnedLayerPrompts.set(loadedName, {
-          name: loadedName,
-          path,
-          pack_id: d.toolpack?.pack_id || null,
-          pack_mode: d.toolpack?.pack_mode || cat?.pack_mode || pin?.pack_mode || 'tool',
-          loaded: true,
-          prompts: sp,
-          dismissed: false
-        });
-        renderLayerPromptsPanel();
-        if (stEl) {
-          stEl.style.color = 'var(--green)';
-          stEl.textContent = `Capa activada: ${loadedName}`;
-        }
-      }
+      if (isLoaded) { if (packId > 0) await unloadToolpack(packId, layerName); }
+      else if (!path) setStatus('Sin ruta de archivo para recargar esta capa', 'err');
+      else await loadLayer(path, layerName);
     } finally {
-      await refreshToolpacks();
+      await refreshToolpacks(true);
     }
   }
 
-  async function unloadToolpack(packId) {
-    const stEl = document.getElementById('ttStatusMsg');
-    try {
-      const resp = await fetch(`v1/toolpacks/${packId}`, {
-        method: 'DELETE',
-        headers: authHeaders()
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        stEl.style.color = 'var(--red)';
-        stEl.textContent = `HTTP ${resp.status}: ${data.error?.message || resp.statusText}`;
-        return;
-      }
-      stEl.style.color = 'var(--amber)';
-      stEl.textContent = `Descargado pack_id=${packId}`;
-      await refreshToolpacks();
-    } catch (e) {
-      stEl.style.color = 'var(--red)';
-      stEl.textContent = `Error: ${e.message}`;
-    }
-  }
-
-  sendBtn.addEventListener('click', () => sendChat());
-  document.getElementById('compareComposerBtn')?.addEventListener('click', () => {
-    const txt = (promptInput.value || lastPromptText || '').trim();
-    if (!txt) return;
-    const target = pinnedLayerPrompts.get(lastInteractedLayer)
-      || Array.from(pinnedLayerPrompts.values()).find(x => !x.dismissed)
-      || Array.from(catalogByName.values())[0];
-    if (!target) {
-      appendMessage('assistant', 'Activá o cargá al menos una capa .toolpack para comparar ON vs OFF.');
-      return;
-    }
-    compareLayerOnOff(target, txt, null);
-  });
-  document.getElementById('loadToolpackBtn').addEventListener('click', () => loadToolpackFromInput());
-  const disableProseChk = document.getElementById('disableProseChk');
-  if (disableProseChk) {
-    disableProseChk.addEventListener('change', async () => {
-      const stEl = document.getElementById('ttStatusMsg');
-      disableProseChk.disabled = true;
+  $('toolpackList').addEventListener('change', async (ev) => {
+    const el = ev.target;
+    if (el.classList.contains('tt-toggle-chk')) {
+      el.disabled = true;
       try {
-        const resp = await fetch('v1/router/config', {
-          method: 'POST',
-          headers: authHeaders(),
-          body: JSON.stringify({ disable_prose: disableProseChk.checked })
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          disableProseChk.checked = !disableProseChk.checked;
-          stEl.style.color = 'var(--red)';
-          stEl.textContent = `Error: ${data.error?.message || resp.statusText}`;
-          return;
+        if (el.checked) {
+          if (!el.dataset.path) { el.checked = false; setStatus('Sin ruta de archivo para recargar esta capa', 'err'); return; }
+          await loadLayer(el.dataset.path, el.dataset.name);
+        } else {
+          const pid = Number(el.dataset.packId);
+          if (pid > 0) await unloadToolpack(pid, el.dataset.name);
         }
-        stEl.style.color = disableProseChk.checked ? 'var(--amber)' : 'var(--green)';
-        stEl.textContent = disableProseChk.checked
-          ? 'Prosa bloqueada (solo tools / derivación)'
-          : 'Prosa habilitada (modo normal)';
       } finally {
-        disableProseChk.disabled = false;
+        el.disabled = false;
+        await refreshToolpacks(true);
       }
-    });
+    } else if (el.classList.contains('tt-group-chk')) {
+      const g = el.dataset.group;
+      el.disabled = true;
+      try {
+        setStatus(`${el.checked ? 'Encendiendo' : 'Apagando'} sub-árbol ${g}…`);
+        const r = await fetch('v1/toolpacks/group', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ parent_branch: g, loaded: el.checked }) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) { setStatus(`Error: ${d.error?.message || r.statusText}`, 'err'); return; }
+        setStatus(`Sub-árbol ${g}: ${(d.affected || []).length} capa(s) ${el.checked ? 'encendidas' : 'apagadas'}`, el.checked ? 'ok' : 'warn');
+      } finally {
+        el.disabled = false;
+        await refreshToolpacks(true);
+      }
+    }
+  });
+
+  $('toolpackList').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if (b.dataset.openTray) { openLayerInTray(b.dataset.openTray); return; }
+    if (b.dataset.toolProbe) {
+      const layer = S.catalog.get(b.dataset.branch) || S.pinned.get(b.dataset.branch);
+      const prompts = layer?.sample_prompts || layer?.prompts || [];
+      const sp = prompts.find(p => p.expected_tool === b.dataset.toolProbe);
+      if (sp) {
+        S.lastLayer = b.dataset.branch;
+        sendChat(sp.prompt, sp.state || null, `${ico('layers', 'i-sm')} ${escapeHtml(b.dataset.branch)} · ${escapeHtml(b.dataset.toolProbe)}`);
+        document.body.classList.remove('side-open');
+      } else {
+        promptInput.value = '';
+        promptInput.placeholder = `Escribí un pedido para ${b.dataset.toolProbe}…`;
+        promptInput.focus();
+      }
+    }
+  });
+
+  async function loadToolpackFromInput() {
+    const inp = $('toolpackPathInput');
+    const path = (inp.value || '').trim();
+    if (!path) { setStatus('Ingresá la ruta del .toolpack', 'err'); return; }
+    try {
+      const n = await loadLayer(path, '');
+      if (n) inp.value = '';
+    } catch (e) { setStatus(`Error: ${e.message}`, 'err'); }
+    await refreshToolpacks(true);
   }
 
-  let lastPromptText = '';
-  let abRuns = [];
-  let lastActivePacks = [];
+  $('loadToolpackBtn').addEventListener('click', loadToolpackFromInput);
+  $('toolpackPathInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); loadToolpackFromInput(); } });
 
+  const disableProseChk = $('disableProseChk');
+  disableProseChk.addEventListener('change', async () => {
+    disableProseChk.disabled = true;
+    try {
+      const resp = await fetch('v1/router/config', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ disable_prose: disableProseChk.checked }) });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) { disableProseChk.checked = !disableProseChk.checked; setStatus(`Error: ${data.error?.message || resp.statusText}`, 'err'); return; }
+      setStatus(disableProseChk.checked ? 'Prosa bloqueada: solo herramientas' : 'Prosa habilitada', disableProseChk.checked ? 'warn' : 'ok');
+    } finally { disableProseChk.disabled = false; }
+  });
+
+  // -------------------------------------------------------------- A/B list
   function recordAbRun(promptTxt, outTxt, metrics) {
-    lastPromptText = promptTxt || lastPromptText;
+    S.lastPrompt = promptTxt || S.lastPrompt;
     const fnM = String(outTxt || '').match(/<function=([^>\s]+)>/);
-    const outcome = fnM ? fnM[1] : 'prosa';
-    const ttft = Number(metrics?.ttft_ms || 0);
-    const tps = Number(metrics?.decode_tps || 0);
-    const margin = Number(document.getElementById('hsMargin')?.textContent || 0);
-    const entropy = Number(document.getElementById('hsEntropy')?.textContent || 0);
-    abRuns.unshift({
-      packs: lastActivePacks.slice(),
-      noProse: Boolean(document.getElementById('disableProseChk')?.checked),
-      outcome,
-      ttft,
-      tps,
-      margin,
-      entropy
+    S.abRuns.unshift({
+      packs: S.activePacks.slice(),
+      noProse: Boolean($('disableProseChk')?.checked),
+      outcome: fnM ? fnM[1] : 'prosa',
+      ttft: Number(metrics?.ttft_ms || 0),
+      tps: Number(metrics?.decode_tps || 0),
     });
-    if (abRuns.length > 6) abRuns = abRuns.slice(0, 6);
+    if (S.abRuns.length > 8) S.abRuns = S.abRuns.slice(0, 8);
     renderAbCompare();
   }
 
   function renderAbCompare() {
-    const el = document.getElementById('abCompareList');
-    if (!el) return;
-    if (!abRuns.length) {
-      el.innerHTML = '<div class="tt-meta">Enviá un prompt, tildá/destildá capas y tocá 🔁 Re-probar para comparar TTFT, tok/s, confianza y tool llamada.</div>';
+    const el = $('abCompareList');
+    if (!S.abRuns.length) {
+      el.innerHTML = '<div class="muted" style="font-size:12px">Enviá un prompt, encendé o apagá capas y tocá «Re-probar último» para comparar TTFT, tok/s y resultado.</div>';
       return;
     }
-    el.innerHTML = abRuns.map((r, i) => {
-      const prev = abRuns[i + 1];
-      const dTtft = prev ? (r.ttft - prev.ttft) : null;
-      const dTps = prev ? (r.tps - prev.tps) : null;
-      const ttftTag = dTtft !== null
-        ? `<span style="color:${dTtft <= 0 ? 'var(--green)' : 'var(--red)'}">(${dTtft <= 0 ? '' : '+'}${dTtft.toFixed(1)})</span>`
-        : '';
-      const tpsTag = dTps !== null
-        ? `<span style="color:${dTps >= 0 ? 'var(--green)' : 'var(--red)'}">(${dTps >= 0 ? '+' : ''}${dTps.toFixed(0)})</span>`
-        : '';
-      const pkLbl = r.packs.length ? `${r.packs.length} capas (${r.packs.join(', ')})` : '0 capas (base)';
-      const outColor = r.outcome === 'prosa' ? 'var(--muted)' : 'var(--green)';
-      return `<div style="padding:5px 7px;border-radius:5px;background:rgba(15,23,42,0.65);border:1px solid ${i === 0 ? 'rgba(56,189,248,0.45)' : 'var(--border)'};">
-        <div style="display:flex;justify-content:space-between;gap:6px;">
-          <strong style="color:${outColor};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">→ ${escapeHtml(r.outcome)}</strong>
-          <span style="color:var(--muted);white-space:nowrap;">${r.ttft.toFixed(0)}ms ${ttftTag} · ${r.tps.toFixed(0)} t/s ${tpsTag}</span>
-        </div>
-        <div style="color:var(--muted);font-size:10.5px;margin-top:2px;display:flex;justify-content:space-between;gap:6px;">
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(pkLbl)}${r.noProse ? ' · no-prose' : ''}</span>
-          <span style="white-space:nowrap;">m=${r.margin.toFixed(1)} H=${r.entropy.toFixed(2)}</span>
-        </div>
+    el.innerHTML = S.abRuns.map((r, i) => {
+      const prev = S.abRuns[i + 1];
+      const dT = prev ? r.ttft - prev.ttft : null;
+      const dS = prev ? r.tps - prev.tps : null;
+      const tT = dT === null ? '' : ` <span class="${dT <= 0 ? 'delta-good' : 'delta-bad'}">${dT <= 0 ? '' : '+'}${dT.toFixed(0)}</span>`;
+      const tS = dS === null ? '' : ` <span class="${dS >= 0 ? 'delta-good' : 'delta-bad'}">${dS >= 0 ? '+' : ''}${dS.toFixed(0)}</span>`;
+      const pk = r.packs.length ? `${r.packs.length} capas: ${r.packs.join(', ')}` : 'solo base';
+      return `<div class="ab-run${i === 0 ? ' latest' : ''}">
+        <div class="r1"><strong class="ellip" style="color:${r.outcome === 'prosa' ? 'var(--text-2)' : 'var(--accent)'}">${escapeHtml(r.outcome)}</strong><span class="num">${r.ttft.toFixed(0)} ms${tT} · ${r.tps.toFixed(0)} t/s${tS}</span></div>
+        <div class="r2"><span class="ellip">${escapeHtml(pk)}${r.noProse ? ' · sin prosa' : ''}</span></div>
       </div>`;
     }).join('');
   }
 
-  document.getElementById('replayPromptBtn')?.addEventListener('click', () => {
-    if (!lastPromptText) return;
-    promptInput.value = lastPromptText;
-    sendChat();
-  });
-  document.getElementById('clearAbBtn')?.addEventListener('click', () => {
-    abRuns = [];
-    renderAbCompare();
-  });
+  $('replayPromptBtn').addEventListener('click', () => { if (S.lastPrompt) sendChat(S.lastPrompt); });
+  $('clearAbBtn').addEventListener('click', () => { S.abRuns = []; renderAbCompare(); });
 
-  document.getElementById('toolpackPathInput').addEventListener('keydown', e => {
-    if (e.key === 'Enter') { e.preventDefault(); loadToolpackFromInput(); }
-  });
-  clearBtn.addEventListener('click', () => { chatHistory = []; chatLog.innerHTML = ''; burstBox.classList.remove('visible'); });
-  document.getElementById('useSysPromptCheck').addEventListener('change', e => {
-    document.getElementById('sysPromptWrap').style.display = e.target.checked ? 'block' : 'none';
-  });
-  promptInput.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
-  });
-  document.querySelectorAll('.quick-btn').forEach(btn => {
-    btn.addEventListener('click', () => sendChat(btn.dataset.prompt));
-  });
+  // ---------------------------------------------------------------- Burst
+  const FALLBACK_BURST_PROMPTS = [
+    '¿Qué es un perro?', 'Explain how a CPU cache works.', '¿Por qué el cielo es azul?', 'Give me three breakfast ideas.',
+    '¿Qué es la fotosíntesis?', 'What is the capital of France?', 'Contame un dato curioso.', 'Describe continuous batching in one sentence.'
+  ];
+
+  function getBurstPrompts() {
+    const out = [];
+    for (const e of S.pinned.values()) if (e.loaded) for (const sp of (e.prompts || [])) if (sp?.prompt) out.push(sp);
+    return out.length ? out : FALLBACK_BURST_PROMPTS.map(p => ({ prompt: p }));
+  }
+
+  async function runBurst(n) {
+    burst4Btn.disabled = burst8Btn.disabled = true;
+    burstBox.classList.add('visible');
+    burstSummary.textContent = `Disparando ${n} requests simultáneos…`;
+    burstTbody.innerHTML = '';
+    const pool = getBurstPrompts();
+    const t0 = performance.now();
+    const results = await Promise.all(Array.from({ length: n }, (_, i) => {
+      const sp = pool[i % pool.length];
+      return fetch('v1/chat/completions', {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify({ messages: [{ role: 'user', content: buildUserPayload(sp.prompt, sp.state || null) }], max_tokens: 64, priority: 0, stream: false })
+      }).then(async r => ({ idx: i + 1, prompt: sp.prompt, ok: r.ok, status: r.status, data: await r.json().catch(() => ({})) }))
+        .catch(err => ({ idx: i + 1, prompt: sp.prompt, ok: false, status: 'ERR', error: err.message }));
+    }));
+    const wall = performance.now() - t0;
+    let toks = 0, ok = 0;
+    burstTbody.innerHTML = results.map(r => {
+      if (r.ok && r.data.codi_metrics) {
+        ok++;
+        const cm = r.data.codi_metrics;
+        const t = r.data.usage?.completion_tokens || 0;
+        toks += t;
+        return `<tr><td class="num">${r.idx}</td><td class="p" title="${escapeHtml(r.prompt)}">${escapeHtml(r.prompt)}</td><td class="num">${Number(cm.ttft_ms).toFixed(0)}</td><td class="num">${Number(cm.decode_tps).toFixed(0)}</td><td>b=${cm.max_batch_seen || 1}</td><td style="color:var(--accent)">${ico('check', 'i-sm')}</td></tr>`;
+      }
+      return `<tr><td class="num">${r.idx}</td><td class="p">${escapeHtml(r.prompt)}</td><td colspan="3" style="color:var(--danger)">${escapeHtml(r.data?.error?.message || r.error || 'Error')}</td><td style="color:var(--danger)">${r.status}</td></tr>`;
+    }).join('');
+    burstSummary.textContent = `×${n}: ${ok}/${n} OK · ${wall.toFixed(0)} ms · ${toks} tokens · ${(wall > 0 ? toks * 1000 / wall : 0).toFixed(1)} tok/s agregados`;
+    burst4Btn.disabled = burst8Btn.disabled = false;
+  }
   burst4Btn.addEventListener('click', () => runBurst(4));
   burst8Btn.addEventListener('click', () => runBurst(8));
-  document.getElementById('rawPromDetails').addEventListener('toggle', () => pollTelemetry());
 
+  // ------------------------------------------------------------ Telemetry
+  let pollTick = 0;
+  async function pollTelemetry() {
+    const pill = $('statusPill');
+    const txt = $('statusText');
+    try {
+      const h = await fetch('health');
+      if (!h.ok) throw new Error('health');
+      const health = await h.json();
+      pill.classList.remove('offline');
+      txt.textContent = health.mock ? 'Simulación' : 'En línea';
+      $('hdrBackend').textContent = health.backend || '—';
+      $('hdrModel').textContent = health.model || '—';
+      $('hdrModel').title = health.model || '';
+
+      const sResp = await fetch('api/stats', { headers: authHeaders() });
+      if (sResp.ok) {
+        const st = await sResp.json();
+        const m = st.metrics || {};
+        const hw = st.hardware || {};
+        $('hdrSlots').textContent = `${m.state_slots_used ?? 0}/${m.state_slots_max ?? 0}`;
+        $('hdrTps').textContent = `${Number(m.tokens_per_second_current || 0).toFixed(0)} t/s`;
+        $('uptimeLbl').textContent = `${m.uptime_seconds ?? 0}s`;
+        $('kpiRunWait').textContent = `${m.num_requests_running ?? 0} / ${m.num_requests_waiting ?? 0}`;
+        $('kpiBatch').textContent = String(m.batch_size_current ?? 0);
+        $('kpiTps').textContent = `${Number(m.tokens_per_second_current || 0).toFixed(1)} t/s`;
+        $('kpiTtft').textContent = `${m.ttft_p50_ms ?? 0} ms`;
+        $('kpiGenToks').textContent = String(m.generation_tokens_total ?? 0);
+        $('kpiReqsOk').textContent = String(m.requests_total?.ok || 0);
+        $('kpiWeights').textContent = fmtBytes(hw.vram_weights_bytes);
+        $('kpiState').textContent = fmtBytes(hw.vram_state_bytes);
+        const pct = m.state_slots_max > 0 ? Math.min(100, (m.state_slots_used / m.state_slots_max) * 100) : 0;
+        $('slotsPct').textContent = `${m.state_slots_used ?? 0}/${m.state_slots_max ?? 0}`;
+        $('slotsBarFill').style.width = pct + '%';
+        if (m.telemetry) {
+          const tel = m.telemetry;
+          $('hsL2').textContent = Number(tel.hidden_l2_norm?.decode ?? tel.hidden_l2_norm?.codi ?? 0).toFixed(2);
+          $('hsMaxAbs').textContent = Number(tel.hidden_max_abs?.decode ?? tel.hidden_max_abs?.codi ?? 0).toFixed(2);
+          $('hsMargin').textContent = Number(tel.logit_margin_last || 0).toFixed(2);
+          $('hsEntropy').textContent = Number(tel.logit_entropy || 0).toFixed(2);
+          const an = tel.numerical_anomalies_total || {};
+          const tot = (an.nan || 0) + (an.inf || 0) + (an.overflow || 0);
+          const b = $('hsNanBadge');
+          b.textContent = `NaN/Inf: ${tot}`;
+          b.style.color = tot > 0 ? 'var(--danger)' : '';
+        }
+        if (m.tooltree) $('ttMultiCount').textContent = String(m.tooltree.multi_branch_total || 0);
+      }
+
+      await refreshToolpacks(false);
+
+      if (pollTick++ % 2 === 0) {
+        const tResp = await fetch('api/telemetry?limit=40', { headers: authHeaders() });
+        if (tResp.ok) {
+          const evs = (await tResp.json()).events || [];
+          if (evs.length >= 2) {
+            const w = 280, hh = 54, pad = 3;
+            const pts = (arr) => { const mx = Math.max(1, ...arr); return arr.map((v, i) => `${((i / (arr.length - 1)) * (w - pad * 2) + pad).toFixed(1)},${(hh - pad - (v / mx) * (hh - pad * 2)).toFixed(1)}`).join(' '); };
+            $('sparkMarginLine').setAttribute('points', pts(evs.map(e => Number(e.logit_margin || 0))));
+            $('sparkNormLine').setAttribute('points', pts(evs.map(e => Number(e.hidden_l2_norm || 0))));
+          }
+        }
+      }
+      if ($('rawPromDetails').open) {
+        const pResp = await fetch('metrics');
+        if (pResp.ok) $('rawPromPre').textContent = await pResp.text();
+      }
+    } catch (_) {
+      pill.classList.add('offline');
+      txt.textContent = 'Sin conexión';
+    }
+  }
+
+  // ------------------------------------------------------------ Composer
+  function autoGrow() {
+    promptInput.style.height = 'auto';
+    promptInput.style.height = Math.min(200, promptInput.scrollHeight) + 'px';
+  }
+  promptInput.addEventListener('input', autoGrow);
+  promptInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat(); }
+  });
+  sendBtn.addEventListener('click', () => sendChat());
+  $('compareComposerBtn').addEventListener('click', () => {
+    const txt = (promptInput.value || S.lastPrompt || '').trim();
+    if (!txt) { promptInput.focus(); return; }
+    const target = S.pinned.get(S.lastLayer) || Array.from(S.pinned.values()).find(x => !x.dismissed) || Array.from(S.catalog.values())[0];
+    if (!target) { appendMessage('assistant', '', { html: '<div class="err">Encendé o cargá al menos una capa .toolpack para comparar ON vs OFF.</div>' }); return; }
+    promptInput.value = ''; autoGrow();
+    compareLayerOnOff(target, txt, null);
+  });
+  $('useSysPromptCheck').addEventListener('change', e => { $('sysPromptWrap').style.display = e.target.checked ? 'block' : 'none'; });
+  $('clearBtn').addEventListener('click', () => { S.chatHistory = []; renderEmpty(); burstBox.classList.remove('visible'); });
+  $('sideToggle').addEventListener('click', () => document.body.classList.toggle('side-open'));
+  $('rawPromDetails').addEventListener('toggle', () => pollTelemetry());
+  document.addEventListener('click', (e) => {
+    for (const id of ['settingsDetails', 'optsDetails']) {
+      const d = $(id);
+      if (d?.open && !d.contains(e.target)) d.open = false;
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { $('settingsDetails').open = false; $('optsDetails').open = false; document.body.classList.remove('side-open'); }
+    if (e.key === '/' && document.activeElement === document.body) { e.preventDefault(); promptInput.focus(); }
+  });
+
+  renderEmpty();
   pollTelemetry();
   setInterval(pollTelemetry, 1000);
+  promptInput.focus();
 })();
 </script>
 </body>

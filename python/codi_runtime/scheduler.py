@@ -4,6 +4,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import queue
+import re
 import threading
 import time
 import uuid
@@ -128,6 +129,30 @@ class _ActiveSlot:
     gen_tokens_window: int = 0
     in_think_block: bool = False
     k_steps_executed: int = 0
+
+
+_EMPTY_THINK_PREFIX_RE = re.compile(r"^\s*<think>\s*</think>\s*")
+
+
+def _clean_visible_text(text: str, *, is_final: bool) -> str | None:
+    """Strip leading empty `<think>\\s*</think>\\s*` blocks emitted by thinking base models on prose.
+
+    While streaming (`is_final=False`), returns `None` if `text` is still a prefix of a
+    potentially empty leading `<think>` block so empty tags are never flushed prematurely.
+    """
+    stripped = _EMPTY_THINK_PREFIX_RE.sub("", text, count=1)
+    if stripped != text:
+        return stripped
+    if not is_final:
+        ls = text.lstrip()
+        if ls and "<think>".startswith(ls):
+            return None
+        if ls.startswith("<think>"):
+            after = ls[len("<think>") :]
+            a_strip = after.lstrip()
+            if a_strip == "" or "</think>".startswith(a_strip):
+                return None
+    return text
 
 
 class ContinuousBatchScheduler:
@@ -287,17 +312,22 @@ class ContinuousBatchScheduler:
         slot.gen_ids.append(tok_id)
         full_text = self.runtime.decode(slot.gen_ids, skip_special_tokens=True)
         # Avoid flushing incomplete trailing UTF-8 replacement chars mid-stream
-        safe_text = full_text[:-1] if full_text.endswith("\ufffd") else full_text
-        if len(safe_text) > len(slot.emitted_text):
-            delta = safe_text[len(slot.emitted_text) :]
-            slot.emitted_text = safe_text
+        safe_raw = full_text[:-1] if full_text.endswith("\ufffd") else full_text
+        cleaned = _clean_visible_text(safe_raw, is_final=False)
+        if cleaned is None:
+            return
+        if len(cleaned) > len(slot.emitted_text):
+            delta = cleaned[len(slot.emitted_text) :]
+            slot.emitted_text = cleaned
         else:
             delta = ""
-        slot.request.token_queue.put(StreamChunk(token_id=tok_id, text_delta=delta, done=False))
+        if delta:
+            slot.request.token_queue.put(StreamChunk(token_id=tok_id, text_delta=delta, done=False))
 
     def _finish_slot(self, slot: _ActiveSlot, finish_reason: str) -> None:
         now = time.perf_counter()
-        final_text = self.runtime.decode(slot.gen_ids, skip_special_tokens=True)
+        raw_final = self.runtime.decode(slot.gen_ids, skip_special_tokens=True)
+        final_text = _clean_visible_text(raw_final, is_final=True) or ""
         if len(final_text) > len(slot.emitted_text):
             tail = final_text[len(slot.emitted_text) :]
             slot.emitted_text = final_text

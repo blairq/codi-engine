@@ -61,7 +61,7 @@ class PrepareBaseConfig:
     output_dir: str = "./runs/base-model"
     model_prefix: str = "base"
     profiles: list[str] = field(default_factory=lambda: ["w4_lm8_g32", "e8_mlp_w3_gdn"])
-    vocab_max: int = 49152
+    vocab_max: int = 147456
     codi_steps: int = 4
     data_path: Optional[str] = None
     vocab_corpus: Optional[str] = None
@@ -89,22 +89,50 @@ class PrepareBaseConfig:
     seed: int = 7
 
 
+def _is_latin_code_token(piece: str) -> bool:
+    """Return True if every character in a decoded BPE piece belongs to Latin/European,
+    ASCII/code, Greek/Math/Currency/Punctuation, or Emoji scripts (dropping CJK/Arabic/etc.
+    only when pruning below full_vocab).
+    """
+    if not piece or "\ufffd" in piece:
+        return True
+    for ch in piece:
+        cp = ord(ch)
+        if cp < 0x0250:  # Basic Latin + Latin-1 Supplement + Latin Extended-A/B (ES/PT/FR/DE/IT/etc.)
+            continue
+        if 0x1E00 <= cp <= 0x1EFF:  # Latin Extended Additional
+            continue
+        if 0x0370 <= cp <= 0x03FF:  # Greek (math/physics symbols)
+            continue
+        if 0x2000 <= cp <= 0x2BFF:  # General punctuation, arrows, math operators, box/misc symbols
+            continue
+        if 0x1F300 <= cp <= 0x1FAFF:  # Emoji
+            continue
+        return False
+    return True
+
+
 def _build_general_active_vocab(
     tokenizer: Any,
     vocab_max: int,
     extra_examples: Optional[Sequence[CorpusExample]] = None,
 ) -> list[int]:
-    """Build a broad, domain-agnostic active vocabulary for a frozen base .bacodi.
+    """Build a broad, multilingual Latin+Code active vocabulary for a frozen base .bacodi.
 
     Protects:
       1. First 256 byte tokens.
-      2. All tokenizer special IDs.
+      2. All tokenizer special and added IDs.
       3. Tool-calling XML syntax (<tool_call>, <function=, <parameter=, ChatML tags).
       4. JSON/YAML/code punctuation, ASCII digits and letters.
       5. Any tokens present in optional `extra_examples`.
-      6. Lowest-ID BPE merges (highest frequency in BPE training) up to `vocab_max`.
+      6. Script-aware fill: ALL Latin/European/Code/Greek/Math/Emoji BPE tokens in ascending
+         merge order (so Spanish/Portuguese/French/German/Italian tokens at high IDs are never
+         pruned in favor of unused non-Latin scripts).
+      7. Remaining lowest-ID BPE merges up to `vocab_max` (or full vocab if `vocab_max <= 0`).
     """
     full_vocab = max(int(getattr(tokenizer, "vocab_size", 0) or 0), len(tokenizer))
+    if int(vocab_max) <= 0 or (full_vocab > 0 and int(vocab_max) >= full_vocab):
+        return list(range(full_vocab))
     target_v = min(int(vocab_max), full_vocab) if full_vocab > 0 else int(vocab_max)
 
     must_have: set[int] = set(range(min(256, target_v)))
@@ -132,6 +160,7 @@ def _build_general_active_vocab(
         "0123456789",
         "{}[]():,.;\"'\\/-_=+*<>!?@#%^&|~`\n\t ",
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "áéíóúüñÁÉÍÓÚÜÑ¿¡çÇãõÃÕêôâàèìòùß",
     )
     for txt in protected_snippets:
         for tid in tokenizer.encode(txt, add_special_tokens=False):
@@ -155,7 +184,22 @@ def _build_general_active_vocab(
             selected.append(int(tid))
             seen.add(int(tid))
 
-    # Fill remainder with lowest BPE token IDs (most frequent BPE merges)
+    # Script-aware fill: prioritize all Latin/European/Code/Math/Emoji tokens first
+    if len(selected) < target_v:
+        for tid in range(full_vocab):
+            if len(selected) >= target_v:
+                break
+            if tid in seen:
+                continue
+            try:
+                piece = tokenizer.decode([tid], skip_special_tokens=False)
+            except Exception:
+                piece = ""
+            if _is_latin_code_token(piece):
+                selected.append(tid)
+                seen.add(tid)
+
+    # Fill any remaining slots with lowest BPE token IDs
     nxt = 0
     while len(selected) < target_v and nxt < full_vocab:
         if nxt not in seen:

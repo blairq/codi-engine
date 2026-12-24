@@ -1245,7 +1245,7 @@ class StudioApp:
             return
 
         profile = str(params.get("profile") or "w4_lm8_g32").strip()
-        vocab_max = int(params.get("vocab_max") or 49152)
+        vocab_max = int(params.get("vocab_max") or 147456)
         codi_steps = int(params.get("codi_steps") or 4)
         device = str(params.get("device") or "cuda:0").strip()
 
