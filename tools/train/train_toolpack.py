@@ -91,6 +91,16 @@ TOOLPACK_PROFILES: dict[str, dict[str, Any]] = {
             LoraTargetId.MLP_DOWN,
         ],
     },
+    "toolpack_knowledge": {
+        "layer_range": "mid_upper",
+        "targets": [
+            LoraTargetId.GDN_OUT_PROJ,
+            LoraTargetId.ATTN_O_PROJ,
+            LoraTargetId.MLP_GATE,
+            LoraTargetId.MLP_UP,
+            LoraTargetId.MLP_DOWN,
+        ],
+    },
     "toolpack_full": {
         "layer_range": "all",
         "targets": [
@@ -119,6 +129,8 @@ def resolve_profile_layers_and_targets(
     spec = TOOLPACK_PROFILES[profile]
     if spec["layer_range"] == "upper_half":
         layers = list(range(num_layers // 2, num_layers))
+    elif spec["layer_range"] == "mid_upper":
+        layers = list(range(max(1, num_layers // 3), num_layers))
     else:
         layers = list(range(num_layers))
     targets: list[LoraTargetId] = list(spec["targets"])
@@ -153,6 +165,7 @@ class ToolpackTrainConfig:
     grad_clip: float = 1.0
     function_weight: float = 4.0
     param_weight: float = 2.5
+    fact_token_weight: float = 1.0
     per_example_norm: bool = True
     neg_mix_ratio: float = 0.12
     boost_hard_examples: bool = False
@@ -977,6 +990,90 @@ def _compute_token_weights(
                 buf = ""
         elif "<tool_call>" in piece or "</tool_call>" in piece or "</function>" in buf:
             weights[ti] = 1.5
+    return weights
+
+
+_FACT_TECH_SYMBOLS = ("%", "°", "±", "Δ", "µ", "Ω", "0x", "/")
+_FACT_TECH_UNITS = frozenset({
+    "V", "mV", "A", "nA", "W", "Hz", "kHz", "MHz", "ms", "us",
+    "bar", "mbar", "mrad", "RH", "dB", "GB", "MB", "KB", "KiB", "MiB",
+})
+_FACT_CODE_SEP_RE = re.compile(r"[A-Za-z0-9][-_][A-Za-z0-9]")
+_FACT_STOPWORDS = frozenset({
+    # English common function stopwords
+    "the", "and", "for", "that", "with", "from", "this", "are", "was", "were",
+    "have", "has", "had", "not", "but", "you", "your", "can", "will", "into",
+    "its", "our", "out", "use", "used", "using", "when", "where", "which",
+    "while", "about", "after", "before", "between", "under", "over", "than",
+    "then", "them", "they", "their", "there", "these", "those", "such", "also",
+    "only", "some", "more", "most", "very", "must", "should", "could", "would",
+    "each", "both", "any", "all", "may",
+    # Spanish common function stopwords
+    "para", "como", "pero", "cuando", "sobre", "entre", "donde", "este", "esta",
+    "estos", "estas", "ese", "esa", "esos", "esas", "con", "sin", "por", "los",
+    "las", "una", "uno", "unos", "unas", "del", "que", "son", "fue", "ser",
+    "tiene", "tienen", "puede", "pueden", "debe", "deben", "cada", "todo",
+    "toda", "todos", "todas", "otro", "otra", "otros", "otras", "muy", "mas",
+    "más", "solo", "sólo", "hasta", "desde", "hacia", "según", "segun",
+    "aunque", "porque", "mientras", "durante", "antes", "después", "despues",
+})
+
+
+def compute_knowledge_fact_weights(
+    tokenizer: Any,
+    token_ids: Sequence[int],
+    fact_weight: float = 2.5,
+) -> list[float]:
+    """Compute domain-agnostic per-token loss weights for factual knowledge completions.
+
+    Boosts high-information factual tokens (digits, technical symbols/units,
+    uppercase/hyphenated/underscored identifiers, and mid-sentence proper nouns)
+    to `fact_weight` while keeping filler stopwords, whitespace, and punctuation at 1.0.
+    """
+    n = len(token_ids)
+    fw = float(fact_weight)
+    if fw <= 1.0 or n == 0:
+        return [1.0] * n
+
+    weights = [1.0] * n
+    prev_ended_sentence = True
+
+    for i, tid in enumerate(token_ids):
+        piece = tokenizer.decode([int(tid)], skip_special_tokens=False)
+        s = piece.strip()
+        boost = False
+
+        if s:
+            core = s.strip(".,:;()[]\"'!?")
+            has_digit = any(ch.isdigit() for ch in s)
+            has_tech_sym = any(sym in s for sym in _FACT_TECH_SYMBOLS)
+            is_tech_unit = core in _FACT_TECH_UNITS
+
+            if has_digit or has_tech_sym or is_tech_unit:
+                boost = True
+            elif core and any(ch.isalnum() for ch in core) and core.lower() not in _FACT_STOPWORDS:
+                has_alpha = any(ch.isalpha() for ch in core)
+                is_all_caps = len(core) >= 2 and has_alpha and all((not ch.isalpha()) or ch.isupper() for ch in core)
+                has_code_sep = bool(_FACT_CODE_SEP_RE.search(core))
+                is_mid_proper = (
+                    i > 0
+                    and not prev_ended_sentence
+                    and len(core) >= 3
+                    and core[0].isalpha()
+                    and core[0].isupper()
+                )
+                if is_all_caps or has_code_sep or is_mid_proper:
+                    boost = True
+
+        if boost:
+            weights[i] = fw
+
+        if not s:
+            if "\n" in piece:
+                prev_ended_sentence = True
+        else:
+            prev_ended_sentence = ("\n" in piece) or piece.rstrip().endswith((".", "!", "?"))
+
     return weights
 
 
@@ -1876,7 +1973,16 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             dec_idx_kl: list[int] = []
             dec_w_kl: list[float] = []
             if is_knowledge:
-                loss_ex = loss_tok.mean()
+                fact_w = float(getattr(cfg, "fact_token_weight", 1.0) or 1.0)
+                if fact_w > 1.0:
+                    tok_w = torch.tensor(
+                        compute_knowledge_fact_weights(tokenizer, c_ids, fact_w),
+                        dtype=loss_tok.dtype,
+                        device=loss_tok.device,
+                    )
+                    loss_ex = (loss_tok * tok_w).sum() / tok_w.sum().clamp_min(1e-6)
+                else:
+                    loss_ex = loss_tok.mean()
             elif bool(getattr(cfg, "entropy_value_focus", False)):
                 loss_ex, dec_idx_kl, dec_w_kl = _compute_entropy_value_loss(loss_tok, c_ids, ex.kind != "prose")
             else:

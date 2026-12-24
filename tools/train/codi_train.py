@@ -547,6 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
     p_tp.add_argument("--function-weight", type=float, default=None, help="Loss multiplier for <function=...> tokens (default: 4.0).")
     p_tp.add_argument("--param-weight", type=float, default=None, help="Loss multiplier for <parameter=...> tokens (default: 2.5).")
+    p_tp.add_argument("--fact-token-weight", type=float, default=None, help="Loss multiplier for factual/high-information tokens in knowledge packs (default: 1.0).")
     p_tp.add_argument("--per-example-norm", action=argparse.BooleanOptionalAction, default=None, help="Normalize token weights per example (default: True).")
     p_tp.add_argument("--neg-mix-ratio", type=float, default=None, help="Fraction of negative/prose examples mixed into training (default: 0.12).")
     p_tp.add_argument("--boost-hard-examples", action=argparse.BooleanOptionalAction, default=None, help="Enable 2-round hard-example boosting (default: False).")

@@ -384,6 +384,319 @@ class TestEpistemicMath(unittest.TestCase):
         self.assertNotIn("<epistemic", prompt_txt)
         self.assertIn("Respuesta previa", prompt_txt)
 
+    def test_10_mondrian_route_conditional_reduces_prose_fpr(self) -> None:
+        rng = np.random.default_rng(101)
+        d = 32
+        classes = ["prose", "audio", "calendar", "devops"]
+        # Orthonormal class centers so clusters are cleanly separated
+        Q_cls = _random_orthogonal(d, seed=202)
+        centers = Q_cls[: len(classes)]  # [4, D]
+
+        # Build aligned router table
+        tau = 20.0
+        protos = []
+        cids = []
+        for ci in range(len(classes)):
+            for _ in range(3):
+                v = centers[ci] + 0.04 * rng.standard_normal(d).astype(np.float32)
+                v /= np.linalg.norm(v) + 1e-8
+                protos.append(v * tau)
+                cids.append(ci)
+        rt = Codirt03Table(
+            classes=list(classes),
+            parent="",
+            hidden_size=d,
+            prototypes_scaled=np.stack(protos, axis=0).astype(np.float32),
+            proto_class_ids=np.asarray(cids, dtype=np.int32),
+            proto_bias=np.zeros(len(protos), dtype=np.float32),
+            class_bias=np.zeros(len(classes), dtype=np.float32),
+            temperature=1.0,
+            route_layer=0,
+            tau=tau,
+            sign_seed=0,
+        )
+
+        # 3 tight tool clusters (std=0.05) + 1 wide prose cluster (std=0.22)
+        n_train_per = 120
+        z_tr_list, y_tr_list = [], []
+        for ci, cls_name in enumerate(classes):
+            std = 0.22 if cls_name == "prose" else 0.05
+            pts = centers[ci][None, :] + std * rng.standard_normal((n_train_per, d)).astype(np.float32)
+            z_tr_list.append(pts)
+            y_tr_list.append(np.full(n_train_per, ci, dtype=np.int64))
+        Z_tr = np.vstack(z_tr_list)
+        y_tr = np.concatenate(y_tr_list)
+
+        cal = EpistemicCalibration.fit_from_latents(
+            Z_tr, y_tr, classes, r=8, router_table=rt, seed=42, conformal_alpha=0.05
+        )
+        self.assertIsNotNone(cal.mu_perp_prose)
+        self.assertIsNotNone(cal.mu_perp_tool)
+        self.assertIsNotNone(cal.tau_e_prose)
+        self.assertIsNotNone(cal.tau_e_tool)
+        assert cal.mu_perp_prose is not None and cal.mu_perp_tool is not None
+        self.assertGreater(cal.mu_perp_prose, cal.mu_perp_tool)
+
+        det = EpistemicDetector(cal)
+
+        # Held-out ID prose test set (std=0.22)
+        n_test = 40
+        Z_prose_test = centers[0][None, :] + 0.22 * rng.standard_normal((n_test, d)).astype(np.float32)
+        prose_fp = 0
+        for z in Z_prose_test:
+            tel = det.evaluate([z, z], router_table=rt, routed_packs=[], k_steps_used=2, h_payload=1.2)
+            self.assertAlmostEqual(tel.tau_e_used, float(cal.tau_e_prose), places=6)
+            if tel.regime == "D":
+                prose_fp += 1
+        prose_fpr = prose_fp / float(n_test)
+        self.assertLessEqual(prose_fpr, 0.10)
+
+        # Held-out ID tool test set (std=0.05 across all 3 tool classes)
+        tool_fp = 0
+        tool_total = 0
+        for ci in (1, 2, 3):
+            Z_tool_test = centers[ci][None, :] + 0.05 * rng.standard_normal((20, d)).astype(np.float32)
+            for z in Z_tool_test:
+                tel = det.evaluate([z, z], router_table=rt, routed_packs=[classes[ci]], k_steps_used=4, h_payload=0.4)
+                self.assertAlmostEqual(tel.tau_e_used, float(cal.tau_e_tool), places=6)
+                self.assertEqual(tel.s_epist_prose, 0.0)
+                self.assertAlmostEqual(tel.s_epist, tel.s_epist_dom, places=7)
+                if tel.regime == "D":
+                    tool_fp += 1
+                tool_total += 1
+        tool_fpr = tool_fp / float(tool_total)
+        self.assertLessEqual(tool_fpr, 0.08, f"Expected tool FPR <= 0.08, got {tool_fp}/{tool_total} ({tool_fpr:.3f})")
+
+        # OOD domain vectors strictly orthogonal to U_r_raw (high r_perp)
+        U = cal.U_r_raw
+        ood_tp = 0
+        n_ood = 25
+        for _ in range(n_ood):
+            v = rng.standard_normal(d).astype(np.float32)
+            v = v - U @ (U.T @ v)
+            v /= np.linalg.norm(v) + 1e-8
+            tel = det.evaluate([v, v], router_table=rt, routed_packs=["audio"], k_steps_used=4, h_payload=0.4)
+            if tel.regime == "D":
+                ood_tp += 1
+        self.assertEqual(ood_tp / float(n_ood), 1.0)
+
+        # Prose Sink: ID prose latent with high payload entropy h_payload=3.3 -> Regime D
+        z_sink = centers[0].copy()
+        tel_sink = det.evaluate([z_sink, z_sink], router_table=rt, routed_packs=[], k_steps_used=2, h_payload=3.3)
+        self.assertEqual(tel_sink.regime, "D")
+        self.assertGreater(tel_sink.s_epist_prose, tel_sink.s_epist_dom)
+
+        # Decoupled prose entropy flag keeps s_epist pure geometry
+        tel_dec = det.evaluate(
+            [z_sink, z_sink],
+            router_table=rt,
+            routed_packs=[],
+            k_steps_used=2,
+            h_payload=3.3,
+            decouple_prose_entropy=True,
+        )
+        self.assertAlmostEqual(tel_dec.s_epist, tel_dec.s_epist_dom, places=7)
+        self.assertNotEqual(tel_dec.regime, "D")
+
+        # Save/load roundtrip preserves all Mondrian fields and telemetry
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "mondrian_cal.npz"
+            cal.save(p)
+            loaded = EpistemicCalibration.load(p)
+            self.assertAlmostEqual(float(loaded.mu_perp_prose), float(cal.mu_perp_prose), places=6)
+            self.assertAlmostEqual(float(loaded.sigma_perp_prose), float(cal.sigma_perp_prose), places=6)
+            self.assertAlmostEqual(float(loaded.mu_m_prose), float(cal.mu_m_prose), places=6)
+            self.assertAlmostEqual(float(loaded.sigma_m_prose), float(cal.sigma_m_prose), places=6)
+            self.assertAlmostEqual(float(loaded.mu_perp_tool), float(cal.mu_perp_tool), places=6)
+            self.assertAlmostEqual(float(loaded.sigma_perp_tool), float(cal.sigma_perp_tool), places=6)
+            self.assertAlmostEqual(float(loaded.mu_m_tool), float(cal.mu_m_tool), places=6)
+            self.assertAlmostEqual(float(loaded.sigma_m_tool), float(cal.sigma_m_tool), places=6)
+            self.assertAlmostEqual(float(loaded.tau_e_prose), float(cal.tau_e_prose), places=6)
+            self.assertAlmostEqual(float(loaded.tau_e_tool), float(cal.tau_e_tool), places=6)
+            det_loaded = EpistemicDetector(loaded)
+            tel_a = det.evaluate([Z_prose_test[0], Z_prose_test[0]], router_table=rt, routed_packs=[], k_steps_used=2)
+            tel_b = det_loaded.evaluate(
+                [Z_prose_test[0], Z_prose_test[0]], router_table=rt, routed_packs=[], k_steps_used=2
+            )
+            self.assertAlmostEqual(tel_a.s_epist_dom, tel_b.s_epist_dom, places=6)
+            self.assertEqual(tel_a.regime, tel_b.regime)
+
+    def test_11_mondrian_and_abtt_orthogonal_invariance(self) -> None:
+        rng = np.random.default_rng(77)
+        d, n_per = 32, 35
+        classes = ["prose", "audio", "calendar", "devops"]
+        centers = rng.standard_normal((len(classes), d)).astype(np.float32)
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        z_list, z0_list, y_list = [], [], []
+        for ci in range(len(classes)):
+            std = 0.20 if ci == 0 else 0.08
+            pts = centers[ci][None, :] + std * rng.standard_normal((n_per, d)).astype(np.float32)
+            pts0 = centers[ci][None, :] + (std * 1.1) * rng.standard_normal((n_per, d)).astype(np.float32)
+            z_list.append(pts)
+            z0_list.append(pts0)
+            y_list.append(np.full(n_per, ci, dtype=np.int64))
+        Z = np.vstack(z_list)
+        Z0 = np.vstack(z0_list)
+        y = np.concatenate(y_list)
+
+        rt = _make_synthetic_router_table(d=d, classes=classes, seed=55)
+        cal1 = EpistemicCalibration.fit_from_latents(
+            Z, y, classes, r=12, router_table=rt, Z_k0=Z0, router_table_k0=rt, abtt_k=2, seed=42
+        )
+        self.assertIsNotNone(cal1.abtt_prose)
+        self.assertIsNotNone(cal1.abtt_prose_k0)
+        assert cal1.abtt_prose is not None and cal1.abtt_prose_k0 is not None
+        self.assertEqual(cal1.abtt_prose.shape, (d, 2))
+        self.assertEqual(cal1.abtt_prose_k0.shape, (d, 2))
+
+        Q = _random_orthogonal(d, seed=314)
+        Z_rot = (Z @ Q.T).astype(np.float32)
+        Z0_rot = (Z0 @ Q.T).astype(np.float32)
+        rt_rot = Codirt03Table(
+            classes=list(rt.classes),
+            parent=rt.parent,
+            hidden_size=rt.hidden_size,
+            prototypes_scaled=(rt.prototypes_scaled @ Q.T).astype(np.float32),
+            proto_class_ids=rt.proto_class_ids.copy(),
+            proto_bias=rt.proto_bias.copy(),
+            class_bias=rt.class_bias.copy(),
+            temperature=rt.temperature,
+            route_layer=rt.route_layer,
+            tau=rt.tau,
+            sign_seed=rt.sign_seed,
+        )
+        cal2 = EpistemicCalibration.fit_from_latents(
+            Z_rot, y, classes, r=12, router_table=rt_rot, Z_k0=Z0_rot, router_table_k0=rt_rot, abtt_k=2, seed=42
+        )
+
+        # Calibration stats invariance
+        for attr in (
+            "mu_perp_prose",
+            "sigma_perp_prose",
+            "mu_m_prose",
+            "sigma_m_prose",
+            "mu_perp_tool",
+            "sigma_perp_tool",
+            "mu_m_tool",
+            "sigma_m_tool",
+            "mu_perp_prose_k0",
+            "mu_perp_tool_k0",
+            "tau_e_prose",
+            "tau_e_tool",
+        ):
+            v1 = getattr(cal1, attr)
+            v2 = getattr(cal2, attr)
+            self.assertIsNotNone(v1, f"{attr} should be populated")
+            self.assertIsNotNone(v2, f"{attr} should be populated")
+            self.assertLess(abs(float(v1) - float(v2)), 1e-4, f"Mismatch on {attr}: {v1} vs {v2}")
+
+        det1 = EpistemicDetector(cal1)
+        det2 = EpistemicDetector(cal2)
+
+        traj = [rng.standard_normal(d).astype(np.float32) for _ in range(4)]
+        traj_rot = [(v @ Q.T).astype(np.float32) for v in traj]
+
+        # Test prose route (k=4, ABTT active), prose k=0 route (ABTT k0 active), and tool route
+        cases = [
+            (traj, traj_rot, [], 4, 1.5),
+            ([traj[0]], [traj_rot[0]], [], 0, 1.5),
+            (traj, traj_rot, ["audio"], 4, 0.5),
+        ]
+        for t1_in, t2_in, packs, k_used, h_pay in cases:
+            tel1 = det1.evaluate(
+                t1_in, router_table=rt, router_table_k0=rt, routed_packs=packs, k_steps_used=k_used, h_payload=h_pay
+            )
+            tel2 = det2.evaluate(
+                t2_in,
+                router_table=rt_rot,
+                router_table_k0=rt_rot,
+                routed_packs=packs,
+                k_steps_used=k_used,
+                h_payload=h_pay,
+            )
+            self.assertLess(abs(tel1.r_perp_raw - tel2.r_perp_raw), 1e-4)
+            self.assertLess(abs(tel1.d_maha_cls - tel2.d_maha_cls), 1e-4)
+            self.assertLess(abs(tel1.s_epist_dom - tel2.s_epist_dom), 1e-4)
+            self.assertLess(abs(tel1.s_epist - tel2.s_epist), 1e-4)
+            self.assertLess(abs(tel1.tau_e_used - tel2.tau_e_used), 1e-4)
+            self.assertEqual(tel1.regime, tel2.regime)
+
+        # Save/load roundtrip preserves ABTT arrays
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "abtt_cal.npz"
+            cal1.save(p)
+            loaded = EpistemicCalibration.load(p)
+            self.assertIsNotNone(loaded.abtt_prose)
+            self.assertIsNotNone(loaded.abtt_prose_k0)
+            assert loaded.abtt_prose is not None and loaded.abtt_prose_k0 is not None
+            self.assertTrue(np.allclose(loaded.abtt_prose, cal1.abtt_prose, atol=1e-6))
+            self.assertTrue(np.allclose(loaded.abtt_prose_k0, cal1.abtt_prose_k0, atol=1e-6))
+
+    def test_12_v1_npz_backwards_compatibility(self) -> None:
+        rng = np.random.default_rng(13)
+        d, r = 16, 6
+        classes = ["prose", "audio", "devops"]
+        Q = _random_orthogonal(d, seed=88)
+        U_r = Q[:, :r].astype(np.float32)
+        mu_proj = rng.standard_normal((len(classes), r)).astype(np.float32) * 0.2
+        inv_eigs = np.ones(r, dtype=np.float32) * 4.0
+
+        v1_meta = {
+            "version": 1,
+            "classes": classes,
+            "d_eff": 4.2,
+            "eps_p": 0.05,
+            "l_p": 1.0,
+            "mu_perp": 0.24,
+            "sigma_perp": 0.09,
+            "mu_m": 1.9,
+            "sigma_m": 0.7,
+            "tau_perp_fast": 0.375,
+            "tau_s": 0.65,
+            "tau_delta": 0.12,
+            "tau_h": 1.80,
+            "tau_j": 0.15,
+            "tau_e": 0.60,
+            "alpha": [3.0, 0.70, 0.50, 4.0],
+            "gamma": [2.5, 2.0, 6.0],
+            "beta_al": [2.0, 15.0, 2.5],
+            "platt_a": 1.0,
+            "platt_b": 0.0,
+            "calibrated": True,
+            "has_k0": False,
+        }
+        meta_bytes = np.frombuffer(json.dumps(v1_meta).encode("utf-8"), dtype=np.uint8)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "v1_cal.npz"
+            with p.open("wb") as fh:
+                np.savez(
+                    fh,
+                    U_r_raw=U_r,
+                    U_r=U_r,
+                    mu_proj=mu_proj,
+                    inv_eigs=inv_eigs,
+                    meta_json=meta_bytes,
+                )
+            loaded = EpistemicCalibration.load(p)
+            self.assertEqual(loaded.classes, classes)
+            self.assertIsNone(loaded.mu_perp_prose)
+            self.assertIsNone(loaded.mu_perp_tool)
+            self.assertIsNone(loaded.tau_e_prose)
+            self.assertIsNone(loaded.tau_e_tool)
+            self.assertIsNone(loaded.abtt_prose)
+            self.assertIsNone(loaded.abtt_prose_k0)
+
+            det = EpistemicDetector(loaded)
+            z = Q[:, 0].astype(np.float32)
+            tel_prose = det.evaluate([z, z], router_table=None, routed_packs=[], k_steps_used=2, h_payload=1.0)
+            tel_tool = det.evaluate([z, z], router_table=None, routed_packs=["audio"], k_steps_used=4, h_payload=0.3)
+            self.assertAlmostEqual(tel_prose.tau_e_used, 0.60, places=6)
+            self.assertAlmostEqual(tel_tool.tau_e_used, 0.60, places=6)
+            self.assertAlmostEqual(tel_prose.s_epist_dom, tel_tool.s_epist_dom, places=7)
+            self.assertIn("tau_e_used", tel_prose.to_dict())
+            self.assertAlmostEqual(tel_prose.to_dict()["tau_e_used"], 0.60, places=4)
+
 
 class TestEpistemicServerE2E(unittest.TestCase):
     @classmethod

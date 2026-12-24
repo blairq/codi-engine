@@ -42,6 +42,11 @@ from .hub import (
 )
 from .metrics import PrometheusMetrics, StepTelemetryEvent
 from .scheduler import ContinuousBatchScheduler, GenerationRequest, GenerationResult, StreamChunk
+from .state_validator import (
+    extract_allowed_options_from_state,
+    parse_xml_tool_call,
+    validate_tool_call_against_state,
+)
 
 __all__ = [
     "CodiHubClient",
@@ -76,11 +81,14 @@ __all__ = [
     "compute_top64_from_logits",
     "compute_trajectory_stats",
     "discover_backend_libraries",
+    "extract_allowed_options_from_state",
     "inspect_bacodi",
     "inspect_codirouter",
     "inspect_toolpack",
     "is_payload_token",
     "parse_feedback_tags",
+    "parse_xml_tool_call",
     "score_codirt03_details",
     "strip_epistemic_tags",
+    "validate_tool_call_against_state",
 ]

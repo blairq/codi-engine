@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -130,6 +131,22 @@ def _unit_vec(v: np.ndarray) -> np.ndarray:
     if n <= 1e-8:
         return arr.copy()
     return (arr / n).astype(np.float32)
+
+
+def _apply_abtt(v: np.ndarray, basis: np.ndarray | None) -> np.ndarray:
+    """Remove top-k isotropic/format principal directions (ABTT) and re-normalize.
+
+    Preserves exact orthogonal invariance under v -> Q v, basis -> Q basis S.
+    """
+    u = _unit_vec(v)
+    if basis is None or basis.size == 0:
+        return u
+    proj = basis @ (basis.T @ u)
+    residual = u - proj
+    n = float(np.linalg.norm(residual))
+    if n <= 1e-8:
+        return u
+    return (residual / n).astype(np.float32)
 
 
 def generate_episode_id() -> str:
@@ -384,6 +401,31 @@ class EpistemicCalibration:
     sigma_m_k0: float | None = None
     eps_p_k0: float | None = None
     l_p_k0: float | None = None
+    # Optional Mondrian route-conditional geometric stats (k=4 and k=0)
+    mu_perp_tool: float | None = None
+    sigma_perp_tool: float | None = None
+    mu_m_tool: float | None = None
+    sigma_m_tool: float | None = None
+    mu_perp_prose: float | None = None
+    sigma_perp_prose: float | None = None
+    mu_m_prose: float | None = None
+    sigma_m_prose: float | None = None
+    mu_perp_tool_k0: float | None = None
+    sigma_perp_tool_k0: float | None = None
+    mu_m_tool_k0: float | None = None
+    sigma_m_tool_k0: float | None = None
+    mu_perp_prose_k0: float | None = None
+    sigma_perp_prose_k0: float | None = None
+    mu_m_prose_k0: float | None = None
+    sigma_m_prose_k0: float | None = None
+    # Optional Mondrian split-conformal route thresholds (k=4 and k=0)
+    tau_e_tool: float | None = None
+    tau_e_prose: float | None = None
+    tau_e_tool_k0: float | None = None
+    tau_e_prose_k0: float | None = None
+    # Optional ABTT prose/format de-biasing directions (orthonormal columns [D, k_abtt])
+    abtt_prose: np.ndarray | None = None
+    abtt_prose_k0: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.U_r_raw = np.asarray(self.U_r_raw, dtype=np.float32)
@@ -396,6 +438,10 @@ class EpistemicCalibration:
             self.mu_proj_k0 = np.asarray(self.mu_proj_k0, dtype=np.float32)
         if self.inv_eigs_k0 is not None:
             self.inv_eigs_k0 = np.asarray(self.inv_eigs_k0, dtype=np.float32)
+        if self.abtt_prose is not None:
+            self.abtt_prose = np.asarray(self.abtt_prose, dtype=np.float32)
+        if self.abtt_prose_k0 is not None:
+            self.abtt_prose_k0 = np.asarray(self.abtt_prose_k0, dtype=np.float32)
         self.classes = [str(c) for c in self.classes]
         if self.tau_perp_fast <= 0.0:
             self.tau_perp_fast = float(self.mu_perp + 1.5 * self.sigma_perp)
@@ -463,11 +509,36 @@ class EpistemicCalibration:
         mu_proj = (mu_mat.astype(np.float32) @ U_r_joint).astype(np.float32)
         return U_r_joint, mu_proj, inv_eigs
 
+    @staticmethod
+    def _fit_abtt_directions(
+        Z_train: np.ndarray,
+        y_train: np.ndarray,
+        prose_idx: int,
+        abtt_k: int,
+    ) -> np.ndarray | None:
+        """Extract top `abtt_k` principal directions of centered prose (or global) training vectors."""
+        k_req = int(abtt_k)
+        if k_req <= 0:
+            return None
+        if prose_idx >= 0 and int(np.sum(y_train == prose_idx)) >= 2:
+            Z_src = Z_train[y_train == prose_idx]
+        else:
+            Z_src = Z_train
+        if Z_src.shape[0] < 2 or Z_src.shape[1] < 2:
+            return None
+        Z_f64 = Z_src.astype(np.float64)
+        Z_centered = Z_f64 - np.mean(Z_f64, axis=0, keepdims=True)
+        _, s_vals, vt = np.linalg.svd(Z_centered, full_matrices=False)
+        k_eff = min(k_req, int(np.sum(s_vals > 1e-7)), int(Z_src.shape[1]) - 1)
+        if k_eff <= 0:
+            return None
+        return vt[:k_eff].T.astype(np.float32)
+
     def save(self, path: str | Path) -> Path:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         meta = {
-            "version": 1,
+            "version": 2,
             "classes": list(self.classes),
             "d_eff": float(self.d_eff),
             "eps_p": float(self.eps_p),
@@ -495,6 +566,28 @@ class EpistemicCalibration:
             "sigma_m_k0": float(self.sigma_m_k0) if self.sigma_m_k0 is not None else None,
             "eps_p_k0": float(self.eps_p_k0) if self.eps_p_k0 is not None else None,
             "l_p_k0": float(self.l_p_k0) if self.l_p_k0 is not None else None,
+            "mu_perp_tool": float(self.mu_perp_tool) if self.mu_perp_tool is not None else None,
+            "sigma_perp_tool": float(self.sigma_perp_tool) if self.sigma_perp_tool is not None else None,
+            "mu_m_tool": float(self.mu_m_tool) if self.mu_m_tool is not None else None,
+            "sigma_m_tool": float(self.sigma_m_tool) if self.sigma_m_tool is not None else None,
+            "mu_perp_prose": float(self.mu_perp_prose) if self.mu_perp_prose is not None else None,
+            "sigma_perp_prose": float(self.sigma_perp_prose) if self.sigma_perp_prose is not None else None,
+            "mu_m_prose": float(self.mu_m_prose) if self.mu_m_prose is not None else None,
+            "sigma_m_prose": float(self.sigma_m_prose) if self.sigma_m_prose is not None else None,
+            "mu_perp_tool_k0": float(self.mu_perp_tool_k0) if self.mu_perp_tool_k0 is not None else None,
+            "sigma_perp_tool_k0": float(self.sigma_perp_tool_k0) if self.sigma_perp_tool_k0 is not None else None,
+            "mu_m_tool_k0": float(self.mu_m_tool_k0) if self.mu_m_tool_k0 is not None else None,
+            "sigma_m_tool_k0": float(self.sigma_m_tool_k0) if self.sigma_m_tool_k0 is not None else None,
+            "mu_perp_prose_k0": float(self.mu_perp_prose_k0) if self.mu_perp_prose_k0 is not None else None,
+            "sigma_perp_prose_k0": float(self.sigma_perp_prose_k0) if self.sigma_perp_prose_k0 is not None else None,
+            "mu_m_prose_k0": float(self.mu_m_prose_k0) if self.mu_m_prose_k0 is not None else None,
+            "sigma_m_prose_k0": float(self.sigma_m_prose_k0) if self.sigma_m_prose_k0 is not None else None,
+            "tau_e_tool": float(self.tau_e_tool) if self.tau_e_tool is not None else None,
+            "tau_e_prose": float(self.tau_e_prose) if self.tau_e_prose is not None else None,
+            "tau_e_tool_k0": float(self.tau_e_tool_k0) if self.tau_e_tool_k0 is not None else None,
+            "tau_e_prose_k0": float(self.tau_e_prose_k0) if self.tau_e_prose_k0 is not None else None,
+            "has_abtt_prose": bool(self.abtt_prose is not None),
+            "has_abtt_prose_k0": bool(self.abtt_prose_k0 is not None),
         }
         meta_bytes = np.frombuffer(json.dumps(meta, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)
         arrays: dict[str, np.ndarray] = {
@@ -509,6 +602,10 @@ class EpistemicCalibration:
             arrays["U_r_k0"] = self.U_r_k0.astype(np.float32)
             arrays["mu_proj_k0"] = self.mu_proj_k0.astype(np.float32)
             arrays["inv_eigs_k0"] = self.inv_eigs_k0.astype(np.float32)
+        if self.abtt_prose is not None:
+            arrays["abtt_prose"] = self.abtt_prose.astype(np.float32)
+        if self.abtt_prose_k0 is not None:
+            arrays["abtt_prose_k0"] = self.abtt_prose_k0.astype(np.float32)
         with out_path.open("wb") as fh:
             np.savez(fh, **arrays)
         return out_path
@@ -523,6 +620,11 @@ class EpistemicCalibration:
             alpha_raw = meta.get("alpha", [3.0, 0.70, 0.50, 4.0])
             gamma_raw = meta.get("gamma", [2.5, 2.0, 6.0])
             beta_raw = meta.get("beta_al", [2.0, 15.0, 2.5])
+
+            def _opt_f(key: str) -> float | None:
+                val = meta.get(key)
+                return float(val) if val is not None else None
+
             return cls(
                 U_r_raw=data["U_r_raw"].astype(np.float32),
                 U_r=data["U_r"].astype(np.float32),
@@ -551,12 +653,34 @@ class EpistemicCalibration:
                 U_r_k0=data["U_r_k0"].astype(np.float32) if "U_r_k0" in data.files else None,
                 mu_proj_k0=data["mu_proj_k0"].astype(np.float32) if "mu_proj_k0" in data.files else None,
                 inv_eigs_k0=data["inv_eigs_k0"].astype(np.float32) if "inv_eigs_k0" in data.files else None,
-                mu_perp_k0=float(meta["mu_perp_k0"]) if meta.get("mu_perp_k0") is not None else None,
-                sigma_perp_k0=float(meta["sigma_perp_k0"]) if meta.get("sigma_perp_k0") is not None else None,
-                mu_m_k0=float(meta["mu_m_k0"]) if meta.get("mu_m_k0") is not None else None,
-                sigma_m_k0=float(meta["sigma_m_k0"]) if meta.get("sigma_m_k0") is not None else None,
-                eps_p_k0=float(meta["eps_p_k0"]) if meta.get("eps_p_k0") is not None else None,
-                l_p_k0=float(meta["l_p_k0"]) if meta.get("l_p_k0") is not None else None,
+                mu_perp_k0=_opt_f("mu_perp_k0"),
+                sigma_perp_k0=_opt_f("sigma_perp_k0"),
+                mu_m_k0=_opt_f("mu_m_k0"),
+                sigma_m_k0=_opt_f("sigma_m_k0"),
+                eps_p_k0=_opt_f("eps_p_k0"),
+                l_p_k0=_opt_f("l_p_k0"),
+                mu_perp_tool=_opt_f("mu_perp_tool"),
+                sigma_perp_tool=_opt_f("sigma_perp_tool"),
+                mu_m_tool=_opt_f("mu_m_tool"),
+                sigma_m_tool=_opt_f("sigma_m_tool"),
+                mu_perp_prose=_opt_f("mu_perp_prose"),
+                sigma_perp_prose=_opt_f("sigma_perp_prose"),
+                mu_m_prose=_opt_f("mu_m_prose"),
+                sigma_m_prose=_opt_f("sigma_m_prose"),
+                mu_perp_tool_k0=_opt_f("mu_perp_tool_k0"),
+                sigma_perp_tool_k0=_opt_f("sigma_perp_tool_k0"),
+                mu_m_tool_k0=_opt_f("mu_m_tool_k0"),
+                sigma_m_tool_k0=_opt_f("sigma_m_tool_k0"),
+                mu_perp_prose_k0=_opt_f("mu_perp_prose_k0"),
+                sigma_perp_prose_k0=_opt_f("sigma_perp_prose_k0"),
+                mu_m_prose_k0=_opt_f("mu_m_prose_k0"),
+                sigma_m_prose_k0=_opt_f("sigma_m_prose_k0"),
+                tau_e_tool=_opt_f("tau_e_tool"),
+                tau_e_prose=_opt_f("tau_e_prose"),
+                tau_e_tool_k0=_opt_f("tau_e_tool_k0"),
+                tau_e_prose_k0=_opt_f("tau_e_prose_k0"),
+                abtt_prose=data["abtt_prose"].astype(np.float32) if "abtt_prose" in data.files else None,
+                abtt_prose_k0=data["abtt_prose_k0"].astype(np.float32) if "abtt_prose_k0" in data.files else None,
             )
 
     @classmethod
@@ -572,6 +696,10 @@ class EpistemicCalibration:
         router_table_k0: Codirt03Table | None = None,
         val_fraction: float = 0.2,
         seed: int = 42,
+        prose_class_name: str = "prose",
+        conformal_alpha: float = 0.05,
+        abtt_k: int = 0,
+        h_payload_prose_val: Sequence[float] | None = None,
     ) -> "EpistemicCalibration":
         arr = np.asarray(Z, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] == 0:
@@ -620,10 +748,14 @@ class EpistemicCalibration:
             Z_train = Z_unit[train_idx]
             y_train = y[train_idx]
             Z_val = Z_unit[val_idx]
+            y_val = y[val_idx]
         else:
             Z_train = Z_unit
             y_train = y
             Z_val = Z_unit
+            y_val = y
+
+        prose_idx = classes.index(prose_class_name) if prose_class_name in classes else -1
 
         # Class centroids and unified orthonormal basis U_r_joint (centroids + top M_2, diagonalizing Sigma_W)
         global_mean = np.mean(Z_train, axis=0)
@@ -635,6 +767,8 @@ class EpistemicCalibration:
         U_r_joint, mu_proj, inv_eigs = cls._build_unified_basis(Z_train, y_train, mu_mat, r=r)
         U_r_raw = U_r_joint
         U_r = U_r_joint
+
+        abtt_prose = cls._fit_abtt_directions(Z_train, y_train, prose_idx, abtt_k) if int(abtt_k) > 0 else None
 
         # ID calibration stats on held-out split
         r_perps = [compute_r_perp_raw(z, U_r_raw) for z in Z_val]
@@ -657,6 +791,89 @@ class EpistemicCalibration:
                 perp_p = np.linalg.norm(p_hat - proj_p, axis=1)
                 eps_p = float(np.max(perp_p))
 
+        # Mondrian route-conditional calibration (prose vs tool) on held-out split
+        mu_perp_tool: float | None = None
+        sigma_perp_tool: float | None = None
+        mu_m_tool: float | None = None
+        sigma_m_tool: float | None = None
+        mu_perp_prose: float | None = None
+        sigma_perp_prose: float | None = None
+        mu_m_prose: float | None = None
+        sigma_m_prose: float | None = None
+        tau_e_tool: float | None = None
+        tau_e_prose: float | None = None
+
+        prose_val_mask = (y_val == prose_idx) if prose_idx >= 0 else np.zeros(y_val.shape[0], dtype=bool)
+        tool_val_mask = (y_val != prose_idx) if prose_idx >= 0 else np.zeros(y_val.shape[0], dtype=bool)
+        has_mondrian = prose_idx >= 0 and bool(np.any(prose_val_mask)) and bool(np.any(tool_val_mask))
+
+        if has_mondrian:
+            Z_val_tool = Z_val[tool_val_mask]
+            Z_val_prose = Z_val[prose_val_mask]
+
+            r_perps_tool = [compute_r_perp_raw(z, U_r_raw) for z in Z_val_tool]
+            d_ms_tool = [compute_d_maha_cls(z, U_r, mu_proj, inv_eigs) for z in Z_val_tool]
+            mu_perp_tool = float(np.mean(r_perps_tool))
+            sigma_perp_tool = max(0.02, float(np.std(r_perps_tool)))
+            mu_m_tool = float(np.mean(d_ms_tool))
+            sigma_m_tool = max(0.15, float(np.std(d_ms_tool)))
+
+            Z_val_prose_geom = (
+                [_apply_abtt(z, abtt_prose) for z in Z_val_prose]
+                if abtt_prose is not None
+                else list(Z_val_prose)
+            )
+            r_perps_prose = [compute_r_perp_raw(zg, U_r_raw) for zg in Z_val_prose_geom]
+            d_ms_prose = [compute_d_maha_cls(zg, U_r, mu_proj, inv_eigs) for zg in Z_val_prose_geom]
+            mu_perp_prose = float(np.mean(r_perps_prose))
+            sigma_perp_prose = max(0.02, float(np.std(r_perps_prose)))
+            mu_m_prose = float(np.mean(d_ms_prose))
+            sigma_m_prose = max(0.15, float(np.std(d_ms_prose)))
+
+            # Finite-sample Mondrian split-conformal thresholds on route-conditional S_epist_dom
+            a0, a1, a2, a3 = (3.0, 0.70, 0.50, 4.0)
+            tau_s_def = 0.65
+            has_rt = router_table is not None and d_dim == int(router_table.hidden_size)
+            alpha_conf = max(1e-4, min(0.5, float(conformal_alpha)))
+
+            s_dom_tool_val: list[float] = []
+            for z, rp, dm in zip(Z_val_tool, r_perps_tool, d_ms_tool):
+                s_max_v = (
+                    float(score_codirt03_details(router_table, z)["s_max"])
+                    if has_rt and router_table is not None
+                    else compute_t2_bound(rp, eps_p, l_p)
+                )
+                zp = (rp - mu_perp_tool) / max(sigma_perp_tool, 1e-6)
+                zm = (dm - mu_m_tool) / max(sigma_m_tool, 1e-6)
+                logit_v = -a0 + a1 * max(0.0, zp) + a2 * max(0.0, zm) + a3 * max(0.0, tau_s_def - s_max_v)
+                s_dom_tool_val.append(_sigmoid(logit_v))
+
+            s_dom_prose_val: list[float] = []
+            for z, rp, dm in zip(Z_val_prose, r_perps_prose, d_ms_prose):
+                s_max_v = (
+                    float(score_codirt03_details(router_table, z)["s_max"])
+                    if has_rt and router_table is not None
+                    else compute_t2_bound(rp, eps_p, l_p)
+                )
+                zp = (rp - mu_perp_prose) / max(sigma_perp_prose, 1e-6)
+                zm = (dm - mu_m_prose) / max(sigma_m_prose, 1e-6)
+                logit_v = -a0 + a1 * max(0.0, zp) + a2 * max(0.0, zm) + a3 * max(0.0, tau_s_def - s_max_v)
+                s_dom_prose_val.append(_sigmoid(logit_v))
+
+            n_tool = len(s_dom_tool_val)
+            q_tool = min(1.0, math.ceil((1.0 - alpha_conf) * (n_tool + 1)) / float(n_tool))
+            tau_e_tool = max(0.12, min(0.95, float(np.quantile(s_dom_tool_val, q_tool))))
+
+            n_prose = len(s_dom_prose_val)
+            q_prose = min(1.0, math.ceil((1.0 - alpha_conf) * (n_prose + 1)) / float(n_prose))
+            tau_e_prose = max(0.12, min(0.95, float(np.quantile(s_dom_prose_val, q_prose))))
+
+        tau_h_val = 1.80
+        if h_payload_prose_val is not None:
+            h_finite = [float(x) for x in h_payload_prose_val if math.isfinite(float(x))]
+            if h_finite:
+                tau_h_val = max(1.8, min(3.5, float(np.quantile(h_finite, 0.95))))
+
         U_r_k0 = None
         mu_proj_k0 = None
         inv_eigs_k0 = None
@@ -666,6 +883,17 @@ class EpistemicCalibration:
         sigma_m_k0 = None
         eps_p_k0 = None
         l_p_k0 = None
+        mu_perp_tool_k0: float | None = None
+        sigma_perp_tool_k0: float | None = None
+        mu_m_tool_k0: float | None = None
+        sigma_m_tool_k0: float | None = None
+        mu_perp_prose_k0: float | None = None
+        sigma_perp_prose_k0: float | None = None
+        mu_m_prose_k0: float | None = None
+        sigma_m_prose_k0: float | None = None
+        tau_e_tool_k0: float | None = None
+        tau_e_prose_k0: float | None = None
+        abtt_prose_k0: np.ndarray | None = None
         if Z_k0 is not None:
             arr0 = np.asarray(Z_k0, dtype=np.float32)
             if arr0.ndim == 2 and arr0.shape == arr.shape:
@@ -683,6 +911,11 @@ class EpistemicCalibration:
                     mask = y_train == c
                     mu0_mat[c] = np.mean(Z0_train[mask], axis=0) if np.any(mask) else g0_mean
                 U_r_k0, mu_proj_k0, inv_eigs_k0 = cls._build_unified_basis(Z0_train, y_train, mu0_mat, r=r)
+                abtt_prose_k0 = (
+                    cls._fit_abtt_directions(Z0_train, y_train, prose_idx, abtt_k)
+                    if int(abtt_k) > 0
+                    else None
+                )
                 r0_perps = [compute_r_perp_raw(z, U_r_k0) for z in Z0_val]
                 d0_ms = [compute_d_maha_cls(z, U_r_k0, mu_proj_k0, inv_eigs_k0) for z in Z0_val]
                 mu_perp_k0 = float(np.mean(r0_perps))
@@ -698,6 +931,65 @@ class EpistemicCalibration:
                         l_p_k0 = float(np.max(np.linalg.norm(p0_hat, axis=1)))
                         proj_p0 = (p0_hat @ U_r_k0) @ U_r_k0.T
                         eps_p_k0 = float(np.max(np.linalg.norm(p0_hat - proj_p0, axis=1)))
+                if has_mondrian:
+                    Z0_val_tool = Z0_val[tool_val_mask]
+                    Z0_val_prose = Z0_val[prose_val_mask]
+                    r0_tool = [compute_r_perp_raw(z, U_r_k0) for z in Z0_val_tool]
+                    d0_tool = [compute_d_maha_cls(z, U_r_k0, mu_proj_k0, inv_eigs_k0) for z in Z0_val_tool]
+                    mu_perp_tool_k0 = float(np.mean(r0_tool))
+                    sigma_perp_tool_k0 = max(0.02, float(np.std(r0_tool)))
+                    mu_m_tool_k0 = float(np.mean(d0_tool))
+                    sigma_m_tool_k0 = max(0.15, float(np.std(d0_tool)))
+
+                    Z0_val_prose_geom = (
+                        [_apply_abtt(z, abtt_prose_k0) for z in Z0_val_prose]
+                        if abtt_prose_k0 is not None
+                        else list(Z0_val_prose)
+                    )
+                    r0_prose = [compute_r_perp_raw(zg, U_r_k0) for zg in Z0_val_prose_geom]
+                    d0_prose = [compute_d_maha_cls(zg, U_r_k0, mu_proj_k0, inv_eigs_k0) for zg in Z0_val_prose_geom]
+                    mu_perp_prose_k0 = float(np.mean(r0_prose))
+                    sigma_perp_prose_k0 = max(0.02, float(np.std(r0_prose)))
+                    mu_m_prose_k0 = float(np.mean(d0_prose))
+                    sigma_m_prose_k0 = max(0.15, float(np.std(d0_prose)))
+
+                    # Dual k=0 Mondrian split-conformal thresholds
+                    a0, a1, a2, a3 = (3.0, 0.70, 0.50, 4.0)
+                    tau_s_def = 0.65
+                    has_rt0 = router_table_k0 is not None and d_dim == int(router_table_k0.hidden_size)
+                    alpha_conf0 = max(1e-4, min(0.5, float(conformal_alpha)))
+
+                    s_dom_tool_k0_val: list[float] = []
+                    for z0v, rp0, dm0 in zip(Z0_val_tool, r0_tool, d0_tool):
+                        s_max0 = (
+                            float(score_codirt03_details(router_table_k0, z0v)["s_max"])
+                            if has_rt0 and router_table_k0 is not None
+                            else compute_t2_bound(rp0, eps_p_k0, l_p_k0)
+                        )
+                        zp0 = (rp0 - mu_perp_tool_k0) / max(sigma_perp_tool_k0, 1e-6)
+                        zm0 = (dm0 - mu_m_tool_k0) / max(sigma_m_tool_k0, 1e-6)
+                        logit0 = -a0 + a1 * max(0.0, zp0) + a2 * max(0.0, zm0) + a3 * max(0.0, tau_s_def - s_max0)
+                        s_dom_tool_k0_val.append(_sigmoid(logit0))
+
+                    s_dom_prose_k0_val: list[float] = []
+                    for z0v, rp0, dm0 in zip(Z0_val_prose, r0_prose, d0_prose):
+                        s_max0 = (
+                            float(score_codirt03_details(router_table_k0, z0v)["s_max"])
+                            if has_rt0 and router_table_k0 is not None
+                            else compute_t2_bound(rp0, eps_p_k0, l_p_k0)
+                        )
+                        zp0 = (rp0 - mu_perp_prose_k0) / max(sigma_perp_prose_k0, 1e-6)
+                        zm0 = (dm0 - mu_m_prose_k0) / max(sigma_m_prose_k0, 1e-6)
+                        logit0 = -a0 + a1 * max(0.0, zp0) + a2 * max(0.0, zm0) + a3 * max(0.0, tau_s_def - s_max0)
+                        s_dom_prose_k0_val.append(_sigmoid(logit0))
+
+                    n_t0 = len(s_dom_tool_k0_val)
+                    q_t0 = min(1.0, math.ceil((1.0 - alpha_conf0) * (n_t0 + 1)) / float(n_t0))
+                    tau_e_tool_k0 = max(0.12, min(0.95, float(np.quantile(s_dom_tool_k0_val, q_t0))))
+
+                    n_p0 = len(s_dom_prose_k0_val)
+                    q_p0 = min(1.0, math.ceil((1.0 - alpha_conf0) * (n_p0 + 1)) / float(n_p0))
+                    tau_e_prose_k0 = max(0.12, min(0.95, float(np.quantile(s_dom_prose_k0_val, q_p0))))
 
         return cls(
             U_r_raw=U_r_raw,
@@ -713,6 +1005,7 @@ class EpistemicCalibration:
             mu_m=mu_m,
             sigma_m=sigma_m,
             tau_perp_fast=tau_perp_fast,
+            tau_h=tau_h_val,
             calibrated=True,
             U_r_k0=U_r_k0,
             mu_proj_k0=mu_proj_k0,
@@ -723,6 +1016,28 @@ class EpistemicCalibration:
             sigma_m_k0=sigma_m_k0,
             eps_p_k0=eps_p_k0,
             l_p_k0=l_p_k0,
+            mu_perp_tool=mu_perp_tool,
+            sigma_perp_tool=sigma_perp_tool,
+            mu_m_tool=mu_m_tool,
+            sigma_m_tool=sigma_m_tool,
+            mu_perp_prose=mu_perp_prose,
+            sigma_perp_prose=sigma_perp_prose,
+            mu_m_prose=mu_m_prose,
+            sigma_m_prose=sigma_m_prose,
+            mu_perp_tool_k0=mu_perp_tool_k0,
+            sigma_perp_tool_k0=sigma_perp_tool_k0,
+            mu_m_tool_k0=mu_m_tool_k0,
+            sigma_m_tool_k0=sigma_m_tool_k0,
+            mu_perp_prose_k0=mu_perp_prose_k0,
+            sigma_perp_prose_k0=sigma_perp_prose_k0,
+            mu_m_prose_k0=mu_m_prose_k0,
+            sigma_m_prose_k0=sigma_m_prose_k0,
+            tau_e_tool=tau_e_tool,
+            tau_e_prose=tau_e_prose,
+            tau_e_tool_k0=tau_e_tool_k0,
+            tau_e_prose_k0=tau_e_prose_k0,
+            abtt_prose=abtt_prose,
+            abtt_prose_k0=abtt_prose_k0,
         )
 
     @classmethod
@@ -805,6 +1120,7 @@ class EpistemicTelemetry:
     s_epist: float
     s_aleat: float
     calibrated: bool
+    tau_e_used: float = 0.60
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -832,6 +1148,7 @@ class EpistemicTelemetry:
             "s_epist": round(float(self.s_epist), 4),
             "s_aleat": round(float(self.s_aleat), 4),
             "calibrated": bool(self.calibrated),
+            "tau_e_used": round(float(self.tau_e_used), 4),
         }
 
     def format_tag(self, tag_name: str = "epistemic") -> str:
@@ -877,6 +1194,7 @@ class EpistemicDetector:
         h_payload_token: str = "",
         js_readout: float | None = None,
         episode_id: str | None = None,
+        decouple_prose_entropy: bool = False,
     ) -> EpistemicTelemetry:
         cal = self.calibration
         ep_id = str(episode_id).strip() if episode_id else generate_episode_id()
@@ -894,7 +1212,7 @@ class EpistemicDetector:
 
         deltas, rho_max, kappa_max = compute_trajectory_stats(z_traj)
         use_k0_space = (
-            len(z_traj) == 1
+            int(k_steps_used) == 0
             and cal.U_r_k0 is not None
             and cal.mu_proj_k0 is not None
             and cal.inv_eigs_k0 is not None
@@ -910,24 +1228,78 @@ class EpistemicDetector:
         eps_p_eff = float(cal.eps_p_k0) if (use_k0_space and cal.eps_p_k0 is not None) else cal.eps_p
         l_p_eff = float(cal.l_p_k0) if (use_k0_space and cal.l_p_k0 is not None) else cal.l_p
         rt_eff = router_table_k0 if (use_k0_space and router_table_k0 is not None) else router_table
+        abtt_eff = cal.abtt_prose_k0 if (use_k0_space and cal.abtt_prose_k0 is not None) else cal.abtt_prose
+
+        # Mondrian route-conditional geometric standardization (falls back to global stats if unset)
+        if routed_to_prose:
+            if (
+                use_k0_space
+                and cal.mu_perp_prose_k0 is not None
+                and cal.sigma_perp_prose_k0 is not None
+                and cal.mu_m_prose_k0 is not None
+                and cal.sigma_m_prose_k0 is not None
+            ):
+                mu_perp_eff = float(cal.mu_perp_prose_k0)
+                sigma_perp_eff = float(cal.sigma_perp_prose_k0)
+                mu_m_eff = float(cal.mu_m_prose_k0)
+                sigma_m_eff = float(cal.sigma_m_prose_k0)
+            elif (
+                not use_k0_space
+                and cal.mu_perp_prose is not None
+                and cal.sigma_perp_prose is not None
+                and cal.mu_m_prose is not None
+                and cal.sigma_m_prose is not None
+            ):
+                mu_perp_eff = float(cal.mu_perp_prose)
+                sigma_perp_eff = float(cal.sigma_perp_prose)
+                mu_m_eff = float(cal.mu_m_prose)
+                sigma_m_eff = float(cal.sigma_m_prose)
+        else:
+            if (
+                use_k0_space
+                and cal.mu_perp_tool_k0 is not None
+                and cal.sigma_perp_tool_k0 is not None
+                and cal.mu_m_tool_k0 is not None
+                and cal.sigma_m_tool_k0 is not None
+            ):
+                mu_perp_eff = float(cal.mu_perp_tool_k0)
+                sigma_perp_eff = float(cal.sigma_perp_tool_k0)
+                mu_m_eff = float(cal.mu_m_tool_k0)
+                sigma_m_eff = float(cal.sigma_m_tool_k0)
+            elif (
+                not use_k0_space
+                and cal.mu_perp_tool is not None
+                and cal.sigma_perp_tool is not None
+                and cal.mu_m_tool is not None
+                and cal.sigma_m_tool is not None
+            ):
+                mu_perp_eff = float(cal.mu_perp_tool)
+                sigma_perp_eff = float(cal.sigma_perp_tool)
+                mu_m_eff = float(cal.mu_m_tool)
+                sigma_m_eff = float(cal.sigma_m_tool)
 
         assert U_raw_eff is not None and U_m_eff is not None and mu_proj_eff is not None and inv_eigs_eff is not None
         z_eval = _unit_vec(z_traj[-1]) if z_traj else np.zeros(U_raw_eff.shape[0], dtype=np.float32)
+        z_geom = (
+            _apply_abtt(z_eval, abtt_eff)
+            if (routed_to_prose and abtt_eff is not None and z_traj and z_eval.shape[0] == abtt_eff.shape[0])
+            else z_eval
+        )
 
-        if z_traj and z_eval.shape[0] == U_raw_eff.shape[0]:
+        if z_traj and z_geom.shape[0] == U_raw_eff.shape[0]:
             if U_m_eff is U_raw_eff or (
                 U_m_eff.shape == U_raw_eff.shape and np.array_equal(U_m_eff, U_raw_eff)
             ):
                 # Unified basis fast path: single projection c_z = U_r_joint^T z_unit
-                c_z = U_raw_eff.T @ z_eval
-                v_perp = z_eval - U_raw_eff @ c_z
+                c_z = U_raw_eff.T @ z_geom
+                v_perp = z_geom - U_raw_eff @ c_z
                 r_perp_raw = float(np.linalg.norm(v_perp))
                 diff = mu_proj_eff - c_z[None, :]
                 sq = np.sum((diff * diff) * inv_eigs_eff[None, :], axis=1)
                 d_maha_cls = float(math.sqrt(max(0.0, float(np.min(sq)))))
             else:
-                r_perp_raw = compute_r_perp_raw(z_eval, U_raw_eff)
-                d_maha_cls = compute_d_maha_cls(z_eval, U_m_eff, mu_proj_eff, inv_eigs_eff)
+                r_perp_raw = compute_r_perp_raw(z_geom, U_raw_eff)
+                d_maha_cls = compute_d_maha_cls(z_geom, U_m_eff, mu_proj_eff, inv_eigs_eff)
         else:
             r_perp_raw = 0.0
             d_maha_cls = 0.0
@@ -946,7 +1318,7 @@ class EpistemicDetector:
             h_cls = 0.0
             has_router_scores = False
 
-        # Domain-level epistemic score S_epist_dom
+        # Domain-level epistemic score S_epist_dom (100% pure geometry)
         z_perp = (r_perp_raw - mu_perp_eff) / max(sigma_perp_eff, 1e-6)
         z_m = (d_maha_cls - mu_m_eff) / max(sigma_m_eff, 1e-6)
         a0, a1, a2, a3 = cal.alpha
@@ -971,7 +1343,7 @@ class EpistemicDetector:
         else:
             s_epist_prose = 0.0
 
-        s_epist = max(s_epist_dom, s_epist_prose)
+        s_epist = s_epist_dom if decouple_prose_entropy else max(s_epist_dom, s_epist_prose)
 
         # Aleatoric score S_aleat
         b0, b1, b2 = cal.beta_al
@@ -982,8 +1354,28 @@ class EpistemicDetector:
         )
         s_aleat = (1.0 - s_epist) * _sigmoid(logit_al)
 
-        # Regime classification (A | B | C | D)
-        if s_epist > cal.tau_e:
+        # Mondrian route-conditional threshold for Regime D (k=0 vs k>0 aware)
+        if routed_to_prose:
+            if use_k0_space and cal.tau_e_prose_k0 is not None:
+                tau_e_eff = float(cal.tau_e_prose_k0)
+            elif cal.tau_e_prose is not None:
+                tau_e_eff = float(cal.tau_e_prose)
+            else:
+                tau_e_eff = float(cal.tau_e)
+        else:
+            if use_k0_space and cal.tau_e_tool_k0 is not None:
+                tau_e_eff = float(cal.tau_e_tool_k0)
+            elif cal.tau_e_tool is not None:
+                tau_e_eff = float(cal.tau_e_tool)
+            else:
+                tau_e_eff = float(cal.tau_e)
+
+        # Regime classification (A | B | C | D):
+        # Decouple geometric Mondrian gate (s_epist_dom > tau_e_eff) from Stage-6b
+        # Prose-Sink readout gate (s_epist_prose > cal.tau_e) so neither scale distorts the other.
+        is_dom_d = s_epist_dom > tau_e_eff
+        is_prose_sink_d = (not decouple_prose_entropy) and routed_to_prose and (s_epist_prose > float(cal.tau_e))
+        if is_dom_d or is_prose_sink_d:
             regime = "D"
         elif (has_router_scores and delta_g < cal.tau_delta) or kappa_max > 0.8 or s_aleat >= 0.55:
             regime = "C"
@@ -1017,6 +1409,7 @@ class EpistemicDetector:
             s_epist=s_epist,
             s_aleat=s_aleat,
             calibrated=bool(cal.calibrated),
+            tau_e_used=tau_e_eff,
         )
 
 
