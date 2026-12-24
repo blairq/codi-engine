@@ -28,7 +28,7 @@ flowchart LR
     CDNV -- "bien separadas" --> PB --> TP --> RT --> EVAL --> HUB
 ```
 
-> **Iterá antes de entrenar en GPU con `cdnv`:** antes de gastar tiempo de GPU entrenando `.toolpack`s, corré `codi_train.py cdnv` sobre los latentes $z_{K-1}$ del modelo base congelado para detectar ramas o herramientas que se pisan ($\mathrm{CDNV}_{\mathrm{dir}} \ge 0.15$). Iterá el bucle `cdnv -> ajustar frases o tree_spec.json -> split-tree -> cdnv` hasta lograr una separación limpia.
+> **Iterá antes de entrenar en GPU con `cdnv` y `mini-encoder`:** antes de gastar tiempo de GPU entrenando `.toolpack`s, corré `codi_train.py cdnv` sobre los latentes $z_{K-1}$ del modelo base congelado (o mediante un checkpoint destilado `--mini-encoder`) para inspeccionar las métricas **CDNV v2** (`CDNV_dir`, `LOO-CODIRT03`, `D_eff`, `rho_codi`) y detectar ramas o herramientas que se pisan ($\mathrm{CDNV}_{\mathrm{dir}} \ge 0.15$). Iterá el bucle `cdnv -> ajustar frases o tree_spec.json -> split-tree -> cdnv` hasta lograr una separación limpia.
 
 ---
 
@@ -84,7 +84,7 @@ Raíz (Nivel 1 — root.codirouter, parent="")
 ├── audio                           <-- Rama Nivel 1 (o nodo padre de audio/*)
 │   ├── audio/mixer                 <-- Hoja Nivel 2 (--parent audio --tree-depth 2)
 │   └── audio/dsp                   <-- Hoja Nivel 2 (--parent audio --tree-depth 2)
-├── calendar                        <-- Hoja Nivel 1 (incluye casos falta_dato propios de calendar)
+├── calendar                        <-- Hoja Nivel 1 (incluye casos de clarificación propios de calendar)
 └── devops                          <-- Nodo padre Nivel 1 (devops.codirouter, parent="devops")
     ├── devops/git                  <-- Hoja Nivel 2 (--parent devops --tree-depth 2)
     └── devops/k8s                  <-- Nodo padre Nivel 2 (devops_k8s.codirouter)
@@ -104,9 +104,9 @@ Raíz (Nivel 1 — root.codirouter, parent="")
 2. **Nivel 1 — Derivación / Escalamiento como rama hermana dedicada:**
    - Cuando un pedido requiere derivar a un modelo más grande o a un flujo externo mediante una llamada estructurada (p. ej. `<function=escalate_request>`), entrenalo como una rama propia de Nivel 1 (`--branch escalation`).
    - Así compite limpiamente contra las ramas de dominio en el router raíz (y puede usarse como fallback ante baja confianza cuando no es prosa).
-3. **Hojas — `falta_dato` / Clarificación adentro de cada hoja `.toolpack`:**
+3. **Hojas — Clarificación (`pedir_aclaracion` / `ask_clarification`) adentro de cada hoja `.toolpack`:**
    - Saber si falta un parámetro obligatorio (por ejemplo, fecha/hora en `calendar_create_event`, o rama destino en `git_merge`) depende de las entidades y el esquema de **esa** rama específica.
-   - Incluí entre `10 %` y `20 %` de ejemplos `falta_dato` dentro del corpus de cada hoja `.toolpack` (ya sea mediante una herramienta estructurada `<function=request_clarification>` o una pregunta breve y directa), evitando que el modelo adivine parámetros inexistentes o caiga erróneamente en prosa.
+   - Incluí entre `10 %` y `20 %` de ejemplos de clarificación dentro del corpus de cada hoja `.toolpack` (ya sea mediante una herramienta estructurada `<function=pedir_aclaracion>` / `<function=ask_clarification>` o una pregunta breve y directa), evitando que el modelo adivine parámetros inexistentes o caiga erróneamente en prosa.
 
 ---
 
@@ -130,7 +130,9 @@ El formato `.toolpack` es disperso y almacena únicamente los pares `(layer_idx,
 
 ### Paso 1 — `prepare-base`: Preparar el Modelo Base Congelado (`.bacodi`)
 
-Se ejecuta **una sola vez** por linaje de modelo base. Exporta un `.bacodi` limpio (`0` `<tools>`, `0` system prompt por defecto, vocabulario amplio de `49.152` tokens protegiendo bytes, etiquetas XML y puntuación JSON, rotación Hadamard `Q_res` en `FP64`) junto con `base_meta.json` (`base_fingerprint_sha256`):
+Se ejecuta **una sola vez** por linaje de modelo base. Exporta un `.bacodi` limpio (`0` `<tools>`, `0` system prompt por defecto, vocabulario amplio de `49.152` tokens protegiendo bytes, etiquetas XML y puntuación JSON, rotación Hadamard `Q_res` en `FP64`) junto con `base_meta.json` (`base_fingerprint_sha256`).
+
+Pasá `--atomic-tool-tokens` para agregar tokens atómicos universales de sintaxis XML de tool-calls (más puntuación JSON de estado con `--atomic-json-tokens`, activo por defecto junto con el flag) inicializados con Fast Vocabulary Transfer (FVT). Opcionalmente pasá `--train-state-reader-steps N` (con `--state-reader-layer-end 3`) para precalentar los tokens atómicos y el lector de estado en capas bajas `L0..L3` con ancla KL de prosa antes de fusionar en la base congelada:
 
 ```bash
 python3 tools/train/codi_train.py prepare-base \
@@ -140,16 +142,46 @@ python3 tools/train/codi_train.py prepare-base \
   --profiles w4_lm8_g32,e8_mlp_w3_gdn \
   --vocab-max 49152 \
   --codi-steps 4 \
+  --atomic-tool-tokens \
+  --train-state-reader-steps 0 \
   --vocab-corpus ./data/all_domains_sample.jsonl \
   --device cuda:0
 ```
 
-### Paso 2 — `toolpack`: Entrenar y Exportar Ramas Modulares
+### Paso 2 — `toolpack` y `train-tree`: Entrenar y Exportar Ramas Modulares
 
-Durante el entrenamiento, `prefill + K pasos CODI` corren bajo `model.disable_adapter(), torch.no_grad()` y el gradiente fluye **solo** por `commit_steps = 1` + tokens de salida. Al exportar, las matrices LoRA se pre-rotan en `FP64` al espacio `Q_res`, se balancean por norma de Frobenius a `FP16`, se verifica paridad `< 2e-3` y se empaqueta el Trie propio (`Sección 4`) y el prototipo de router (`Sección 1B`):
+Durante el entrenamiento, `prefill + K pasos CODI` corren bajo `model.disable_adapter(), torch.no_grad()` y el gradiente fluye **solo** por `commit_steps = 1` + tokens de salida. Al exportar, las matrices LoRA se pre-rotan en `FP64` al espacio `Q_res`, se balancean por norma de Frobenius a `FP16`, se verifica paridad `< 2e-3` y se empaqueta el Trie propio (`Sección 4`) y el prototipo de router (`Sección 1B`).
+
+**Flags v2 recomendados para `toolpack` y `train-tree`:**
+- `--asvd-energy 0.98`: compresión exacta $r \times r$ Activation-Weighted SVD reteniendo 98% de energía de activación.
+- `--readout-adapter` (`--readout-rank 32`): adaptador residual modular de rango $r$ justo antes de `lm_head` dentro del `.toolpack`.
+- `--codi-distill-weight 0.15` (opcional `--codi-distill-min-weight`): destilación Logit-KL CODI intra-rama contra el plan simbólico.
+- `--permute-state-lists`: equivariancia a permutaciones de listas de entidades no ordenadas en el estado JSON durante entrenamiento.
+- `--entropy-value-focus`: pérdida 10:1 Entropy-Classified Value-Focus agnóstica al dominio (detecta automáticamente slots fundados vs texto abierto).
+- `--minority-floor 1.0`: piso mínimo de peso por función en `minority_balance` para no penalizar herramientas multimodales.
+- `--devices 0,1` (`train-tree`): paraleliza el entrenamiento de ramas automáticamente en múltiples GPUs.
 
 ```bash
-# Rama hoja Nivel 1: calendar (incluye casos falta_dato propios)
+# Recomendado: entrenar todas las ramas modificadas/pendientes + router CODIRT03 en un comando (multi-GPU)
+python3 tools/train/codi_train.py train-tree \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --tree-spec ./specs/tree_spec.json \
+  --tools-schema ./specs/tools_schema.json \
+  --split-dir ./out/split \
+  --toolpacks-dir ./runs/toolpacks \
+  --routers-dir ./runs/routers \
+  --profile toolpack_std \
+  --lora-r 16 --lora-alpha 16 --epochs 4 \
+  --asvd-energy 0.98 \
+  --readout-adapter \
+  --codi-distill-weight 0.15 \
+  --permute-state-lists \
+  --entropy-value-focus \
+  --minority-floor 1.0 \
+  --devices 0,1
+
+# O entrenar una rama hoja Nivel 1 individualmente: calendar
 python3 tools/train/codi_train.py toolpack \
   --base Qwen/Qwen3.5-4B \
   --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
@@ -161,6 +193,8 @@ python3 tools/train/codi_train.py toolpack \
   --profile toolpack_std \
   --lora-r 16 --lora-alpha 16 \
   --epochs 4 --lr 3e-4 --batch-size 8 --micro-batch 1 \
+  --asvd-energy 0.98 --readout-adapter \
+  --codi-distill-weight 0.15 --permute-state-lists \
   --commit-steps 1 --device cuda:0
 
 # Rama dedicada Nivel 1: derivación / escalamiento
@@ -189,14 +223,34 @@ python3 tools/train/codi_train.py toolpack \
   --output ./runs/toolpacks/devops_git.toolpack \
   --profile toolpack_std \
   --lora-r 16 --lora-alpha 16 \
+  --asvd-energy 0.98 --readout-adapter \
   --epochs 4 --device cuda:0
 ```
 
-### Paso 3 — `router`: Calibrar el Routing Conjunto sobre $z_{K-1}$ (~10 s)
+### Paso 3 — `router` y `train_mlp_router_tree.py`: Calibrar Routing `CODIRT03` y Parada Dual Anytime (~10 s)
 
-Calibra el router sobre los estados latentes post-CODI $z_{K-1}$ del modelo base congelado **sin re-entrenar ningún LoRA**:
+Calibrá el router sobre los estados latentes post-CODI $z_{K-1}$ del modelo base congelado **sin re-entrenar ningún LoRA**. Para árboles de producción, usá [`tools/train/train_mlp_router_tree.py`](../../../tools/train/train_mlp_router_tree.py) con **`CODIRT03`** (`--router-type mproto`, Spherical K-Means INT8), fusión opcional de latentes `k=0`/`k=4` (`--fuse-k0-k4`) y tabla compañera dual (`--dual-anytime`) para servir con **Anytime Banach CODIRT03** (`codi_server --banach-tau 0.70`):
 
 ```bash
+# Recomendado: entrenar router CODIRT03 con fusión k=0/k=4 + tabla dual-anytime k=0
+python3 tools/train/train_mlp_router_tree.py \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --tree-spec ./specs/tree_spec.json \
+  --data ./out/split/router_cal.jsonl \
+  --out-dir ./runs/routers \
+  --router-type mproto \
+  --fuse-k0-k4 --k0-weight 0.35 \
+  --dual-anytime \
+  --device 0
+
+# Servir con parada temprana Anytime Banach CODIRT03:
+codi_server \
+  --model ./runs/base/base-w4_lm8_g32.bacodi \
+  --toolpacks-dir ./runs/toolpacks \
+  --router ./runs/routers/root.codirouter \
+  --banach-tau 0.70
+
+# Calibración conjunta liviana vía codi_train.py router:
 python3 tools/train/codi_train.py router \
   --base Qwen/Qwen3.5-4B \
   --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
@@ -207,8 +261,6 @@ python3 tools/train/codi_train.py router \
   --multi-branch-ratio 0.65 \
   --device cuda:0
 ```
-
-Para árboles densos (8+ ramas), exportá un router MLP de 2 capas `CODIRT01` (`~2,5 MiB`) por nodo padre con `write_codirouter()` en [`tools/train/toolpack_io.py`](../../../tools/train/toolpack_io.py) (eleva la precisión OOD de 8 ramas de `61,2 %` lineal a `85,3 %` con MLP).
 
 ### Paso 4 — `manifest` y `publish-hf`: Generar Manifiesto y Publicar en Hugging Face Hub
 

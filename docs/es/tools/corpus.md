@@ -113,9 +113,15 @@ flowchart LR
 [`tools/train/gen_corpus.py`](../../../tools/train/gen_corpus.py) genera filas JSONL en ChatML limpio (**sin bloque `<tools>`** ni system prompt por defecto), cubriendo cuatro categorías balanceadas:
 
 1. **Llamados exactos a herramientas** — salida determinista `<tool_call>\n<function=...>\n<parameter=...></parameter>\n</function>\n</tool_call><|im_end|>` con estado dinámico `Estado: {...}` (`es`, `pt`) o `State: {...}` (`en`).
-2. **Casos de parámetro faltante** (`--missing-param-fn falta_dato` o `ask_clarification`) — omite un parámetro requerido y guarda `"tool": "<herramienta_original>"` en los metadatos para que `split-tree` lo asigne automáticamente a la rama hoja de esa herramienta.
-3. **Derivación / escalamiento** (`--escalate-fn derivar` o `escalate`) — pedidos complejos, multi-paso o fuera de dominio que corresponden a una rama hermana de Nivel 1.
-4. **Prosa general (negativos)** (`kind="prose"`, `branch="prose"`) — preguntas y respuestas generales usadas como negativos para el router y como `--negatives` al entrenar cada `.toolpack`.
+2. **Casos de parámetro faltante** (`--missing-param-fn pedir_aclaracion` o `ask_clarification`) — omite un parámetro requerido y guarda `"tool": "<herramienta_original>"` en los metadatos para que `split-tree` lo asigne automáticamente a la rama hoja de esa herramienta.
+3. **Pares contrastivos de entidad faltante en estado** (`--grounding-missing-ratio 0.15`) — clona automáticamente una fracción de filas válidas removiendo del estado JSON la entidad referenciada, para que cada hoja aprenda abstención fundada sin alucinar entidades inexistentes (`0.0` desactiva).
+4. **Derivación / escalamiento** (`--escalate-fn derivar` o `escalate`) — pedidos complejos, multi-paso o fuera de dominio que corresponden a una rama hermana de Nivel 1.
+5. **Prosa general (negativos)** (`kind="prose"`, `branch="prose"`) — preguntas y respuestas generales usadas como negativos para el router y como `--negatives` al entrenar cada `.toolpack`.
+
+### Auditoría de Capacidad v2 por Dimensión Latente `D` y Deduplicación Online con Mini-Encoder
+
+- **Auditoría de capacidad por rama (`--tree-spec`, `--model-hidden-size`, `--bacodi`):** `gen_corpus.py` evalúa cuántas herramientas y parámetros concentra cada rama hoja en función de la dimensión latente $D$ del modelo objetivo (leída automáticamente desde `--bacodi` o indicada con `--model-hidden-size`, default `2560`), alertando antes de entrenar si una rama está sobrecargada.
+- **Filtro online de casi-duplicados latentes (`--mini-encoder`, `--online-dedup-cos`):** al pasar un checkpoint `.pt` de `MiniEncoder` destilado, `gen_corpus.py` descarta en vivo prompts semánticamente casi idénticos durante la generación.
 
 ### Modo A — Con LLM Teacher (Cualquier Endpoint OpenAI-Compatible)
 
@@ -124,6 +130,8 @@ Funciona con OpenAI, vLLM, SGLang, llama.cpp server o cualquier endpoint `/v1/ch
 ```bash
 python3 tools/train/gen_corpus.py \
   --tools-schema ./tools_schema.json \
+  --tree-spec ./tree_spec.json \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
   --output ./data/raw/train.jsonl \
   --eval-out ./data/raw/eval.jsonl \
   --eval-ratio 0.20 \
@@ -133,9 +141,10 @@ python3 tools/train/gen_corpus.py \
   --model gpt-4o-mini \
   --per-tool 40 \
   --missing-per-tool 6 \
+  --grounding-missing-ratio 0.15 \
   --escalate-count 30 \
   --prose-count 80 \
-  --missing-param-fn falta_dato \
+  --missing-param-fn pedir_aclaracion \
   --escalate-fn derivar \
   --dedup-threshold 0.85 \
   --seed 42
@@ -148,6 +157,8 @@ Con `--offline-template`, el script sintetiza ejemplos deterministas y variados 
 ```bash
 python3 tools/train/gen_corpus.py \
   --tools-schema examples/train_minimal/tools_schema.json \
+  --tree-spec examples/train_minimal/tree_spec.json \
+  --model-hidden-size 2560 \
   --output ./out/raw/train.jsonl \
   --eval-out ./out/raw/eval.jsonl \
   --eval-ratio 0.20 \
@@ -155,9 +166,10 @@ python3 tools/train/gen_corpus.py \
   --offline-template \
   --per-tool 24 \
   --missing-per-tool 5 \
+  --grounding-missing-ratio 0.15 \
   --escalate-count 20 \
   --prose-count 40 \
-  --missing-param-fn falta_dato \
+  --missing-param-fn pedir_aclaracion \
   --escalate-fn escalate \
   --dedup-threshold 0.85 \
   --seed 42
@@ -185,7 +197,7 @@ python3 tools/train/codi_train.py split-tree \
   --output ./out/split \
   --prose-neg-max 400 \
   --router-cal-per-branch 100 \
-  --missing-param-fn falta_dato \
+  --missing-param-fn pedir_aclaracion \
   --missing-param-max-ratio 0.15 \
   --seed 42
 ```
@@ -196,7 +208,7 @@ python3 tools/train/codi_train.py split-tree \
 |---|---|
 | **Limpieza automática de `<tools>`** | Aplica `strip_tools_from_prompt(..., short_system="")` en cada fila de train y eval (soporta Formato A y Formato B OpenAI `messages`). |
 | **Asignación a rama hoja** | Resuelve cada llamado según `tree_spec.json`; asigna `missing_param_fn` a la rama de su herramienta original mediante los metadatos `tool`/`herramienta`; asigna prosa a `"prose"`. |
-| **Balanceo de `missing_param_fn`** | Limita la proporción de `falta_dato` / `ask_clarification` a `--missing-param-max-ratio` (default `0.15`) por rama hoja para evitar sobredisparo ante pedidos completos. |
+| **Balanceo de `missing_param_fn`** | Limita la proporción de `pedir_aclaracion` / `ask_clarification` a `--missing-param-max-ratio` (default `0.15`) por rama hoja para evitar sobredisparo ante pedidos completos. |
 | **`0` data leakage estricto** | `router_cal.jsonl` se construye **estrictamente desde `--train`**. `eval_holdout.jsonl` proviene de `--eval`, se deduplica internamente y filtra cualquier prompt cuyo texto normalizado haya aparecido en `--train`. |
 | **Progreso lineal `@@TP`** | Reporta avance lineal (`hecho`/`total`/`unidad`) en todas las etapas (`cargar_spec`, `procesar_train`, `balancear_escribir`, `procesar_eval`). |
 
@@ -216,11 +228,11 @@ out/split/
 
 ---
 
-## 5. Diagnóstico de CDNV Direccional (`codi_train.py cdnv`)
+## 5. Diagnóstico CDNV v2 y Mini-Encoder Acoplado (`cdnv`, `mini-encoder`)
 
-Antes de entrenar los adaptadores `.toolpack` en GPU, auditá si tus ramas (o herramientas dentro de una rama) se pisan en el espacio latente post-CODI $z_{K-1}$ del modelo base congelado usando **CDNV Direccional** (*Class-Distance Normalized Variance*, arXiv 2603.03530).
+Antes de entrenar los adaptadores `.toolpack` en GPU, auditá si tus ramas (o herramientas dentro de una rama) se pisan en el espacio latente post-CODI $z_{K-1}$ del modelo base congelado usando **CDNV v2**: CDNV Direccional (*Class-Distance Normalized Variance*, arXiv 2603.03530) junto con **LOO-CODIRT03** (precisión leave-one-out del router), dimensión efectiva **$D_{\mathrm{eff}}$** y razón de contracción CODI **$\rho_{\mathrm{codi}}$**.
 
-### Definición
+### Definición y Métricas v2
 
 Cada vector latente $x \in \mathbb{R}^{D}$ se normaliza sobre la esfera unitaria de `RMSNorm`: $x_{\mathrm{unit}} = \frac{x}{\|x\|_2}\sqrt{D}$. Para cada par de clases $(A, B)$ con centroides $\mu_A, \mu_B$, vector diferencia $d = \mu_B - \mu_A$ y dirección unitaria $u = d / \|d\|_2$:
 
@@ -228,13 +240,33 @@ $$\mathrm{Var}_A = \frac{1}{|A|} \sum_{x \in A} \big((x - \mu_A) \cdot u\big)^2,
 
 $$\mathrm{CDNV}_{\mathrm{dir}}(A, B) = \frac{\mathrm{Var}_A + \mathrm{Var}_B}{2\,\|d\|_2^2}$$
 
+Además de $\mathrm{CDNV}_{\mathrm{dir}}$, el reporte CDNV v2 incluye:
+- **`LOO-CODIRT03`**: precisión exacta leave-one-out del router Spherical K-Means `CODIRT03` sobre los mismos latentes (predictor directo de la precisión de routing en producción).
+- **`D_eff`**: dimensionalidad efectiva (participation ratio) de la nube latente.
+- **`rho_codi`**: razón que mide cuánto contraen los pasos CODI la dispersión intra-clase frente a la separación inter-clase.
+
 ### Cómo Interpretar los Umbrales
 
 | Rango de $\mathrm{CDNV}_{\mathrm{dir}}$ | Severidad | Interpretación y Acción |
 |---|---|---|
-| **`< 0.03`** | `OK` | **Clases bien separadas.** El router lineal o MLP sobre $z_{K-1}$ separará estas ramas con alta precisión. |
+| **`< 0.03`** | `OK` | **Clases bien separadas.** El router `CODIRT03` o MLP sobre $z_{K-1}$ separará estas ramas con alta precisión. |
 | **`0.03 – 0.15`** | `WARN` | **Solapamiento moderado.** Revisá `misplaced_examples` en el JSON y sumá frases contrastivas si hay pedidos ambiguos en el borde. |
 | **`>= 0.15`** | `HIGH` | **Alto choque (`suggested_merges`).** Las dos nubes se pisan a lo largo del eje entre sus centroides. Conviene contrastar frases/descripciones **o** fusionar/reagrupar en `tree_spec.json` antes de entrenar los `.toolpack`. |
+
+### Destilar un Mini-Encoder Acoplado al Modelo (`codi_train.py mini-encoder`)
+
+Para iterar frases o ejecutar deduplicación latente online (`gen_corpus.py --mini-encoder`) sin recargar el `.bacodi` completo, destilá un `MiniEncoder` bidireccional compacto de 2 capas (`--d-mini 256`, `--n-layers 2`) sobre los latentes $z_{K-1}$ cacheados:
+
+```bash
+python3 tools/train/codi_train.py mini-encoder \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --base Qwen/Qwen3.5-4B \
+  --latents ./out/router_cal_latents.npz \
+  --data ./out/split/router_cal.jsonl \
+  --output ./runs/mini_encoder.pt \
+  --d-mini 256 --n-layers 2 --epochs 8 \
+  --device cuda:0
+```
 
 ### Comandos de `codi_train.py cdnv`
 
@@ -252,10 +284,18 @@ python3 tools/train/codi_train.py cdnv \
   --out-json ./out/cdnv_report.json \
   --device cuda:0
 
-# Opción 1b — Auditar CDNV automáticamente apenas termina gen_corpus.py
+# Opción 1b — Auditoría CDNV v2 ultrarrápida con un Mini-Encoder destilado (sin cargar .bacodi)
+python3 tools/train/codi_train.py cdnv \
+  --mini-encoder ./runs/mini_encoder.pt \
+  --data ./out/split/router_cal.jsonl \
+  --label-field branch \
+  --out-json ./out/cdnv_mini_report.json
+
+# Opción 1c — Auditar CDNV automáticamente apenas termina gen_corpus.py
 python3 tools/train/gen_corpus.py \
   --tools-schema ./examples/train_minimal/tools_schema.json \
-  --out ./out/corpus_train.jsonl --offline-template \
+  --tree-spec ./examples/train_minimal/tree_spec.json \
+  --output ./out/corpus_train.jsonl --offline-template \
   --audit-cdnv-bacodi ./runs/base/base-w4_lm8_g32.bacodi \
   --audit-backend auto --audit-cdnv-json ./out/cdnv_audit.json
 

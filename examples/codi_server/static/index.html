@@ -650,6 +650,240 @@
     background: var(--red-dim);
   }
 
+  /* Interactive Layer Sample Prompts Bar */
+  .layer-prompts-panel {
+    border-top: 1px solid var(--border);
+    padding: 9px 14px;
+    background: #0e141c;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .lp-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+
+  .lp-empty {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .lp-group {
+    background: var(--surface);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    border-radius: 5px;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .lp-group.is-off {
+    border-color: rgba(245, 158, 11, 0.45);
+    border-style: dashed;
+    background: rgba(245, 158, 11, 0.04);
+  }
+
+  .lp-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .lp-group-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .lp-badge-on {
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 700;
+    background: var(--green-dim);
+    color: var(--green);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+  }
+
+  .lp-badge-off {
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 700;
+    background: var(--amber-dim);
+    color: var(--amber);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+  }
+
+  .lp-hint {
+    font-family: var(--sans);
+    font-weight: 400;
+    font-size: 11px;
+    color: var(--amber);
+  }
+
+  .lp-dismiss-btn {
+    padding: 1px 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .lp-dismiss-btn:hover {
+    color: var(--text);
+    border-color: var(--border);
+  }
+
+  .lp-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .lp-chip {
+    display: inline-flex;
+    align-items: stretch;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface-2);
+    overflow: hidden;
+    max-width: 100%;
+  }
+
+  .lp-chip-send {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    text-align: left;
+    color: var(--text);
+  }
+
+  .lp-chip-send:hover:not(:disabled) {
+    background: #1f2a38;
+  }
+
+  .lp-chip-tool {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    margin-left: 5px;
+  }
+
+  .lp-chip-cmp {
+    border: none;
+    border-left: 1px solid var(--border);
+    border-radius: 0;
+    background: rgba(245, 158, 11, 0.08);
+    color: var(--amber);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 4px 7px;
+    white-space: nowrap;
+  }
+
+  .lp-chip-cmp:hover:not(:disabled) {
+    background: var(--amber-dim);
+  }
+
+  /* Side-by-side ON vs OFF comparison card */
+  .ab-compare-card {
+    background: #0d141d;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ab-compare-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+  }
+
+  .ab-compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  @media (max-width: 720px) {
+    .ab-compare-grid { grid-template-columns: 1fr; }
+  }
+
+  .ab-col {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .ab-col.col-on { border-color: rgba(16, 185, 129, 0.45); }
+  .ab-col.col-off { border-color: rgba(245, 158, 11, 0.45); }
+
+  .ab-col-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .ab-verdict {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 4px;
+  }
+
+  .ab-verdict.ok {
+    background: var(--green-dim);
+    color: var(--green);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+  }
+
+  .ab-verdict.warn {
+    background: var(--amber-dim);
+    color: var(--amber);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+  }
+
   details.raw-prom {
     border-top: 1px solid var(--border);
     padding: 10px 12px;
@@ -708,26 +942,25 @@
 
     <div class="toolbar">
       <div class="chip-row">
-        <button type="button" class="quick-btn" data-prompt="Pasá a Noticiero">Pasá a Noticiero</button>
-        <button type="button" class="quick-btn" data-prompt="Silenciá el micrófono del conductor">Silenciá mic conductor</button>
-        <button type="button" class="quick-btn" data-prompt="Cargá el discurso de cierre">Cargá discurso de cierre</button>
-        <button type="button" class="quick-btn" data-prompt="¿Qué tengo que revisar antes de activar el lobby?">Charla (prosa)</button>
+        <button type="button" class="quick-btn" data-prompt="Explain in one sentence how CODI latent reasoning works.">Charla general (prosa)</button>
+        <button type="button" class="quick-btn" data-prompt="What actions or tools are currently active?">Consultar capacidades</button>
+        <button type="button" class="quick-btn" data-prompt="Summarize the current system status briefly.">Estado general</button>
       </div>
       <div class="chip-row">
         <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
-          <input id="useStateCheck" type="checkbox" checked /> Con Estado estudio
+          <input id="useStateCheck" type="checkbox" checked /> Incluir estado de muestra
         </label>
         <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
-          <input id="keepContextCheck" type="checkbox" checked /> Mantener contexto
+          <input id="keepContextCheck" type="checkbox" /> Mantener contexto
         </label>
         <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;font-family:var(--mono)">
           <input id="useSysPromptCheck" type="checkbox" /> System prompt demo
         </label>
-        <button id="burst4Btn" type="button" class="burst-btn">Ráfaga ×4 alertas</button>
-        <button id="burst8Btn" type="button" class="burst-btn">Ráfaga ×8 alertas</button>
+        <button id="burst4Btn" type="button" class="burst-btn">Ráfaga ×4</button>
+        <button id="burst8Btn" type="button" class="burst-btn">Ráfaga ×8</button>
       </div>
       <div id="sysPromptWrap" style="display:none;width:100%;margin-top:6px">
-        <textarea id="sysPromptInput" rows="2" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:6px 8px;font-family:var(--mono);font-size:11.5px;resize:vertical">Contexto de prueba: estamos probando en vivo el motor codi-engine (Qwen3.5 + CODI). Mantené el uso normal de herramientas del estudio cuando corresponda y respondé en español rioplatense claro si es charla.</textarea>
+        <textarea id="sysPromptInput" rows="2" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:6px 8px;font-family:var(--mono);font-size:11.5px;resize:vertical">Contexto de prueba: estamos probando en vivo el motor codi-engine con capas hot-plug (.toolpack). Usá las herramientas activas cuando corresponda y respondé en texto claro cuando no haya ninguna capa aplicable.</textarea>
       </div>
     </div>
 
@@ -737,15 +970,24 @@
       <div id="burstSummary" class="burst-summary"></div>
       <table class="burst-table">
         <thead>
-          <tr><th>#</th><th>Alerta</th><th>TTFT</th><th>Total</th><th>tok/s</th><th>Modo</th><th>Estado</th></tr>
+          <tr><th>#</th><th>Prompt</th><th>TTFT</th><th>Total</th><th>tok/s</th><th>Modo</th><th>Estado</th></tr>
         </thead>
         <tbody id="burstTbody"></tbody>
       </table>
     </div>
 
+    <div id="layerPromptsPanel" class="layer-prompts-panel">
+      <div class="lp-header">
+        <span>Preguntas típicas de capas</span>
+        <span id="lpSummaryMeta" style="font-weight:400;text-transform:none;">Activá una capa en Tool Tree para ver sus preguntas</span>
+      </div>
+      <div id="layerPromptsBody" class="lp-empty">Sin capas activadas aún. Al activar una capa sus preguntas quedan fijadas aquí para probarlas con ON y luego con OFF.</div>
+    </div>
+
     <div class="composer">
       <div class="composer-row">
-        <textarea id="promptInput" placeholder="Escribí una orden de estudio o pregunta (Enter para enviar)..."></textarea>
+        <textarea id="promptInput" placeholder="Escribí una consulta o hacé clic en una pregunta típica de capa (Enter para enviar)..."></textarea>
+        <button id="compareComposerBtn" type="button" class="burst-btn" title="Comparar este prompt con la última capa activa ON vs OFF">⚖️ Probar ON vs OFF</button>
         <button id="sendBtn" type="button" class="primary-btn">ENVIAR</button>
       </div>
       <div class="composer-opts">
@@ -827,7 +1069,7 @@
       </div>
     </div>
 
-    <div class="tt-block" id="toolTreePanel">
+    <div class="tt-block" id="toolTreePanel" title="Hot-Plug Tool Tree API (/v1/toolpacks)">
       <div class="hs-head">
         <span>Tool Tree (Hot-Plug)</span>
         <span style="color:var(--muted)">Packs: <strong id="ttPacksCount" style="color:var(--green)">0</strong> · Multi: <strong id="ttMultiCount" style="color:var(--amber)">0</strong></span>
@@ -966,36 +1208,22 @@
     return wrap;
   }
 
-  const STUDIO_STATE = JSON.stringify({
-    escena_actual: 'Cocina',
-    escena_armada: 'Pantalla completa',
-    escenas: ['Pantalla completa', 'Noticiero', 'Mosaico', 'Cocina', 'Tribuna'],
-    fuentes_de_la_escena_actual: [
-      { nombre: 'Videowall', visible: true },
-      { nombre: 'Reloj', visible: true }
-    ],
-    audio: [
-      { nombre: 'Micrófono conductor', db: -6, muteado: false },
-      { nombre: 'Música', db: -18, muteado: false }
-    ],
-    prompter_archivos: ['apertura.txt', 'cierre.txt'],
-    transmision_activa: true,
-    grabacion_activa: false
-  });
-
   let chatHistory = [];
+  const pinnedLayerPrompts = new Map(); // layerName -> { name, path, pack_id, loaded, prompts, dismissed }
+  const catalogByName = new Map();
+  let lastInteractedLayer = '';
 
-  function buildUserPayload(rawText) {
+  function buildUserPayload(rawText, sampleState) {
     const useState = document.getElementById('useStateCheck')?.checked;
     const useSys = document.getElementById('useSysPromptCheck')?.checked;
     const parts = [];
     if (useSys) {
       const sysTxt = (document.getElementById('sysPromptInput')?.value || '').trim();
-      if (sysTxt) parts.push(`Nota del operador: ${sysTxt}`);
+      if (sysTxt) parts.push(`Operator note: ${sysTxt}`);
     }
-    if (useState && !rawText.startsWith('Estado:')) {
-      parts.push(`Estado: ${STUDIO_STATE}`);
-      parts.push(`Pedido: ${rawText}`);
+    if (useState && sampleState && typeof sampleState === 'object' && Object.keys(sampleState).length > 0 && !rawText.startsWith('State:') && !rawText.startsWith('Estado:')) {
+      parts.push(`State: ${JSON.stringify(sampleState)}`);
+      parts.push(`Request: ${rawText}`);
     } else {
       parts.push(rawText);
     }
@@ -1012,7 +1240,7 @@
     return msgs;
   }
 
-  async function sendChat(text) {
+  async function sendChat(text, sampleState) {
     const prompt = (text !== undefined ? text : promptInput.value).trim();
     if (!prompt) return;
     if (text === undefined) promptInput.value = '';
@@ -1022,7 +1250,7 @@
     const maxTokens = parseInt(document.getElementById('maxTokensInput').value, 10) || 96;
     const useStream = document.getElementById('streamCheck').checked;
     const includeTelemetry = document.getElementById('telemetryCheck').checked;
-    const userPayload = buildUserPayload(prompt);
+    const userPayload = buildUserPayload(prompt, sampleState);
     const reqMessages = buildRequestMessages(userPayload);
 
     const assistantNode = appendMessage('assistant', '...');
@@ -1063,7 +1291,7 @@
           b.innerHTML = renderMetricsBadges(data.codi_metrics);
           assistantNode.appendChild(b);
         }
-        recordAbRun(rawText, content, data.codi_metrics);
+        recordAbRun(prompt, content, data.codi_metrics);
         return;
       }
 
@@ -1109,7 +1337,7 @@
         b.innerHTML = renderMetricsBadges(finalMetrics);
         assistantNode.appendChild(b);
       }
-      recordAbRun(rawText, acc, finalMetrics);
+      recordAbRun(prompt, acc, finalMetrics);
     } catch (e) {
       assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">Error: ' + escapeHtml(e.message) + '</div>';
     } finally {
@@ -1118,27 +1346,200 @@
     }
   }
 
-  const BURST_PROMPTS = [
-    'Pasá a Noticiero',
-    'Silenciá el micrófono del conductor',
-    'Cargá el discurso de cierre',
-    'Armá la escena Tribuna en previo',
-    'Ocultá la fuente Reloj',
-    'Empezá a grabar',
-    'Mutear Música',
-    '¿Qué tengo que revisar antes de activar el lobby?'
+  function renderCompareSide(label, side, isOn) {
+    const cls = isOn ? 'col-on' : 'col-off';
+    const badgeColor = isOn ? 'var(--green)' : 'var(--amber)';
+    const tcBadge = side.has_tool_call
+      ? `<span class="badge amber">TOOL <strong>${escapeHtml(side.tool_name || 'tool_call')}</strong></span>`
+      : '<span class="badge">TOOL <strong>ninguna (prosa)</strong></span>';
+    const rPacks = Array.isArray(side.routed_packs) && side.routed_packs.length
+      ? side.routed_packs.map(p => `${escapeHtml(p.name)} (${Number(p.weight ?? 1).toFixed(2)})`).join(', ')
+      : 'PROSA';
+    const lat = Number(side.latency_ms || 0).toFixed(1);
+    return `<div class="ab-col ${cls}">
+      <div class="ab-col-title">
+        <span style="color:${badgeColor}">${escapeHtml(label)}</span>
+        <span style="color:var(--muted);font-weight:400;">${lat}ms</span>
+      </div>
+      <div class="msg-badges">
+        ${tcBadge}
+        <span class="badge">ROUTE <strong>${rPacks}</strong></span>
+      </div>
+      <div>${renderContent(side.text || '')}</div>
+    </div>`;
+  }
+
+  async function compareLayerOnOff(layer, promptText, sampleState) {
+    const prompt = String(promptText || '').trim();
+    if (!prompt || !layer) return;
+    lastInteractedLayer = layer.name;
+    appendMessage('user', `[⚖️ ON vs OFF · ${layer.name}] ${prompt}`);
+    const assistantNode = appendMessage('assistant', `Comparando capa "${layer.name}" ON vs OFF...`);
+    sendBtn.disabled = true;
+    const cmpBtn = document.getElementById('compareComposerBtn');
+    if (cmpBtn) cmpBtn.disabled = true;
+    try {
+      const maxTokens = parseInt(document.getElementById('maxTokensInput').value, 10) || 128;
+      const userPayload = buildUserPayload(prompt, sampleState);
+      const resp = await fetch('v1/toolpacks/compare', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          path: layer.path || '',
+          pack_id: layer.pack_id || null,
+          branch_name: layer.name || '',
+          messages: [{ role: 'user', content: userPayload }],
+          max_tokens: maxTokens,
+          filter_state: false
+        })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">HTTP ' +
+          resp.status + ': ' + escapeHtml(data.error?.message || resp.statusText) + '</div>';
+        return;
+      }
+      const verified = Boolean(data.layer_effect_verified);
+      const verdictHtml = verified
+        ? `<div class="ab-verdict ok">✓ Efecto de capa verificado: "${escapeHtml(data.branch_name || layer.name)}" activa con ON y desactivada con OFF (estado previo restaurado).</div>`
+        : `<div class="ab-verdict warn">⚠ No se detectó diferencia de tool_call/enrutamiento entre ON y OFF para "${escapeHtml(data.branch_name || layer.name)}" (estado previo restaurado).</div>`;
+      assistantNode.innerHTML = `<div class="ab-compare-card">
+        <div class="ab-compare-head">
+          <span>⚖️ Comparación Hot-Plug · ${escapeHtml(data.branch_name || layer.name)}</span>
+          <span style="color:var(--muted);font-weight:400;">Mismo prompt · ON vs OFF</span>
+        </div>
+        <div class="ab-compare-grid">
+          ${renderCompareSide('Con capa ON', data.on || {}, true)}
+          ${renderCompareSide('Con capa OFF', data.off || {}, false)}
+        </div>
+        ${verdictHtml}
+      </div>`;
+      await refreshToolpacks();
+    } catch (e) {
+      assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">Error: ' + escapeHtml(e.message) + '</div>';
+    } finally {
+      sendBtn.disabled = false;
+      if (cmpBtn) cmpBtn.disabled = false;
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+  }
+
+  function renderLayerPromptsPanel() {
+    const bodyEl = document.getElementById('layerPromptsBody');
+    const metaEl = document.getElementById('lpSummaryMeta');
+    if (!bodyEl) return;
+
+    const visible = Array.from(pinnedLayerPrompts.values()).filter(entry => !entry.dismissed && (entry.prompts || []).length > 0);
+    if (visible.length === 0) {
+      bodyEl.className = 'lp-empty';
+      bodyEl.textContent = 'Sin capas activadas aún. Al activar una capa sus preguntas típicas aparecen aquí y permanecen visibles al apagarla para probar que ya no dispara tool calling.';
+      if (metaEl) metaEl.textContent = 'Activá una capa en Tool Tree para ver sus preguntas';
+      return;
+    }
+
+    const onCount = visible.filter(v => v.loaded).length;
+    const offCount = visible.length - onCount;
+    if (metaEl) {
+      metaEl.textContent = `${onCount} ON · ${offCount} OFF fijada(s)`;
+    }
+
+    bodyEl.className = '';
+    bodyEl.style.display = 'flex';
+    bodyEl.style.flexDirection = 'column';
+    bodyEl.style.gap = '7px';
+    bodyEl.innerHTML = visible.map(layer => {
+      const badgeHtml = layer.loaded
+        ? '<span class="lp-badge-on">ON</span>'
+        : '<span class="lp-badge-off">OFF (capa apagada)</span><span class="lp-hint">Capa apagada — hacé clic de nuevo para comprobar que ya no dispara tool calling</span>';
+      const chipsHtml = (layer.prompts || []).slice(0, 6).map((sp, idx) => {
+        const promptText = String(sp.prompt || '');
+        const toolTag = sp.expected_tool ? `<span class="lp-chip-tool">[${escapeHtml(sp.expected_tool)}]</span>` : '';
+        return `<div class="lp-chip">
+          <button type="button" class="lp-chip-send" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Enviar esta pregunta ahora">${escapeHtml(promptText)}${toolTag}</button>
+          <button type="button" class="lp-chip-cmp" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Comparar ON vs OFF en un clic">⚖️ ON vs OFF</button>
+        </div>`;
+      }).join('');
+      return `<div class="lp-group ${layer.loaded ? '' : 'is-off'}">
+        <div class="lp-group-head">
+          <div class="lp-group-title">
+            <span>${escapeHtml(layer.name)}</span>
+            ${badgeHtml}
+          </div>
+          <button type="button" class="lp-dismiss-btn" data-dismiss="${escapeHtml(layer.name)}" title="Quitar preguntas fijadas de ${escapeHtml(layer.name)}">×</button>
+        </div>
+        <div class="lp-chips">${chipsHtml}</div>
+      </div>`;
+    }).join('');
+
+    bodyEl.querySelectorAll('.lp-chip-send').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const lName = btn.dataset.layer;
+        const idx = Number(btn.dataset.idx);
+        const layer = pinnedLayerPrompts.get(lName);
+        if (!layer || !layer.prompts?.[idx]) return;
+        lastInteractedLayer = lName;
+        const sp = layer.prompts[idx];
+        sendChat(sp.prompt, sp.state || null);
+      });
+    });
+
+    bodyEl.querySelectorAll('.lp-chip-cmp').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const lName = btn.dataset.layer;
+        const idx = Number(btn.dataset.idx);
+        const layer = pinnedLayerPrompts.get(lName);
+        if (!layer || !layer.prompts?.[idx]) return;
+        const sp = layer.prompts[idx];
+        compareLayerOnOff(layer, sp.prompt, sp.state || null);
+      });
+    });
+
+    bodyEl.querySelectorAll('.lp-dismiss-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const lName = btn.dataset.dismiss;
+        const layer = pinnedLayerPrompts.get(lName);
+        if (layer) {
+          layer.dismissed = true;
+          renderLayerPromptsPanel();
+        }
+      });
+    });
+  }
+
+  const FALLBACK_BURST_PROMPTS = [
+    'Explain how CODI latent reasoning works.',
+    'Summarize the current engine state.',
+    'Check available tools in this session.',
+    'Give a concise status report.',
+    'List active capabilities.',
+    'Describe continuous batching in one sentence.',
+    'Provide a quick health check summary.',
+    'Respond in plain prose with a brief greeting.'
   ];
+
+  function getBurstPrompts() {
+    const fromLayers = [];
+    for (const entry of pinnedLayerPrompts.values()) {
+      if (entry.loaded && Array.isArray(entry.prompts)) {
+        for (const sp of entry.prompts) {
+          if (sp && sp.prompt) fromLayers.push(sp.prompt);
+        }
+      }
+    }
+    return fromLayers.length ? fromLayers : FALLBACK_BURST_PROMPTS;
+  }
 
   async function runBurst(n) {
     burst4Btn.disabled = true;
     burst8Btn.disabled = true;
     burstBox.classList.add('visible');
-    burstSummary.textContent = `Disparando ráfaga simultánea de ${n} alertas...`;
+    burstSummary.textContent = `Disparando ráfaga simultánea de ${n} requests...`;
     burstTbody.innerHTML = '';
 
+    const pool = getBurstPrompts();
     const t0 = performance.now();
     const tasks = Array.from({ length: n }, (_, i) => {
-      const prompt = BURST_PROMPTS[i % BURST_PROMPTS.length];
+      const prompt = pool[i % pool.length];
       return fetch('v1/chat/completions', {
         method: 'POST',
         headers: authHeaders(),
@@ -1296,8 +1697,39 @@
         loaded: true,
         pack_id: p.pack_id,
         lora_rank_max: p.lora_rank_max || 0,
-        parent_branch: p.parent_branch || ''
+        parent_branch: p.parent_branch || '',
+        sample_prompts: p.sample_prompts || []
       }));
+      catalogByName.clear();
+      for (const item of catalog) {
+        catalogByName.set(item.name, item);
+        const existing = pinnedLayerPrompts.get(item.name);
+        const prompts = Array.isArray(item.sample_prompts) && item.sample_prompts.length
+          ? item.sample_prompts
+          : (existing?.prompts || []);
+        if (item.loaded) {
+          const justActivated = !existing || !existing.loaded;
+          pinnedLayerPrompts.set(item.name, {
+            name: item.name,
+            path: item.path || existing?.path || '',
+            pack_id: item.pack_id || null,
+            loaded: true,
+            prompts,
+            dismissed: justActivated ? false : Boolean(existing?.dismissed)
+          });
+          if (!lastInteractedLayer) lastInteractedLayer = item.name;
+        } else if (existing) {
+          // CRITICAL: keep pinned prompts visible when layer is turned OFF!
+          pinnedLayerPrompts.set(item.name, {
+            ...existing,
+            path: item.path || existing.path || '',
+            pack_id: null,
+            loaded: false,
+            prompts
+          });
+        }
+      }
+      renderLayerPromptsPanel();
       document.getElementById('ttPacksCount').textContent = `${packs.length}/${catalog.length}`;
       if (catalog.length === 0) {
         listEl.innerHTML = '<div class="tt-meta">Sin .toolpack disponibles (modo base / prosa)</div>';
@@ -1408,6 +1840,7 @@
         chk.addEventListener('change', async (ev) => {
           const el = ev.currentTarget;
           const stEl = document.getElementById('ttStatusMsg');
+          lastInteractedLayer = el.dataset.name || lastInteractedLayer;
           el.disabled = true;
           try {
             if (el.checked) {
@@ -1432,8 +1865,19 @@
                 stEl.textContent = `Error: ${d.error?.message || r.statusText}`;
                 return;
               }
+              const loadedName = d.toolpack?.branch_name || el.dataset.name;
+              const sp = d.sample_prompts || d.toolpack?.sample_prompts || catalogByName.get(loadedName)?.sample_prompts || [];
+              pinnedLayerPrompts.set(loadedName, {
+                name: loadedName,
+                path,
+                pack_id: d.toolpack?.pack_id || null,
+                loaded: true,
+                prompts: sp,
+                dismissed: false
+              });
+              renderLayerPromptsPanel();
               stEl.style.color = 'var(--green)';
-              stEl.textContent = `Capa activada: ${el.dataset.name}`;
+              stEl.textContent = `Capa activada: ${loadedName}`;
             } else {
               const pid = Number(el.dataset.packId);
               if (pid > 0) {
@@ -1473,8 +1917,22 @@
         return;
       }
       inp.value = '';
+      const loadedName = data.toolpack?.branch_name || path;
+      const sp = data.sample_prompts || data.toolpack?.sample_prompts || [];
+      if (loadedName) {
+        lastInteractedLayer = loadedName;
+        pinnedLayerPrompts.set(loadedName, {
+          name: loadedName,
+          path,
+          pack_id: data.toolpack?.pack_id || null,
+          loaded: true,
+          prompts: sp,
+          dismissed: false
+        });
+        renderLayerPromptsPanel();
+      }
       stEl.style.color = 'var(--green)';
-      stEl.textContent = `Cargado: ${data.toolpack?.branch_name || path}`;
+      stEl.textContent = `Cargado: ${loadedName}`;
       await refreshToolpacks();
     } catch (e) {
       stEl.style.color = 'var(--red)';
@@ -1505,6 +1963,18 @@
   }
 
   sendBtn.addEventListener('click', () => sendChat());
+  document.getElementById('compareComposerBtn')?.addEventListener('click', () => {
+    const txt = (promptInput.value || lastPromptText || '').trim();
+    if (!txt) return;
+    const target = pinnedLayerPrompts.get(lastInteractedLayer)
+      || Array.from(pinnedLayerPrompts.values()).find(x => !x.dismissed)
+      || Array.from(catalogByName.values())[0];
+    if (!target) {
+      appendMessage('assistant', 'Activá o cargá al menos una capa .toolpack para comparar ON vs OFF.');
+      return;
+    }
+    compareLayerOnOff(target, txt, null);
+  });
   document.getElementById('loadToolpackBtn').addEventListener('click', () => loadToolpackFromInput());
   const disableProseChk = document.getElementById('disableProseChk');
   if (disableProseChk) {

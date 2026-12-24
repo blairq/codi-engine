@@ -10,8 +10,10 @@ import argparse
 import hmac
 import json
 import os
+import re
 import signal
 import sys
+import threading
 import time
 import urllib.parse
 from http import HTTPStatus
@@ -41,6 +43,287 @@ from codi_runtime.state_filter import (  # noqa: E402
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+_USER_TURN_RE = re.compile(r"<\|im_start\|>user\s*\n([\s\S]*?)<\|im_end\|>")
+_ASSISTANT_TURN_RE = re.compile(r"<\|im_start\|>assistant\s*\n([\s\S]*?)<\|im_end\|>")
+_FUNC_TAG_RE = re.compile(r"<function=([^>\s]+)>")
+_TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>")
+_JSON_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
+
+
+def _extract_tool_call_info(text: str) -> tuple[bool, str | None]:
+    """Return (has_tool_call, tool_name) from an assistant response string."""
+    raw = str(text or "")
+    m_tc = _TOOL_CALL_RE.search(raw)
+    if not m_tc:
+        m_fn_only = _FUNC_TAG_RE.search(raw)
+        if m_fn_only:
+            return True, m_fn_only.group(1).strip()
+        return False, None
+    inner = m_tc.group(1)
+    m_fn = _FUNC_TAG_RE.search(inner)
+    if m_fn:
+        return True, m_fn.group(1).strip()
+    m_jn = _JSON_NAME_RE.search(inner)
+    if m_jn:
+        return True, m_jn.group(1).strip()
+    return True, None
+
+
+def _normalize_sample_entry(item: Any, *, default_source: str) -> dict[str, Any] | None:
+    if isinstance(item, str):
+        p = item.strip()
+        if not p:
+            return None
+        return {"prompt": p, "expected_tool": "", "state": None, "source": default_source}
+    if isinstance(item, dict):
+        p = str(item.get("prompt") or item.get("text") or item.get("input") or "").strip()
+        if not p:
+            return None
+        et = str(item.get("expected_tool") or item.get("tool") or item.get("function") or "").strip()
+        st = item.get("state")
+        if not isinstance(st, dict):
+            st = None
+        src = str(item.get("source") or default_source).strip() or default_source
+        return {"prompt": p, "expected_tool": et, "state": st, "source": src}
+    return None
+
+
+def _extract_from_sidecar_json(
+    path: Path,
+    branch_name: str,
+    samples_dir: Path | None = None,
+    max_items: int = 6,
+) -> list[dict[str, Any]]:
+    safe_branch = branch_name.replace("/", "_").strip()
+    candidates: list[Path] = []
+    if path.parent.exists():
+        candidates.append(path.with_suffix(".samples.json"))
+        if safe_branch:
+            candidates.append(path.parent / f"{safe_branch}.samples.json")
+    if samples_dir and samples_dir.is_dir():
+        candidates.append(samples_dir / f"{path.stem}.samples.json")
+        if safe_branch:
+            candidates.append(samples_dir / f"{safe_branch}.samples.json")
+
+    seen_paths: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        if not cand.is_file():
+            continue
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        entries = raw
+        if isinstance(raw, dict):
+            entries = raw.get("samples") or raw.get("prompts") or raw.get("items") or []
+        if not isinstance(entries, list):
+            continue
+        out: list[dict[str, Any]] = []
+        seen_prompts: set[str] = set()
+        for item in entries:
+            norm = _normalize_sample_entry(item, default_source="sidecar")
+            if norm and norm["prompt"] not in seen_prompts:
+                seen_prompts.add(norm["prompt"])
+                out.append(norm)
+                if len(out) >= max_items:
+                    break
+        if out:
+            return out
+    return []
+
+
+def _parse_jsonl_row(row: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None, str]:
+    """Extract (user_prompt, expected_tool, state_dict, row_branch) from a JSONL dict."""
+    row_branch = str(
+        row.get("branch") or row.get("branch_name") or row.get("domain") or row.get("category") or ""
+    ).strip()
+    expected_tool = str(row.get("expected_tool") or row.get("tool") or row.get("function") or "").strip()
+    state_obj = row.get("state") if isinstance(row.get("state"), dict) else None
+    user_raw = ""
+    assistant_raw = ""
+
+    if isinstance(row.get("text"), str) and row["text"]:
+        txt = row["text"]
+        m_u = _USER_TURN_RE.search(txt)
+        if m_u:
+            user_raw = m_u.group(1).strip()
+        m_a = _ASSISTANT_TURN_RE.search(txt)
+        if m_a:
+            assistant_raw = m_a.group(1).strip()
+    elif isinstance(row.get("messages"), list):
+        for msg in row["messages"]:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            content = str(msg.get("content") or "").strip()
+            if role == "user" and not user_raw:
+                user_raw = content
+            elif role == "assistant" and not assistant_raw:
+                assistant_raw = content
+    else:
+        user_raw = str(row.get("prompt") or row.get("input") or row.get("query") or "").strip()
+        assistant_raw = str(row.get("response") or row.get("output") or "").strip()
+
+    if not expected_tool and assistant_raw:
+        _, fn_name = _extract_tool_call_info(assistant_raw)
+        if fn_name:
+            expected_tool = fn_name
+
+    if user_raw:
+        st_parsed, _, clean_intent = split_state_and_intent(user_raw)
+        if st_parsed and clean_intent:
+            if state_obj is None:
+                state_obj = st_parsed
+            user_raw = clean_intent.strip()
+
+    return user_raw, expected_tool, state_obj, row_branch
+
+
+def _extract_from_split_jsonl(
+    path: Path,
+    branch_name: str,
+    tools: list[str],
+    samples_dir: Path | None = None,
+    max_items: int = 6,
+) -> list[dict[str, Any]]:
+    safe_branch = branch_name.replace("/", "_").strip()
+    leaf_branch = branch_name.split("/")[-1].strip()
+    tool_set = {t.strip() for t in tools if t and t.strip()}
+    branch_names = {b for b in (branch_name.strip(), safe_branch, leaf_branch, path.stem) if b}
+
+    # (candidate_path, is_shared_eval)
+    candidates: list[tuple[Path, bool]] = []
+    search_roots: list[Path] = []
+    if samples_dir and samples_dir.is_dir():
+        search_roots.append(samples_dir)
+        if (samples_dir / "split").is_dir():
+            search_roots.append(samples_dir / "split")
+    if path.parent.exists():
+        for d in (path.parent / "split", path.parent.parent / "split", path.parent):
+            if d.is_dir():
+                search_roots.append(d)
+
+    for root in search_roots:
+        for bname in (branch_name, safe_branch, leaf_branch, path.stem):
+            if bname:
+                candidates.append((root / f"{bname}.jsonl", False))
+        candidates.append((root / "eval_v2.jsonl", True))
+        candidates.append((root / "eval.jsonl", True))
+
+    seen_paths: set[str] = set()
+    for cand, is_shared in candidates:
+        key = str(cand.resolve()) if cand.exists() else str(cand)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        if not cand.is_file():
+            continue
+
+        by_tool: dict[str, dict[str, Any]] = {}
+        extras: list[dict[str, Any]] = []
+        seen_prompts: set[str] = set()
+        try:
+            with cand.open("r", encoding="utf-8", errors="replace") as fh:
+                for idx, line in enumerate(fh):
+                    if idx >= 4000:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    prompt, exp_tool, st_obj, row_branch = _parse_jsonl_row(row)
+                    if not prompt or prompt in seen_prompts:
+                        continue
+                    if is_shared:
+                        branch_match = bool(row_branch and row_branch in branch_names)
+                        tool_match = bool(exp_tool and tool_set and exp_tool in tool_set)
+                        if not (branch_match or tool_match):
+                            continue
+                    seen_prompts.add(prompt)
+                    entry = {
+                        "prompt": prompt,
+                        "expected_tool": exp_tool,
+                        "state": st_obj,
+                        "source": f"jsonl:{cand.name}",
+                    }
+                    cat_key = exp_tool or f"__cat_{len(by_tool)}"
+                    if cat_key not in by_tool:
+                        by_tool[cat_key] = entry
+                    else:
+                        extras.append(entry)
+                    if len(by_tool) >= max_items:
+                        break
+        except Exception:
+            continue
+
+        picked = list(by_tool.values())[:max_items]
+        if len(picked) < max_items and extras:
+            picked.extend(extras[: max_items - len(picked)])
+        if picked:
+            return picked
+    return []
+
+
+def _synthesize_sample_prompts(
+    branch_name: str,
+    tools: list[str],
+    description: str,
+    max_items: int = 6,
+) -> list[dict[str, Any]]:
+    clean_branch = (branch_name or "layer").strip()
+    human_branch = clean_branch.replace("/", " ").replace("_", " ").replace("-", " ").strip() or "layer"
+    real_tools = [t.strip() for t in (tools or []) if t and t.strip()]
+    primary_tools = [t for t in real_tools if t != "ask_clarification"] or real_tools
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(prompt: str, expected_tool: str = "") -> None:
+        p = prompt.strip()
+        if p and p not in seen and len(out) < max_items:
+            seen.add(p)
+            out.append({"prompt": p, "expected_tool": expected_tool, "state": None, "source": "synthetic"})
+
+    for tool_name in primary_tools[:max_items]:
+        human_tool = tool_name.replace("_", " ").replace("-", " ").strip()
+        _add(f"Please run {human_tool} in {human_branch}.", expected_tool=tool_name)
+
+    if len(out) < 3:
+        if description and description.strip():
+            desc_short = " ".join(description.strip().split())[:110]
+            _add(f"Help me with {human_branch}: {desc_short}", expected_tool=primary_tools[0] if primary_tools else "")
+        _add(f"Check current {human_branch} status and list available actions.", expected_tool=primary_tools[0] if primary_tools else "")
+        _add(f"Perform a standard {human_branch} operation now.", expected_tool=primary_tools[0] if primary_tools else "")
+        _add(f"Show details for {human_branch}.", expected_tool="")
+
+    return out[:max_items]
+
+
+def _extract_sample_prompts(
+    path: Path,
+    branch_name: str,
+    tools: list[str],
+    description: str,
+    samples_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Discover up to 6 typical prompts for a layer (sidecar JSON -> split JSONL -> synthetic)."""
+    prompts = _extract_from_sidecar_json(path, branch_name, samples_dir=samples_dir)
+    if prompts:
+        return prompts
+    prompts = _extract_from_split_jsonl(path, branch_name, tools, samples_dir=samples_dir)
+    if prompts:
+        return prompts
+    return _synthesize_sample_prompts(branch_name, tools, description)
+
 
 class CodiHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -60,9 +343,11 @@ class CodiHTTPServer(ThreadingHTTPServer):
         self.api_key = api_key  # None => auth disabled
         self.created_ts = int(time.time())
         self.toolpacks_dir: Path | None = None
-        self.known_toolpacks: dict[str, dict[str, Any]] = {}  # abs_path -> {name, path, file_bytes}
+        self.samples_dir: Path | None = None
+        self.known_toolpacks: dict[str, dict[str, Any]] = {}  # abs_path -> {name, path, file_bytes, ...}
         self.hub_client = CodiHubClient()
         self._engine_compat_cache: dict[str, Any] | None = None
+        self._compare_lock = threading.Lock()
         super().__init__(server_address, CodiRequestHandler)
 
     def get_engine_compat_info(self) -> dict[str, Any]:
@@ -110,27 +395,44 @@ class CodiHTTPServer(ThreadingHTTPServer):
         path: str | Path,
         branch_name: str | None = None,
         parent_branch: str | None = None,
-    ) -> None:
-        p = Path(path).expanduser().resolve()
-        key = str(p)
+    ) -> dict[str, Any]:
+        raw_str = str(path).strip()
+        is_mock_uri = raw_str.startswith("mock://")
+        p = Path(raw_str) if is_mock_uri else Path(raw_str).expanduser().resolve()
+        key = raw_str if is_mock_uri else str(p)
         prev = self.known_toolpacks.get(key) or {}
-        size = p.stat().st_size if p.is_file() else prev.get("file_bytes", 0)
+        size = p.stat().st_size if (not is_mock_uri and p.is_file()) else prev.get("file_bytes", 0)
         peek_pb, peek_tools, peek_desc = ("", [], "")
-        if p.is_file() and (not prev.get("tools") or (parent_branch is None and not prev.get("parent_branch"))):
+        if not is_mock_uri and p.is_file() and (not prev.get("tools") or (parent_branch is None and not prev.get("parent_branch"))):
             peek_pb, peek_tools, peek_desc = self._peek_toolpack_meta(p)
         pb = (
             parent_branch.strip()
             if parent_branch is not None and parent_branch.strip()
             else (prev.get("parent_branch") or peek_pb)
         )
-        self.known_toolpacks[key] = {
-            "name": branch_name or prev.get("name") or p.stem,
+        resolved_name = branch_name or prev.get("name") or (raw_str[len("mock://"):].strip("/") if is_mock_uri else p.stem)
+        resolved_tools = prev.get("tools") or peek_tools
+        resolved_desc = prev.get("description") or peek_desc
+        sample_prompts = prev.get("sample_prompts")
+        if not sample_prompts:
+            sample_prompts = _extract_sample_prompts(
+                p,
+                resolved_name,
+                resolved_tools,
+                resolved_desc,
+                samples_dir=self.samples_dir,
+            )
+        entry = {
+            "name": resolved_name,
             "path": key,
             "file_bytes": size,
             "parent_branch": pb,
-            "tools": prev.get("tools") or peek_tools,
-            "description": prev.get("description") or peek_desc,
+            "tools": resolved_tools,
+            "description": resolved_desc,
+            "sample_prompts": sample_prompts,
         }
+        self.known_toolpacks[key] = entry
+        return entry
 
     def scan_toolpacks_dir(self) -> None:
         if self.toolpacks_dir and self.toolpacks_dir.is_dir():
@@ -349,8 +651,9 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             loaded_by_path: dict[str, Any] = {}
             for p in packs:
                 loaded_by_name[p.branch_name] = p
-                if getattr(p, "path", None):
-                    rp = str(Path(p.path).expanduser().resolve())
+                raw_p = getattr(p, "path", None)
+                if raw_p:
+                    rp = raw_p if str(raw_p).startswith("mock://") else str(Path(raw_p).expanduser().resolve())
                     loaded_by_path[rp] = p
                     self.server.register_toolpack_path(
                         rp, branch_name=p.branch_name, parent_branch=getattr(p, "parent_branch", "")
@@ -371,10 +674,18 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                         "parent_branch": (lp.parent_branch if (lp and lp.parent_branch) else meta.get("parent_branch", "")),
                         "tools": meta.get("tools") or [],
                         "description": meta.get("description") or "",
+                        "sample_prompts": meta.get("sample_prompts") or [],
                     }
                 )
             for p in packs:
                 if p.branch_name not in seen_names:
+                    sp = _extract_sample_prompts(
+                        Path(getattr(p, "path", "") or p.branch_name),
+                        p.branch_name,
+                        [],
+                        "",
+                        samples_dir=self.server.samples_dir,
+                    )
                     catalog.append(
                         {
                             "name": p.branch_name,
@@ -384,15 +695,24 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                             "pack_id": p.pack_id,
                             "lora_rank_max": p.lora_rank_max,
                             "parent_branch": p.parent_branch,
+                            "tools": [],
+                            "description": "",
+                            "sample_prompts": sp,
                         }
                     )
+            prompts_by_name = {c["name"]: c.get("sample_prompts") or [] for c in catalog}
+            data_list = []
+            for p in packs:
+                d = p.to_dict()
+                d["sample_prompts"] = prompts_by_name.get(p.branch_name, [])
+                data_list.append(d)
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "object": "list",
                     "count": len(packs),
                     "router_config": rcfg.to_dict(),
-                    "data": [p.to_dict() for p in packs],
+                    "data": data_list,
                     "catalog": catalog,
                 },
             )
@@ -426,6 +746,12 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 return
             self._handle_toolpack_group()
+            return
+
+        if route == "/v1/toolpacks/compare":
+            if not self._check_auth():
+                return
+            self._handle_toolpack_compare()
             return
 
         if route == "/v1/hub/inspect":
@@ -585,7 +911,11 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             info = self.server.runtime.load_toolpack(path.strip())
-            self.server.register_toolpack_path(path.strip(), branch_name=info.branch_name)
+            meta = self.server.register_toolpack_path(
+                path.strip(),
+                branch_name=info.branch_name,
+                parent_branch=getattr(info, "parent_branch", ""),
+            )
         except FileNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
             return
@@ -596,7 +926,198 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
             return
         self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
-        self._send_json(HTTPStatus.OK, {"status": "loaded", "toolpack": info.to_dict()})
+        tp_dict = info.to_dict()
+        sample_prompts = meta.get("sample_prompts") or []
+        tp_dict["sample_prompts"] = sample_prompts
+        self._send_json(
+            HTTPStatus.OK,
+            {"status": "loaded", "toolpack": tp_dict, "sample_prompts": sample_prompts},
+        )
+
+    def _apply_optional_state_filter(
+        self,
+        messages: list[dict[str, Any]],
+        filter_state: bool,
+    ) -> list[dict[str, Any]]:
+        if not (filter_state and messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "user"):
+            return messages
+        st_obj, st_lbl, clean_intent = split_state_and_intent(str(messages[-1].get("content") or ""))
+        if not (st_obj and len(st_obj) > 2):
+            return messages
+        active_tps = self.server.runtime.list_toolpacks()
+        branch_names = [tp.branch_name for tp in active_tps]
+        merged_st: dict[str, Any] = {}
+        for bn in branch_names:
+            merged_st.update(filter_state_for_branch(st_obj, bn))
+        if merged_st and len(merged_st) < len(st_obj):
+            return list(messages[:-1]) + [
+                {**messages[-1], "content": rebuild_user_turn(merged_st, st_lbl, clean_intent)}
+            ]
+        return messages
+
+    def _handle_toolpack_compare(self) -> None:
+        """Run the exact same prompt with target layer ON vs OFF and restore prior state."""
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        messages = body.get("messages")
+        if (not isinstance(messages, list) or not messages) and isinstance(body.get("prompt"), str) and body["prompt"].strip():
+            messages = [{"role": "user", "content": body["prompt"].strip()}]
+        if not isinstance(messages, list) or not messages:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "'messages' must be a non-empty list of {role, content} objects"}},
+            )
+            return
+
+        max_tokens = max(1, min(2048, int(body.get("max_tokens", 128))))
+        filter_state = bool(body.get("filter_state", getattr(self.server, "filter_state", False)))
+        raw_path = str(body.get("path") or "").strip()
+        raw_branch = str(body.get("branch_name") or "").strip()
+        raw_pack_id = body.get("pack_id")
+        target_pack_id: int | None = None
+        if raw_pack_id is not None and str(raw_pack_id).strip() != "":
+            try:
+                target_pack_id = int(raw_pack_id)
+            except (TypeError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": f"Invalid pack_id: {raw_pack_id!r}"}})
+                return
+
+        self.server.scan_toolpacks_dir()
+
+        def _norm_key(p_str: str) -> str:
+            if not p_str:
+                return ""
+            return p_str if p_str.startswith("mock://") else str(Path(p_str).expanduser().resolve())
+
+        def _find_loaded(branch_name: str, norm_path: str, pid: int | None = None) -> Any:
+            for tp in self.server.runtime.list_toolpacks():
+                if pid is not None and tp.pack_id == pid:
+                    return tp
+                tp_path = _norm_key(str(getattr(tp, "path", "") or ""))
+                if norm_path and tp_path == norm_path:
+                    return tp
+                if branch_name and tp.branch_name == branch_name:
+                    return tp
+            return None
+
+        def _run_once() -> dict[str, Any]:
+            eff_msgs = self._apply_optional_state_filter(messages, filter_state)
+            t0 = time.perf_counter()
+            res = self.server.scheduler.generate(
+                messages=eff_msgs,
+                max_tokens=max_tokens,
+                priority=0,
+                use_prefix_snapshot=False,
+                include_telemetry=False,
+            )
+            wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            raw_text = res.text or ""
+            m_dict = res.metrics_dict()
+            has_tc, tool_name = _extract_tool_call_info(raw_text)
+            return {
+                "text": raw_text,
+                "has_tool_call": has_tc,
+                "tool_name": tool_name,
+                "routed_packs": m_dict.get("routed_packs") or [],
+                "latency_ms": float(m_dict.get("total_ms") or wall_ms),
+            }
+
+        with self.server._compare_lock:
+            norm_path = _norm_key(raw_path)
+            loaded_match = _find_loaded(raw_branch, norm_path, target_pack_id)
+
+            if not norm_path and loaded_match is not None:
+                norm_path = _norm_key(str(getattr(loaded_match, "path", "") or ""))
+            if not raw_branch and loaded_match is not None:
+                raw_branch = loaded_match.branch_name
+
+            if not norm_path and raw_branch:
+                for kpath, meta in self.server.known_toolpacks.items():
+                    if meta.get("name") == raw_branch:
+                        norm_path = kpath
+                        break
+            if not raw_branch and norm_path and norm_path in self.server.known_toolpacks:
+                raw_branch = str(self.server.known_toolpacks[norm_path].get("name") or "")
+
+            if not norm_path:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": {"message": "Provide 'path' (or a loaded 'pack_id' / known 'branch_name') to compare"}},
+                )
+                return
+
+            was_loaded = loaded_match is not None
+            target_branch = raw_branch
+
+            try:
+                # 1. Ensure target layer is ON
+                if loaded_match is None:
+                    loaded_info = self.server.runtime.load_toolpack(norm_path)
+                    target_branch = loaded_info.branch_name
+                    self.server.register_toolpack_path(
+                        norm_path,
+                        branch_name=loaded_info.branch_name,
+                        parent_branch=getattr(loaded_info, "parent_branch", ""),
+                    )
+                    cur_pid = loaded_info.pack_id
+                else:
+                    target_branch = loaded_match.branch_name
+                    cur_pid = loaded_match.pack_id
+
+                self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+                on_result = _run_once()
+
+                # 2. Ensure target layer is OFF
+                cur_loaded = _find_loaded(target_branch, norm_path, cur_pid)
+                if cur_loaded is not None:
+                    self.server.runtime.unload_toolpack(cur_loaded.pack_id)
+                self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+                off_result = _run_once()
+            except FileNotFoundError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": {"message": str(exc)}})
+                return
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
+                return
+            finally:
+                # 3. Restore exact previous loaded state
+                try:
+                    now_loaded = _find_loaded(target_branch, norm_path)
+                    if was_loaded and now_loaded is None:
+                        restored = self.server.runtime.load_toolpack(norm_path)
+                        self.server.register_toolpack_path(
+                            norm_path,
+                            branch_name=restored.branch_name,
+                            parent_branch=getattr(restored, "parent_branch", ""),
+                        )
+                    elif not was_loaded and now_loaded is not None:
+                        self.server.runtime.unload_toolpack(now_loaded.pack_id)
+                    self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+                except Exception:
+                    pass
+
+        on_routed_names = {str(p.get("name") or "") for p in on_result["routed_packs"] if isinstance(p, dict)}
+        off_routed_names = {str(p.get("name") or "") for p in off_result["routed_packs"] if isinstance(p, dict)}
+        tool_effect = bool(on_result["has_tool_call"] and not off_result["has_tool_call"])
+        route_effect = bool(target_branch and (target_branch in on_routed_names) and (target_branch not in off_routed_names))
+        layer_effect_verified = bool(tool_effect or route_effect)
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "status": "ok",
+                "branch_name": target_branch,
+                "path": norm_path,
+                "on": on_result,
+                "off": off_result,
+                "layer_effect_verified": layer_effect_verified,
+            },
+        )
 
     def _handle_hub_inspect(self) -> None:
         body = self._read_json_body()
@@ -908,6 +1429,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Directory of .toolpack files to expose as toggleable checkboxes in the Web UI",
     )
     ap.add_argument(
+        "--samples-dir",
+        default=None,
+        help="Optional directory with .samples.json or split/*.jsonl files for layer sample prompts (default: auto-probe)",
+    )
+    ap.add_argument(
         "--router",
         default=None,
         help="Optional CODIRT01 MLP router file (.codirouter) to load at startup",
@@ -979,6 +1505,12 @@ def main(argv: list[str] | None = None) -> int:
     api_key = None if args.no_auth else args.api_key
     httpd = CodiHTTPServer((args.host, args.port), runtime, scheduler, metrics, api_key)
     httpd.filter_state = bool(args.filter_state)
+    if args.samples_dir:
+        httpd.samples_dir = Path(args.samples_dir).expanduser().resolve()
+    elif args.toolpacks_dir:
+        tp_dir = Path(args.toolpacks_dir).expanduser().resolve()
+        sibling_split = tp_dir.parent / "split"
+        httpd.samples_dir = sibling_split if sibling_split.is_dir() else tp_dir
     for tp_p in args.toolpack:
         httpd.register_toolpack_path(tp_p)
     if args.toolpacks_dir:

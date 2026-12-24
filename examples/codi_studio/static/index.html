@@ -1145,6 +1145,16 @@
                 <label>CODI steps (K)</label>
                 <input type="number" id="s1-codi-k" class="mono" value="4" min="1" max="8" />
               </div>
+              <div class="field">
+                <label>L0..L3 State Reader steps</label>
+                <input type="number" id="b-state-reader-steps" class="mono" value="0" min="0" max="1000" step="10" />
+              </div>
+            </div>
+            <div style="margin-bottom:14px;">
+              <label class="checkbox-row">
+                <input type="checkbox" id="b-atomic-tokens" />
+                <span>Atomic Tool Tokens (FVT XML/JSON · opt-in)</span>
+              </label>
             </div>
             <button type="button" class="btn btn-primary" onclick="runPrepareBase(false)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -1362,6 +1372,17 @@
               <label>Grounding-missing ratio</label>
               <input type="number" id="c-grounding-missing-ratio" class="mono" value="0.15" min="0" max="0.5" step="0.05" />
             </div>
+            <div class="field">
+              <label>Online dedup cos (Mini-Encoder)</label>
+              <input type="number" id="c-online-dedup-cos" class="mono" value="0.97" min="0.50" max="0.999" step="0.01" />
+            </div>
+          </div>
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="c-use-mini-encoder" onchange="state._cMiniEncTouched = true" />
+              <span>Use Mini-Encoder online dedup</span>
+            </label>
+            <span class="chip" id="c-mini-enc-badge">no mini_encoder.pt</span>
           </div>
         </div>
 
@@ -1385,10 +1406,15 @@
             <h1 data-i18n="s4_title">Auditoría CDNV Nativa en codi-engine</h1>
             <p data-i18n="s4_desc">Mide la separabilidad direccional (CDNV) directamente sobre los latentes post-CODI del .bacodi cuantizado (0 pesos PyTorch) antes de gastar minutos de GPU entrenando.</p>
           </div>
-          <button type="button" class="btn btn-primary" data-job-btn="cdnv" onclick="runCdnv()">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <span data-i18n="s4_btn_run">Ejecutar Auditoría CDNV</span>
-          </button>
+          <div class="toolbar">
+            <button type="button" class="btn" data-job-btn="mini_encoder" onclick="runTrainMiniEncoder()">
+              <span>⚡ Entrenar Mini-Encoder (~1 min)</span>
+            </button>
+            <button type="button" class="btn btn-primary" data-job-btn="cdnv" onclick="runCdnv()">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <span data-i18n="s4_btn_run">Ejecutar Auditoría CDNV</span>
+            </button>
+          </div>
         </div>
 
         <div class="panel-box section-block">
@@ -1418,6 +1444,13 @@
               <label>High collision threshold</label>
               <input type="number" id="cdnv-high" class="mono" value="0.15" step="0.01" min="0.05" max="1.0" />
             </div>
+          </div>
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="cdnv-use-mini-encoder" onchange="state._cdnvMiniEncTouched = true" />
+              <span>Usar Mini-Encoder (&lt; 1s)</span>
+            </label>
+            <span class="chip" id="cdnv-mini-enc-badge">no entrenado</span>
           </div>
         </div>
 
@@ -1479,7 +1512,7 @@
             </div>
             <div class="field">
               <label>Arquitectura Router</label>
-              <select id="t-router-type" class="mono">
+              <select id="t-router-type" class="mono" onchange="onRouterTypeChange(this.value)">
                 <option value="mproto" selected>CODIRT03 · Multi-Proto K-Means INT8 ⭐ Mejor (~166 KB, ~54 µs)</option>
                 <option value="gbdt">CODIRT02 · ResLin+GBDT INT8 (~92 KB, ~17 µs)</option>
                 <option value="mlp">CODIRT01 · MLP FP32 + Fisher-LDA (~6.4 MiB, ~608 µs)</option>
@@ -1542,6 +1575,14 @@
               <label class="checkbox-row">
                 <input type="checkbox" id="t-entropy-focus" />
                 <span>Entropy-Focus 10:1 (opt-in slots grounded)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-readout-adapter" checked />
+                <span>Readout Adapter (320 KB · cos=1.0000)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="t-dual-anytime" checked />
+                <span>Dual Anytime k=0 Router (mproto 0→4 halting)</span>
               </label>
             </div>
             <span class="chip info" id="s5-eta-hint">ETA: —</span>
@@ -1629,9 +1670,27 @@
               <a class="btn btn-primary" id="btn-srv-open" href="http://127.0.0.1:8080/" target="_blank" rel="noopener" style="display:none;">
                 <span data-i18n="s6_open_ui">Abrir Web UI de prueba</span> ↗
               </a>
+              <button type="button" class="btn btn-sm" id="btn-srv-embed" onclick="toggleTestServerEmbed()" style="display:none;">
+                📺 Panel ON/OFF integrado
+              </button>
             </div>
             <div class="code-preview" id="s6-srv-logs" style="max-height:160px;">codi-server idle.</div>
           </div>
+        </div>
+
+        <!-- EMBEDDED TEST SERVER INTERACTIVE ON/OFF PLAYGROUND -->
+        <div class="panel-box section-block" id="s6-embed-wrap" style="display:none;margin-top:16px;padding:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <strong style="font-size:13.5px;">📺 Playground Interactivo ON/OFF (<span class="mono">codi-server</span>)</strong>
+              <span style="font-size:12px;color:var(--text-2);margin-left:8px;">Activá/desactivá ramas <span class="mono">.toolpack</span> en vivo con Hot-Plug y probá prompts de ejemplo directamente.</span>
+            </div>
+            <div class="toolbar">
+              <a class="btn btn-sm" id="btn-srv-embed-pop" href="test-server/" target="_blank" rel="noopener">Abrir en pestaña nueva ↗</a>
+              <button type="button" class="btn btn-sm" onclick="toggleTestServerEmbed(false)">Ocultar</button>
+            </div>
+          </div>
+          <iframe id="s6-embed-frame" title="codi-server interactive ON/OFF playground" style="width:100%;height:540px;border:1px solid var(--border);border-radius:var(--radius-sm);background:#0b0f14;"></iframe>
         </div>
 
         <!-- INTERACTIVE 1-CLICK TOOL TESTER -->
@@ -2134,6 +2193,8 @@ const FIELD_HELP = {
   "s1-device": { es: "Dispositivo de cómputo para cuantizar el .bacodi. Usá cuda:0 si tenés GPU NVIDIA.", en: "Compute device for base quantization.", def: "cuda:0 (auto según hardware)" },
   "s1-vocab": { es: "Tamaño del vocabulario activo podado (0-OOV). 49152 cubre cómodamente ES/EN/PT con alta velocidad en lm_head.", en: "Pruned active vocabulary size (0-OOV). 49152 covers ES/EN/PT cleanly.", def: "49152" },
   "s1-codi-k": { es: "Cantidad de pasos latentes continuos CODI (K) antes de rutear la rama. Más pasos dan más contexto latente a bajo costo.", en: "Number of continuous CODI latent steps (K) before routing.", def: "4" },
+  "b-atomic-tokens": { es: "Agrega tokens atómicos XML/JSON de sintaxis tool-call inicializados con FVT en el .bacodi base (opt-in; reduce tokens de salida).", en: "Adds universal atomic XML/JSON tool-call syntax tokens with FVT initialization to the base .bacodi (opt-in).", def: "Desactivado (opt-in)" },
+  "b-state-reader-steps": { es: "Micro-pasos opt-in para calentar los tokens atómicos y el lector de estado L0..L3 con ancla KL de prosa antes de fusionar en la base (0 = desactivado).", en: "Opt-in micro-steps to warm up atomic tokens + L0..L3 state reader with prose KL anchor before merging into base weights (0 = off).", def: "0 (opt-in: 40-100)" },
   "s1-local-path": { es: "Ruta absoluta en disco a un archivo .bacodi ya compilado para reutilizarlo sin volver a cuantizar.", en: "Absolute path to an existing compiled .bacodi base file.", def: "<workspace>/base/base-w4_lm8_g32.bacodi" },
   // Step 2: Tools & Tree
   "csv-file-input": { es: "Subí un archivo .csv con columnas [parent_branch,]branch,tool_name,tool_description,param_name,param_type,required,param_description.", en: "Upload a CSV defining branches, tools, and parameters.", def: "Archivo .csv UTF-8" },
@@ -2157,11 +2218,14 @@ const FIELD_HELP = {
   "c-dedup": { es: "Umbral de similitud Jaccard de n-gramas para eliminar prompts casi duplicados (0 desactiva dedup).", en: "N-gram Jaccard similarity cutoff to remove near-duplicate prompts.", def: "0.85" },
   "c-missing-fn": { es: "Nombre de la función auxiliar emitida cuando falta un parámetro requerido.", en: "Helper function name emitted when a required parameter is missing.", def: "ask_clarification" },
   "c-grounding-missing-ratio": { es: "Fracción de ejemplos negativos donde una entidad solicitada NO existe en el Estado JSON para entrenar abstención grounded (0 desactiva).", en: "Ratio of negative examples where the requested entity is absent from JSON State to train grounded abstention (0 = off).", def: "0.15" },
+  "c-use-mini-encoder": { es: "Activa filtrado semántico online de casi-duplicados durante la generación usando el Mini-Encoder del workspace (se activa automáticamente si existe mini_encoder.pt).", en: "Enables online semantic near-duplicate filtering during corpus generation using the workspace Mini-Encoder (auto-enabled when mini_encoder.pt exists).", def: "Auto si existe mini_encoder.pt" },
+  "c-online-dedup-cos": { es: "Umbral de similitud coseno para descartar ejemplos semánticamente redundantes con --mini-encoder durante la generación de corpus.", en: "Cosine similarity threshold for online near-duplicate filtering with --mini-encoder.", def: "0.97" },
   // Step 4: CDNV
   "cdnv-label-field": { es: "Nivel de granularidad de la auditoría: 'branch' audita colisiones entre ramas del router; 'tool' audita tools individuales.", en: "Audit granularity: 'branch' checks router collisions; 'tool' checks individual tools.", def: "branch" },
   "cdnv-backend": { es: "Backend nativo de codi-engine para extraer latentes z_{K-1} directo del .bacodi cuantizado sin cargar PyTorch.", en: "Native codi-engine backend to extract z_{K-1} latents directly from .bacodi.", def: "auto (usa CUDA si está compilado)" },
   "cdnv-warn": { es: "Umbral de advertencia (ámbar) de CDNV direccional. Pares debajo de este valor son fácilmente separables.", en: "Warning (amber) directional CDNV threshold.", def: "0.08" },
   "cdnv-high": { es: "Umbral de colisión alta (rojo). Pares arriba de este valor conviene reescribir descripciones, agrupar o fusionar.", en: "High-collision (red) CDNV threshold suggesting rewrite, grouping, or merge.", def: "0.15" },
+  "cdnv-use-mini-encoder": { es: "Ejecuta la auditoría CDNV en modo instantáneo (< 1s) usando mini_encoder.pt en lugar de correr inferencia completa sobre .bacodi.", en: "Runs CDNV audit in instant (< 1s) mode using mini_encoder.pt instead of full .bacodi inference.", def: "Auto si existe mini_encoder.pt" },
   // Step 5: Train
   "t-profile": { es: "Qué capas/proyecciones entrena cada LoRA .toolpack. toolpack_std es el balance ideal; toolpack_lite ahorra VRAM; toolpack_rich da máxima capacidad.", en: "LoRA target projection profile for each .toolpack.", def: "toolpack_std" },
   "t-rank": { es: "Rango (r) de las matrices LoRA. Mayor rango da más capacidad para ramas complejas a costa de archivos algo más grandes.", en: "LoRA rank r. Higher rank gives more capacity for complex branches.", def: "16 (32 si FnName queda bajo)" },
@@ -2182,6 +2246,8 @@ const FIELD_HELP = {
   "t-devices": { es: "Lista opcional de GPUs separadas por coma (ej. 0,1) para entrenar varias ramas .toolpack en paralelo multi-GPU. Vacío usa el dispositivo individual.", en: "Optional comma-separated GPU IDs (e.g. 0,1) for multi-GPU parallel branch training. Blank uses single device.", def: "Vacío (single GPU) o 0,1" },
   "t-permute-state": { es: "State-Set Permutation Equivariance: permuta listas no ordenadas dentro del Estado JSON durante el entrenamiento para evitar sesgo posicional (0.00 ms en runtime).", en: "State-Set Permutation Equivariance: shuffles unordered entity lists in JSON State during training to eliminate positional bias (0.00 ms runtime).", def: "Activado (checked)" },
   "t-entropy-focus": { es: "Goldilocks 10:1 Entropy-Classified Value-Focus (opt-in): detecta automáticamente slots grounded vs texto abierto desde el corpus y enfoca pérdida en valores críticos.", en: "Opt-in Goldilocks 10:1 Entropy-Classified Value-Focus: auto-detects grounded vs open-prose slots from corpus.", def: "Desactivado (opt-in)" },
+  "t-readout-adapter": { es: "Adaptador residual modular de rango r justo antes de lm_head dentro de cada .toolpack (~320 KB, cos=1.0000 verificado). Mejora la calibración de salida de tool-calls.", en: "Modular rank-r readout residual adapter right before lm_head inside each .toolpack (~320 KB, verified cos=1.0000).", def: "Activado (checked)" },
+  "t-dual-anytime": { es: "Entrena y exporta una tabla compañera k=0 CODIRT03 (<stem>_k0.codirouter) para parada temprana Dual Anytime 0→4 en el router mproto.", en: "Also trains & exports a companion k=0 CODIRT03 table (<stem>_k0.codirouter) for Dual Anytime 0->4 halting on the mproto router.", def: "Activado para mproto" },
   // Step 6: Eval & Server
   "e-backend": { es: "Backend de codi-engine usado durante la evaluación hold-out sobre eval_holdout.jsonl.", en: "codi-engine backend used for hold-out evaluation.", def: "auto" },
   "e-device": { es: "Índice de GPU CUDA para la evaluación (0 = primera GPU).", en: "CUDA GPU device index for evaluation (0 = first GPU).", def: "0" },
@@ -2540,6 +2606,27 @@ function renderWorkspace() {
   // Step 3 corpus chart & capacity audit
   renderCapacityAudit(ws.corpus && ws.corpus.capacity_audit);
   renderCorpusChart(ws.corpus && ws.corpus.split_summary);
+
+  // Mini-Encoder availability sync (Step 3 & Step 4)
+  const hasMini = !!ws.has_mini_encoder;
+  const cMiniCb = document.getElementById("c-use-mini-encoder");
+  const cMiniBadge = document.getElementById("c-mini-enc-badge");
+  if (cMiniBadge) {
+    cMiniBadge.className = "chip " + (hasMini ? "ok" : "");
+    cMiniBadge.textContent = hasMini ? "mini_encoder.pt listo" : "no mini_encoder.pt";
+  }
+  if (cMiniCb && !state._cMiniEncTouched) {
+    cMiniCb.checked = hasMini;
+  }
+  const cdnvMiniCb = document.getElementById("cdnv-use-mini-encoder");
+  const cdnvMiniBadge = document.getElementById("cdnv-mini-enc-badge");
+  if (cdnvMiniBadge) {
+    cdnvMiniBadge.className = "chip " + (hasMini ? "ok" : "");
+    cdnvMiniBadge.textContent = hasMini ? "mini_encoder.pt listo (< 1s)" : "no entrenado";
+  }
+  if (cdnvMiniCb && !state._cdnvMiniEncTouched) {
+    cdnvMiniCb.checked = hasMini;
+  }
 
   // Step 4 CDNV
   renderCdnv(ws.cdnv);
@@ -4001,6 +4088,9 @@ function renderServerStatus(st) {
   const lbl = document.getElementById("top-server-label");
   const chip = document.getElementById("s6-srv-chip");
   const openBtn = document.getElementById("btn-srv-open");
+  const embedBtn = document.getElementById("btn-srv-embed");
+  const embedWrap = document.getElementById("s6-embed-wrap");
+  const embedFrame = document.getElementById("s6-embed-frame");
   const stopBtn = document.getElementById("btn-srv-stop");
   const logsEl = document.getElementById("s6-srv-logs");
 
@@ -4012,12 +4102,28 @@ function renderServerStatus(st) {
   if (st.running) {
     openBtn.href = "test-server/";
     openBtn.style.display = "inline-flex";
+    if (embedBtn) embedBtn.style.display = "inline-flex";
   } else {
     openBtn.style.display = "none";
+    if (embedBtn) embedBtn.style.display = "none";
+    if (embedWrap) embedWrap.style.display = "none";
+    if (embedFrame && embedFrame.src) embedFrame.removeAttribute("src");
   }
   if (st.recent_logs && st.recent_logs.length) {
     logsEl.textContent = st.recent_logs.join("\n");
     logsEl.scrollTop = logsEl.scrollHeight;
+  }
+}
+
+function toggleTestServerEmbed(forceShow) {
+  const wrap = document.getElementById("s6-embed-wrap");
+  const frame = document.getElementById("s6-embed-frame");
+  if (!wrap || !frame) return;
+  const show = typeof forceShow === "boolean" ? forceShow : (wrap.style.display === "none");
+  wrap.style.display = show ? "block" : "none";
+  if (show) {
+    if (!frame.getAttribute("src")) frame.src = "test-server/";
+    wrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 }
 
@@ -4216,7 +4322,9 @@ function runPrepareBase() {
     profile: document.getElementById("s1-profile").value,
     device: document.getElementById("s1-device").value,
     vocab_max: Number(document.getElementById("s1-vocab").value),
-    codi_steps: Number(document.getElementById("s1-codi-k").value)
+    codi_steps: Number(document.getElementById("s1-codi-k").value),
+    atomic_tool_tokens: document.getElementById("b-atomic-tokens").checked,
+    train_state_reader_steps: Number(document.getElementById("b-state-reader-steps").value || 0)
   });
 }
 
@@ -4253,16 +4361,47 @@ function runGenCorpus() {
     dedup_threshold: Number(document.getElementById("c-dedup").value),
     missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
     grounding_missing_ratio: Number(document.getElementById("c-grounding-missing-ratio").value || 0),
+    use_mini_encoder: document.getElementById("c-use-mini-encoder").checked,
+    online_dedup_cos: Number(document.getElementById("c-online-dedup-cos").value || 0.97),
     api_base: apiBase,
     model: model,
     api_key: apiKey
   });
 }
 
-function runCdnv(onlyBranches = null) {
+async function runTrainMiniEncoder() {
   const es = state.lang === "es";
   const st = (state.ws && state.ws.step_status) || {};
   if (!st["1"]) {
+    showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
+    goStep(1); return;
+  }
+  if (!st["4"]) {
+    showToast(es ? "Corré primero la auditoría CDNV 1 vez para extraer los latentes objetivo." : "Run CDNV audit once first to extract target latents.", "err");
+    return;
+  }
+  try {
+    toggleConsole(true);
+    clearConsole();
+    const res = await api("/api/mini-encoder/train", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_model: state.selectedModel,
+        device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
+      })
+    });
+    attachJobStream(res.job_id, res.job.title);
+  } catch (e) {
+    showToast(e.message, "err");
+  }
+}
+
+function runCdnv(onlyBranches = null) {
+  const es = state.lang === "es";
+  const st = (state.ws && state.ws.step_status) || {};
+  const useMini = document.getElementById("cdnv-use-mini-encoder").checked && !!(state.ws && state.ws.has_mini_encoder);
+  if (!useMini && !st["1"]) {
     showToast(es ? "Falta el modelo base .bacodi del Paso 1." : "Prepare base .bacodi in Step 1 first.", "err");
     goStep(1); return;
   }
@@ -4276,12 +4415,20 @@ function runCdnv(onlyBranches = null) {
     engine_backend: document.getElementById("cdnv-backend").value,
     cdnv_warn: Number(document.getElementById("cdnv-warn").value),
     cdnv_high: Number(document.getElementById("cdnv-high").value),
+    use_mini_encoder: document.getElementById("cdnv-use-mini-encoder").checked,
     device: state.hw && state.hw.recommended ? state.hw.recommended.device : "cuda:0"
   };
   if (Array.isArray(onlyBranches) && onlyBranches.length) {
     payload.only_branches = onlyBranches;
   }
   launchJob("cdnv", payload);
+}
+
+function onRouterTypeChange(val) {
+  const cb = document.getElementById("t-dual-anytime");
+  if (!cb) return;
+  cb.checked = (val === "mproto");
+  cb.disabled = (val !== "mproto");
 }
 
 function runTrainTree() {
@@ -4324,6 +4471,8 @@ function runTrainTree() {
     codi_distill_min_weight: 0.03,
     permute_state_lists: document.getElementById("t-permute-state").checked,
     entropy_value_focus: document.getElementById("t-entropy-focus").checked,
+    readout_adapter: document.getElementById("t-readout-adapter").checked,
+    dual_anytime: document.getElementById("t-dual-anytime").checked,
     devices: document.getElementById("t-devices").value.trim()
   });
 }
