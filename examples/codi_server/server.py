@@ -1407,6 +1407,10 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
         use_prefix = bool(body.get("use_prefix_snapshot", True))
         include_telemetry = bool(body.get("include_telemetry", False))
         include_epistemic = bool(body.get("include_epistemic", True))
+        tpl_kwargs = body.get("chat_template_kwargs")
+        enable_thinking = bool(
+            body.get("enable_thinking", tpl_kwargs.get("enable_thinking", False) if isinstance(tpl_kwargs, dict) else False)
+        )
         include_epistemic_tag = bool(
             body.get("include_epistemic_tag", getattr(self.server, "epistemic_tag", False))
         )
@@ -1516,6 +1520,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     use_prefix_snapshot=use_prefix,
                     include_telemetry=include_telemetry,
                     include_epistemic=include_epistemic,
+                    enable_thinking=enable_thinking,
                     episode_id=req_episode_id,
                 )
             except Exception as exc:
@@ -1585,6 +1590,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 use_prefix_snapshot=use_prefix,
                 include_telemetry=include_telemetry,
                 include_epistemic=include_epistemic,
+                enable_thinking=enable_thinking,
                 episode_id=req_episode_id,
             ):
                 if chunk.error:

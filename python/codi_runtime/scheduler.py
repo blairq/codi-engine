@@ -84,6 +84,7 @@ class GenerationRequest:
     use_prefix_snapshot: bool = True
     include_telemetry: bool = False
     include_epistemic: bool = True
+    enable_thinking: bool = False
     episode_id: str | None = None
     request_id: str = field(default_factory=lambda: f"chatcmpl-{uuid.uuid4().hex[:16]}")
 
@@ -103,6 +104,7 @@ class _ActiveSlot:
     prompt_tokens: int
     gen_ids: list[int] = field(default_factory=list)
     cur_tok: int = 0
+    forced_ids: list[int] = field(default_factory=list)
     emitted_text: str = ""
     started_at: float = 0.0
     first_token_at: float = 0.0
@@ -236,6 +238,7 @@ class ContinuousBatchScheduler:
         use_prefix_snapshot: bool = True,
         include_telemetry: bool = False,
         include_epistemic: bool = True,
+        enable_thinking: bool = False,
         episode_id: str | None = None,
     ) -> GenerationResult:
         req = GenerationRequest(
@@ -247,6 +250,7 @@ class ContinuousBatchScheduler:
             use_prefix_snapshot=use_prefix_snapshot,
             include_telemetry=include_telemetry,
             include_epistemic=include_epistemic,
+            enable_thinking=enable_thinking,
             episode_id=episode_id,
         )
         self.submit(req)
@@ -266,6 +270,7 @@ class ContinuousBatchScheduler:
         use_prefix_snapshot: bool = True,
         include_telemetry: bool = False,
         include_epistemic: bool = True,
+        enable_thinking: bool = False,
         episode_id: str | None = None,
     ) -> Iterator[StreamChunk]:
         req = GenerationRequest(
@@ -277,6 +282,7 @@ class ContinuousBatchScheduler:
             use_prefix_snapshot=use_prefix_snapshot,
             include_telemetry=include_telemetry,
             include_epistemic=include_epistemic,
+            enable_thinking=enable_thinking,
             episode_id=episode_id,
         )
         self.submit(req)
@@ -307,6 +313,18 @@ class ContinuousBatchScheduler:
             hint = raw
         ids = self.runtime.encode(text)
         return ids, restore_prefix, hint
+
+    def _empty_think_tail(self, slot: _ActiveSlot, first_txt: str) -> list[int]:
+        """Token ids that close a `<think>` block the base model just opened on prose.
+
+        Tool Tree prompts end in a bare `<|im_start|>assistant\n`, so on prose the base model
+        opens `<think>` itself and occasionally reasons out loud. Forcing the empty block matches
+        what `format_chat_prompt` bakes in when no toolpacks are supported.
+        """
+        req = slot.request
+        if req.enable_thinking or not req.messages or slot.routed_packs or first_txt.strip() != "<think>":
+            return []
+        return [int(t) for t in self.runtime.encode("\n\n</think>\n\n")]
 
     def _emit_token(self, slot: _ActiveSlot, tok_id: int) -> None:
         slot.gen_ids.append(tok_id)
@@ -706,6 +724,7 @@ class ContinuousBatchScheduler:
                             slot.cur_tok = first_tok
                             first_txt = self.runtime.decode([first_tok], skip_special_tokens=False)
                             slot.is_tool_call = ("<tool_call>" in first_txt) or first_txt.lstrip().startswith("<tool")
+                            slot.forced_ids = self._empty_think_tail(slot, first_txt)
                             self._emit_token(slot, first_tok)
                             if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
                                 self._finish_slot(slot, "length")
@@ -740,7 +759,7 @@ class ContinuousBatchScheduler:
             )
 
             # 3. Single-slot speculative decode fast path (Trie para <tool_call>, MTP para prosa)
-            if cur_batch == 1 and self.runtime.has_verify_tokens and 0 in active:
+            if cur_batch == 1 and self.runtime.has_verify_tokens and 0 in active and not active[0].forced_ids:
                 slot = active[0]
                 draft: list[int] = []
                 draft_kind = ""
@@ -822,6 +841,8 @@ class ContinuousBatchScheduler:
                 for slot, nxt in zip(ordered_slots, next_tokens):
                     self.metrics.observe_itl(now - slot.last_token_at)
                     slot.last_token_at = now
+                    if slot.forced_ids:
+                        nxt = slot.forced_ids.pop(0)
                     if nxt in eos_ids:
                         del active[slot.slot_id]
                         self._finish_slot(slot, "stop")
