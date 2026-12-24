@@ -976,12 +976,16 @@ struct Engine::Impl {
         enqueue_all_layers_slot(0, apply_lora);
     }
 
-    void enqueue_lm_head_and_argmax() {
+    void enqueue_lm_head_and_argmax(bool apply_lora = false) {
         const auto& m = file.manifest();
-        cuda_kernels::launch_rmsnorm(ws.x_res, d_norm_w, ws.x_norm, nullptr, static_cast<int>(m.hidden_size), m.rms_norm_eps, stream);
+        const int D = static_cast<int>(m.hidden_size);
+        cuda_kernels::launch_rmsnorm(ws.x_res, d_norm_w, ws.x_norm, nullptr, D, m.rms_norm_eps, stream);
+        maybe_launch_lora(apply_lora, m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                          ws.x_norm, D, ws.x_norm, D,
+                          nullptr, 0, D, D, 0, 0, 1);
         cuda_kernels::launch_gemv(
             ws.x_norm, nullptr, lm_head.data, lm_head.scales, lm_head.bias,
-            ws.logits, static_cast<int>(m.active_vocab_size), static_cast<int>(m.hidden_size),
+            ws.logits, static_cast<int>(m.active_vocab_size), D,
             lm_head.dtype, false, stream);
         cuda_kernels::launch_argmax_deterministic(
             ws.logits, d_act_to_orig, ws.argmax_vals, ws.argmax_idxs, ws.d_out_token,
@@ -1005,7 +1009,7 @@ struct Engine::Impl {
                 m.rms_norm_eps, is_rotated, stream);
             enqueue_all_layers(apply_lora);
         }
-        enqueue_lm_head_and_argmax();
+        enqueue_lm_head_and_argmax(apply_lora);
         CUDA_CHECK(cudaStreamEndCapture(stream, &g));
         CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
         gk = k;
@@ -1023,7 +1027,7 @@ struct Engine::Impl {
             ws.d_in_token, d_orig_to_act, m.full_vocab_size, embed_fallback_act_id,
             ws.x_res, static_cast<int>(m.hidden_size), stream);
         enqueue_all_layers(apply_lora);
-        enqueue_lm_head_and_argmax();
+        enqueue_lm_head_and_argmax(apply_lora);
         CUDA_CHECK(cudaStreamEndCapture(stream, &g));
         CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
         return true;
@@ -1331,6 +1335,9 @@ struct Engine::Impl {
         enqueue_all_layers_multislot(B, apply_lora);
         cuda_kernels::launch_scatter_x_res_slots(ws.x_res_b, ws.d_slot_ids_b, ws.x_res, D, B, stream);
         cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, d_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
+        maybe_launch_lora(apply_lora, m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                          ws.x_norm_b, D, ws.x_norm_b, D,
+                          ws.d_slot_ids_b, 0, D, D, 0, 0, B);
         cuda_kernels::launch_gemm_batch(
             ws.x_norm_b, lm_head.data, lm_head.scales, lm_head.bias,
             ws.logits_b, V, D, B, lm_head.dtype, false, stream);
@@ -1361,6 +1368,9 @@ struct Engine::Impl {
         }
         enqueue_layers_chunk_device(M, true, apply_lora);
         cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, d_norm_w, ws.x_norm_b, D, M, m.rms_norm_eps, stream);
+        maybe_launch_lora(apply_lora, m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                          ws.x_norm_b, D, ws.x_norm_b, D,
+                          nullptr, 0, D, D, 0, 0, M);
         cuda_kernels::launch_gemm_batch(
             ws.x_norm_b, lm_head.data, lm_head.scales, lm_head.bias,
             ws.logits_b, V, D, M, lm_head.dtype, false, stream);
@@ -1471,6 +1481,9 @@ struct Engine::Impl {
             }
             cuda_kernels::launch_scatter_x_res_slots(ws.x_res_b, ws.d_slot_ids_b, ws.x_res, D, B, stream);
             cuda_kernels::launch_rmsnorm_batch(ws.x_res_b, d_norm_w, ws.x_norm_b, D, B, m.rms_norm_eps, stream);
+            maybe_launch_lora(use_lora, m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                              ws.x_norm_b, D, ws.x_norm_b, D,
+                              ws.d_slot_ids_b, 0, D, D, 0, 0, B);
             cuda_kernels::launch_gemm_batch(
                 ws.x_norm_b, lm_head.data, lm_head.scales, lm_head.bias,
                 ws.logits_b, V, D, B, lm_head.dtype, false, stream);
@@ -2429,7 +2442,7 @@ bool Engine::step_codi(uint32_t num_steps) {
 }
 
 uint32_t Engine::decode(const SamplingParams& /*params*/) {
-    impl_->enqueue_lm_head_and_argmax();
+    impl_->enqueue_lm_head_and_argmax(impl_->slot_has_lora(0));
     uint32_t tok = 0;
     cudaMemcpyAsync(&tok, impl_->ws.d_out_token, sizeof(uint32_t), cudaMemcpyDeviceToHost, impl_->stream);
     cudaStreamSynchronize(impl_->stream);

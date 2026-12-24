@@ -4771,6 +4771,8 @@ struct CpuEngine {
     uint32_t run_lm_head_and_argmax(uint32_t slot_id = 0) {
         const auto& m = file.manifest();
         rmsnorm_f32(slot_x_res[slot_id].data(), norm_w, x_norm.data(), m.hidden_size, m.rms_norm_eps);
+        apply_slot_lora(slot_id, m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                        x_norm.data(), x_norm.data(), m.hidden_size, m.hidden_size, 0, 0);
         dispatch_gemv(pool, x_norm.data(), lm_head, logits.data(), false);
         return argmax_logits(logits.data());
     }
@@ -5419,8 +5421,10 @@ struct CpuEngine {
             }
             for (uint32_t b = 0; b < B; ++b) {
                 std::memcpy(slot_x_res[sids[b]].data(), x_res_b.data() + static_cast<size_t>(b) * D, D * sizeof(float));
-                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D, norm_w,
-                            x_norm_b.data() + static_cast<size_t>(b) * D, D, m.rms_norm_eps);
+                float* xn = x_norm_b.data() + static_cast<size_t>(b) * D;
+                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D, norm_w, xn, D, m.rms_norm_eps);
+                apply_slot_lora(sids[b], m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                                xn, xn, D, D, 0, 0);
             }
             dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lm_head, logits_b.data(), B, false);
             for (uint32_t b = 0; b < B; ++b) {
@@ -5581,8 +5585,10 @@ struct CpuEngine {
             run_all_layers_multislot(sids, B);
             for (uint32_t b = 0; b < B; ++b) {
                 std::memcpy(slot_x_res[sids[b]].data(), x_res_b.data() + static_cast<size_t>(b) * D, D * sizeof(float));
-                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D, norm_w,
-                            x_norm_b.data() + static_cast<size_t>(b) * D, D, m.rms_norm_eps);
+                float* xn = x_norm_b.data() + static_cast<size_t>(b) * D;
+                rmsnorm_f32(x_res_b.data() + static_cast<size_t>(b) * D, norm_w, xn, D, m.rms_norm_eps);
+                apply_slot_lora(sids[b], m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                                xn, xn, D, D, 0, 0);
             }
             dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lm_head, logits_b.data(), B, false);
             for (uint32_t b = 0; b < B; ++b) {
@@ -5855,10 +5861,15 @@ struct CpuEngine {
 
         // 3. lm_head batcheado sobre los M tokens (lee lm_head 1 SOLA VEZ!) + argmax determinista
         for (uint32_t t = 0; t < M; ++t) {
+            float* xn = x_norm_b.data() + static_cast<size_t>(t) * D;
             rmsnorm_f32(x_res_b.data() + static_cast<size_t>(t) * D,
                         norm_w,
-                        x_norm_b.data() + static_cast<size_t>(t) * D,
+                        xn,
                         D, m.rms_norm_eps);
+            if (has_lora) {
+                apply_slot_lora(0, m.num_layers - 1, codi::tp::LoraTargetId::READOUT_HEAD,
+                                xn, xn, D, D, 0, 0);
+            }
         }
         dispatch_gemm_batch(pool, x_norm_b.data(), x_pack_b.data(), lm_head, logits_b.data(), M, false);
 

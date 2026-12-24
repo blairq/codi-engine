@@ -473,6 +473,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--permute-state-lists", action=argparse.BooleanOptionalAction, default=False, help="100%% domain-agnostic State-Set Permutation Equivariance: shuffles unordered entity lists in JSON state during training (default: False).")
     p_tt.add_argument("--entropy-value-focus", action=argparse.BooleanOptionalAction, default=False, help="100%% domain-agnostic Goldilocks 10:1 Entropy-Classified Value-Focus loss (default: False).")
     p_tt.add_argument("--minority-floor", type=float, default=1.0, help="Minimum per-function weight floor for minority_balance (default: 1.0).")
+    p_tt.add_argument("--readout-adapter", action=argparse.BooleanOptionalAction, default=False, help="Enable modular rank-r readout residual adapter right before lm_head inside .toolpack (default: False).")
+    p_tt.add_argument("--readout-rank", type=int, default=32, help="Rank for the modular readout residual adapter (default: 32).")
     p_tt.add_argument("--router-type", choices=["mproto", "gbdt", "mlp"], default="mproto", help="Router architecture: 'mproto' (CODIRT03 Multi-Proto K-Means INT8, recommended best), 'gbdt' (CODIRT02 ResLin+GBDT INT8), or 'mlp' (CODIRT01; default: mproto).")
     p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
     p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")
@@ -531,6 +533,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--permute-state-lists", action=argparse.BooleanOptionalAction, default=None, help="100%% domain-agnostic State-Set Permutation Equivariance: shuffles unordered entity lists in JSON state during training (default: False).")
     p_tp.add_argument("--codi-distill-weight", type=float, default=None, help="Intra-branch Logit-KL CODI distillation weight against symbolic plan (0.0 = off, e.g. 0.15; default: 0.0).")
     p_tp.add_argument("--codi-distill-min-weight", type=float, default=None, help="Optional final cosine-annealed weight for Logit-KL CODI distillation (<0 = constant; default: -1.0).")
+    p_tp.add_argument("--readout-adapter", action=argparse.BooleanOptionalAction, default=None, help="Enable modular rank-r readout residual adapter right before lm_head inside .toolpack (default: False).")
+    p_tp.add_argument("--readout-rank", type=int, default=None, help="Rank for the modular readout residual adapter (default: 32).")
     p_tp.add_argument("--max-steps", type=int, default=None, help="Stop after N steps (0 = full epochs).")
     p_tp.add_argument("--tree-depth", type=int, default=None, help="Hierarchical Tool Tree depth 1..4 (default: 1).")
     p_tp.add_argument("--priority", type=int, default=None, help="Deterministic tie-break priority (default: 0).")
@@ -1106,6 +1110,8 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     permute_state = bool(getattr(args, "permute_state_lists", False))
     entropy_focus = bool(getattr(args, "entropy_value_focus", False))
     min_floor = float(getattr(args, "minority_floor", 1.0) or 1.0)
+    use_readout_adapter = bool(getattr(args, "readout_adapter", False))
+    readout_r = int(getattr(args, "readout_rank", 32) or 32)
 
     if use_multi_gpu:
         stage_names = ["entrenar_ramas"] + (["router"] if train_router_flag else [])
@@ -1185,6 +1191,9 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     "--entropy-value-focus" if entropy_focus else "--no-entropy-value-focus",
                     "--minority-floor",
                     str(min_floor),
+                    "--readout-adapter" if use_readout_adapter else "--no-readout-adapter",
+                    "--readout-rank",
+                    str(readout_r),
                     "--device",
                     dev,
                 ]
@@ -1257,6 +1266,8 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                 permute_state_lists=permute_state,
                 entropy_value_focus=entropy_focus,
                 minority_floor=min_floor,
+                readout_adapter=use_readout_adapter,
+                readout_rank=readout_r,
                 device=primary_device,
             )
             train_toolpack(tpcfg)

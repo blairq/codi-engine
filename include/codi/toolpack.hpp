@@ -58,7 +58,8 @@ enum class LoraTargetId : uint16_t {
     MLP_DOWN     = 9,
     GDN_IN_B     = 10,
     GDN_IN_A     = 11,
-    COUNT        = 12,
+    READOUT_HEAD = 12,
+    COUNT        = 13,
 };
 
 // 256 bytes fijos, alineado a 64 B. Python struct: "<8sIIQ4If5I10Q32s32s48s"
@@ -131,7 +132,7 @@ static_assert(offsetof(CodiToolpackRouterMeta, tree_depth) == 152);
 // 64 bytes fijos por par (A_rot, B_rot) en Sección 2. Python struct: "<4H2I6Q"
 struct CodiToolpackLoraEntry {
     uint16_t layer_idx;                    // 0..1     0 .. num_layers - 1
-    uint16_t target_id;                    // 2..3     LoraTargetId (0..11)
+    uint16_t target_id;                    // 2..3     LoraTargetId (0..12)
     uint16_t rank;                         // 4..5     1 .. MAX_LORA_RANK
     uint16_t dtype;                        // 6..7     fmt::Dtype::FP16 (1)
     uint32_t in_features;                  // 8..11    Columnas de A_rot

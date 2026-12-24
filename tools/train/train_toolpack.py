@@ -171,6 +171,8 @@ class ToolpackTrainConfig:
     permute_state_lists: bool = False
     codi_distill_weight: float = 0.0
     codi_distill_min_weight: float = -1.0
+    readout_adapter: bool = False
+    readout_rank: int = 32
     commit_steps: int = 1
     codi_k_override: Optional[int] = None
     tree_depth: int = 1
@@ -831,6 +833,46 @@ def _extract_last_layer_pre_norm(backbone: Any, **kwargs: Any) -> tuple[Any, Any
     if not captured:
         raise RuntimeError("Failed to capture pre-norm hidden state from backbone.layers[-1]")
     return out, captured[-1]
+
+
+def _extract_last_layer_pre_norm_seq(backbone: Any, **kwargs: Any) -> tuple[Any, Any]:
+    """Run backbone forward and capture the full pre-final-norm sequence [B, T, D] with autograd intact."""
+    captured: list[Any] = []
+
+    def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+        h = out[0] if isinstance(out, tuple) else out
+        captured.append(h)
+
+    handle = backbone.layers[-1].register_forward_hook(_hook)
+    try:
+        out = backbone(**kwargs)
+    finally:
+        handle.remove()
+    if not captured:
+        raise RuntimeError("Failed to capture pre-norm hidden sequence from backbone.layers[-1]")
+    return out, captured[-1]
+
+
+def _make_readout_residual_adapter(hidden_size: int, rank: int, scale: float = 2.0) -> Any:
+    """Modular rank-r residual adapter applied right before lm_head (post unit-RMSNorm)."""
+    import torch
+    import torch.nn as nn
+
+    class ReadoutResidualAdapter(nn.Module):
+        def __init__(self, d_model: int, r: int, alpha_scale: float = 2.0) -> None:
+            super().__init__()
+            self.hidden_size = int(d_model)
+            self.rank = int(r)
+            self.scale = float(alpha_scale)
+            self.lora_A = nn.Linear(self.hidden_size, self.rank, bias=False)
+            self.lora_B = nn.Linear(self.rank, self.hidden_size, bias=False)
+            nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5.0))
+            nn.init.zeros_(self.lora_B.weight)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.scale * self.lora_B(self.lora_A(x))
+
+    return ReadoutResidualAdapter(hidden_size, rank, scale)
 
 
 def _clone_past_key_values(pkv: Any) -> Any:
@@ -1586,6 +1628,41 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             return f"Plan: fn={fn_n} | {body}\n"
         return f"Plan: fn={fn_n}\n"
 
+    backbone = _get_backbone(peft_model)
+    lm_head = peft_model.get_base_model().lm_head
+
+    readout_mod: Optional[Any] = None
+    readout_rms_eps = float(getattr(backbone.norm, "variance_epsilon", getattr(backbone.norm, "eps", 1e-6)))
+    readout_gamma_t = torch.from_numpy(_rmsnorm_scale_np(backbone.norm)).to(device=cfg.device, dtype=torch.float32)
+    if bool(getattr(cfg, "readout_adapter", False)):
+        r_ro = max(1, min(64, int(getattr(cfg, "readout_rank", 32) or 32)))
+        readout_mod = _make_readout_residual_adapter(hidden_size, r_ro, scale=2.0).to(
+            device=cfg.device, dtype=lm_head.weight.dtype
+        )
+        print(
+            f"[train_toolpack] ReadoutResidualAdapter enabled: D={hidden_size}, r={r_ro}, "
+            f"scale={readout_mod.scale:.1f} (~{(2 * r_ro * hidden_size * 2) / 1024:.0f} KB FP16)",
+            flush=True,
+        )
+
+    def _readout_input(h_pre: torch.Tensor, h_normed: torch.Tensor) -> torch.Tensor:
+        if is_rotated:
+            hf = h_pre.float()
+            u = hf * torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + readout_rms_eps)
+            return u.to(readout_mod.lora_A.weight.dtype)
+        return h_normed.to(readout_mod.lora_A.weight.dtype)
+
+    def _apply_readout_lm_head(h_pre: torch.Tensor, h_normed: torch.Tensor) -> torch.Tensor:
+        if readout_mod is None:
+            return lm_head(h_normed)
+        x_ro = _readout_input(h_pre, h_normed)
+        y_ro = readout_mod(x_ro)
+        if is_rotated:
+            h_eff = (y_ro.float() * readout_gamma_t).to(lm_head.weight.dtype)
+        else:
+            h_eff = y_ro.to(lm_head.weight.dtype)
+        return lm_head(h_eff)
+
     # LoRA+ differential LR (Hayou et al., 2024): lr(lora_B) = lora_plus_ratio * lr(lora_A)
     lora_a_params, lora_b_params, other_params = [], [], []
     for n_p, p in peft_model.named_parameters():
@@ -1597,6 +1674,9 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             lora_a_params.append(p)
         else:
             other_params.append(p)
+    if readout_mod is not None:
+        lora_a_params.append(readout_mod.lora_A.weight)
+        lora_b_params.append(readout_mod.lora_B.weight)
     trainable_params = lora_a_params + lora_b_params + other_params
     lp_ratio = max(1.0, float(getattr(cfg, "lora_plus_ratio", 4.0) or 1.0))
     optimizer = torch.optim.AdamW(
@@ -1606,8 +1686,6 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         ],
         weight_decay=0.01,
     )
-    backbone = _get_backbone(peft_model)
-    lm_head = peft_model.get_base_model().lm_head
 
     step = 0
     step_loss = 0.0
@@ -1743,11 +1821,18 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             pkv_grad = _clone_past_key_values(pkv)
             z_in = z_cur.detach()
             out_c = None
+            h_commit_pre = None
             for _ in range(max(1, cfg.commit_steps)):
                 z_normed = backbone.norm(z_in.unsqueeze(1))
-                out_c, z_in = _extract_last_layer_pre_norm(
-                    backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
-                )
+                if readout_mod is not None:
+                    out_c, h_commit_pre = _extract_last_layer_pre_norm_seq(
+                        backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
+                    )
+                    z_in = h_commit_pre[:, -1, :].detach()
+                else:
+                    out_c, z_in = _extract_last_layer_pre_norm(
+                        backbone, inputs_embeds=z_normed, past_key_values=pkv_grad, use_cache=True
+                    )
                 pkv_grad = out_c.past_key_values
 
             if cfg.cdnv_loss_weight > 0.0:
@@ -1756,11 +1841,20 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 batch_lbl_cdnv.append(m_fn.group(1) if m_fn else ("prose" if ex.kind == "prose" else "other"))
 
             # Commit hidden state predicts c_ids[0]; remaining c_ids[:-1] predict c_ids[1:]
-            logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
+            if readout_mod is not None:
+                logits_first = _apply_readout_lm_head(h_commit_pre, out_c.last_hidden_state)  # [1, 1, V]
+            else:
+                logits_first = lm_head(out_c.last_hidden_state)  # [1, 1, V]
             if len(c_ids) > 1:
                 comp_in = torch.tensor([c_ids[:-1]], dtype=torch.long, device=cfg.device)
-                out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=True)
-                logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
+                if readout_mod is not None:
+                    out_comp, h_comp_pre = _extract_last_layer_pre_norm_seq(
+                        backbone, input_ids=comp_in, past_key_values=pkv_grad, use_cache=True
+                    )
+                    logits_rest = _apply_readout_lm_head(h_comp_pre, out_comp.last_hidden_state)  # [1, T-1, V]
+                else:
+                    out_comp = backbone(input_ids=comp_in, past_key_values=pkv_grad, use_cache=True)
+                    logits_rest = lm_head(out_comp.last_hidden_state)  # [1, T-1, V]
                 logits_all = torch.cat([logits_first, logits_rest], dim=1)
             else:
                 logits_all = logits_first
@@ -1852,6 +1946,13 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                         ema_shadow[n_p] = p.detach().float().clone()
                     else:
                         ema_shadow[n_p].mul_(ema_decay).add_(p.detach().float(), alpha=(1.0 - ema_decay))
+                if readout_mod is not None:
+                    for n_p, p in readout_mod.named_parameters():
+                        k_ro = f"__readout__.{n_p}"
+                        if k_ro not in ema_shadow:
+                            ema_shadow[k_ro] = p.detach().float().clone()
+                        else:
+                            ema_shadow[k_ro].mul_(ema_decay).add_(p.detach().float(), alpha=(1.0 - ema_decay))
         _tp(f'hecho={step} total={total_steps} unidad=pasos detalle="loss={step_loss:.4f} lr={lr_cur:.2e}"')
 
     if ema_shadow:
@@ -1859,6 +1960,11 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             for n_p, p in peft_model.named_parameters():
                 if n_p in ema_shadow:
                     p.data.copy_(ema_shadow[n_p].to(p.dtype))
+            if readout_mod is not None:
+                for n_p, p in readout_mod.named_parameters():
+                    k_ro = f"__readout__.{n_p}"
+                    if k_ro in ema_shadow:
+                        p.data.copy_(ema_shadow[k_ro].to(p.dtype))
         print(f"[train_toolpack] Applied Trajectory-EMA (decay={ema_decay:.2f}, start={ema_start}/{total_steps}) to {len(ema_shadow)} LoRA tensors", flush=True)
 
     _tp(f'resultado="ok entrenar_lora: {total_steps} steps, final_loss={step_loss:.4f}"')
@@ -1907,6 +2013,10 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             a_w = lin.lora_A["default"].weight.detach().cpu().to(torch.float64).numpy()
             b_w = lin.lora_B["default"].weight.detach().cpu().to(torch.float64).numpy()
             lora_pairs.append((layer_idx, tid, lin, a_w, b_w))
+    if readout_mod is not None:
+        a_ro = readout_mod.lora_A.weight.detach().cpu().to(torch.float64).numpy()
+        b_ro = readout_mod.lora_B.weight.detach().cpu().to(torch.float64).numpy()
+        lora_pairs.append((num_layers - 1, LoraTargetId.READOUT_HEAD, readout_mod, a_ro, b_ro))
 
     _tp(f'fase=rotar_exportar detalle="Rotating {len(lora_pairs)} LoRA pairs in FP64 & writing .toolpack"')
     _tp(f'hecho=0 total={max(1, len(lora_pairs))} unidad=tensores detalle="Starting FP64 Hadamard rotation"')
@@ -1985,7 +2095,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             )
             w.add_lora_pair(layer_idx, tid, a_rot_fp16, b_rot_fp16)
 
-            if do_verify and is_rotated and signs_np is not None:
+            if do_verify and is_rotated and signs_np is not None and tid in TARGET_ID_TO_HF_SUFFIX:
                 kind_key = TARGET_ID_TO_HF_SUFFIX[tid].split(".")[0]
                 if kind_key not in verified_kinds_local:
                     base_w = lin.base_layer.weight.detach().cpu().to(torch.float64).numpy()
@@ -2007,13 +2117,20 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                 _tp(f'hecho={idx_p} total={max(1, len(pairs_to_write))} unidad=tensores detalle="L{layer_idx} {tid.name}"')
         return w.write(target_out)
 
-    raw_export_pairs = [(l_i, tid, lin, aw, bw, eff_lora_alpha) for (l_i, tid, lin, aw, bw) in lora_pairs]
+    def _entry_alpha_for(tid_e: LoraTargetId, lin_e: Any) -> float:
+        if tid_e == LoraTargetId.READOUT_HEAD and hasattr(lin_e, "scale") and hasattr(lin_e, "rank"):
+            return float(lin_e.scale) * float(lin_e.rank)
+        return eff_lora_alpha
+
+    raw_export_pairs = [(l_i, tid, lin, aw, bw, _entry_alpha_for(tid, lin)) for (l_i, tid, lin, aw, bw) in lora_pairs]
     asvd_energy = float(getattr(cfg, "asvd_energy", 0.0) or 0.0)
     dual_out_s = str(getattr(cfg, "asvd_dual_output", "") or "").strip()
     compressed_pairs: Optional[list[tuple[int, LoraTargetId, Any, np.ndarray, np.ndarray, float]]] = None
     if 0.0 < asvd_energy < 1.0 and lora_pairs:
         asvd_grams: dict[tuple[int, LoraTargetId], np.ndarray] = {}
         peft_model.eval()
+        if readout_mod is not None:
+            readout_mod.eval()
         hooks = []
         gram_acc: dict[tuple[int, LoraTargetId], torch.Tensor] = {}
         hook_active = [False]
@@ -2032,7 +2149,10 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             return _hook
 
         for layer_idx, tid, lin, _aw, _bw in lora_pairs:
-            hooks.append(lin.lora_A["default"].register_forward_hook(_make_ga_hook((layer_idx, tid))))
+            if tid == LoraTargetId.READOUT_HEAD:
+                hooks.append(lin.lora_A.register_forward_hook(_make_ga_hook((layer_idx, tid))))
+            else:
+                hooks.append(lin.lora_A["default"].register_forward_hook(_make_ga_hook((layer_idx, tid))))
         try:
             calib_ex = pos_train[: min(48, len(pos_train))]
             with torch.no_grad():
@@ -2057,18 +2177,37 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
                             )
                             pkv_c = out_p.past_key_values
                     hook_active[0] = True
+                    out_cm = None
+                    h_cm_pre = None
                     for _ in range(max(1, cfg.commit_steps)):
                         zn = backbone.norm(z_c.unsqueeze(1))
-                        out_cm, z_c = _extract_last_layer_pre_norm(
-                            backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
-                        )
+                        if readout_mod is not None:
+                            out_cm, h_cm_pre = _extract_last_layer_pre_norm_seq(
+                                backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
+                            )
+                            z_c = h_cm_pre[:, -1, :]
+                        else:
+                            out_cm, z_c = _extract_last_layer_pre_norm(
+                                backbone, inputs_embeds=zn, past_key_values=pkv_c, use_cache=True
+                            )
                         pkv_c = out_cm.past_key_values
+                    if readout_mod is not None and out_cm is not None and h_cm_pre is not None:
+                        readout_mod(_readout_input(h_cm_pre, out_cm.last_hidden_state))
                     if len(cc_ids) > 1:
-                        backbone(
-                            input_ids=torch.tensor([cc_ids[:-1]], dtype=torch.long, device=cfg.device),
-                            past_key_values=pkv_c,
-                            use_cache=True,
-                        )
+                        if readout_mod is not None:
+                            out_cc, h_cc_pre = _extract_last_layer_pre_norm_seq(
+                                backbone,
+                                input_ids=torch.tensor([cc_ids[:-1]], dtype=torch.long, device=cfg.device),
+                                past_key_values=pkv_c,
+                                use_cache=True,
+                            )
+                            readout_mod(_readout_input(h_cc_pre, out_cc.last_hidden_state))
+                        else:
+                            backbone(
+                                input_ids=torch.tensor([cc_ids[:-1]], dtype=torch.long, device=cfg.device),
+                                past_key_values=pkv_c,
+                                use_cache=True,
+                            )
                     hook_active[0] = False
         finally:
             for hk in hooks:
@@ -2082,7 +2221,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         for layer_idx, tid, lin, a_w, b_w in lora_pairs:
             r_orig = a_w.shape[0]
             r_before_sum += r_orig
-            s_orig = eff_lora_alpha / float(r_orig)
+            s_orig = _entry_alpha_for(tid, lin) / float(r_orig)
             b_eff = s_orig * b_w
             q_b, r_b = np.linalg.qr(b_eff, mode="reduced")
             ga = asvd_grams.get((layer_idx, tid))

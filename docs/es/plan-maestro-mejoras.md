@@ -24,7 +24,7 @@
 | **1B. Pares contrastivos de *grounding* contra `Estado`** (clonar ejemplo válido y borrar la entidad pedida del `Estado` → abstención) | ✅ Implementado (`gen_corpus.py`) | Enseña a verificar que la entidad exista en `Estado` en vez de alucinar |
 | **1C. Variación de orden y cantidad de distractores en listas de `Estado`** desde la generación | ✅ Implementado (`gen_corpus.py`) | Elimina el sesgo posicional `Estado[0]` de raíz |
 | **1D. Alerta temprana de saturación de grupo escalada por espacio latente $D$** (antes de generar corpus!) | ✅ Implementado (`gen_corpus.py` + Studio) | Lee $D$ del modelo elegido (`2B/4B/9B`), cuenta tools + complejidad de parámetros por grupo y **avisa en CLI y Studio antes de gastar API** si querés meter demasiadas tools en una sola capa (ej. `>14–16` en `4B` $D=2560$, `>24–28` en `9B` $D=4096$), sugiriendo dividir el grupo |
-| **1E. Mini-Encoder acoplado ($T_M, \mathbb{R}^{D_M}$) para filtro online y cobertura activa** mientras el teacher genera | 🔮 Bloque 4 | Rechaza colisiones en tiempo real y evita paráfrasis redundantes (`~50×` más rápido que el modelo grande) |
+| **1E. Mini-Encoder acoplado ($T_M, \mathbb{R}^{D_M}$) para filtro online y cobertura activa** mientras el teacher genera | ✅ Implementado (`mini_encoder.py`, `30.6 MiB`, `27k prompts/s`) | Rechaza colisiones en tiempo real y evita paráfrasis redundantes (`val_cos=0.9802` sobre `.bacodi` real) |
 
 ### Etapa 2 — Auditoría y Diseño del Árbol (`CDNV` en `corpus_tools.py` + `assist_tools.py` + `CODI Studio`)
 | Ítem | Estado | Qué resuelve / Impacto |
@@ -39,8 +39,8 @@
 | Ítem | Estado | Qué resuelve / Impacto |
 |---|---|---|
 | `CODI K=4` + `LoRA+ 3×` + `rsLoRA` + Kurtosis (`0.005`) + `SymCE` + aislamiento `L0..15` con ancla `KL` prosa + Hadamard $Q_{\text{res}}$ + `W4_g32 + lm8` + poda `active_vocab` | ✅ Implementado | Base estable de `94.55%–95.73%` en ruteo y `2.16 GiB` |
-| **3A. Tokens atómicos de sintaxis tool-calling (`6` XML + `~8` JSON)** vía *Fast Vocabulary Transfer* | 📋 Bloque 4 | Acorta **`~40 %` el decode** y **`~20 %` el prefill JSON**, **mata de raíz el bug BPE `=` vs `=x`** y mantiene 100 % hot-plug |
-| **3B. Ajuste ligero de lector de `Estado JSON` en capas bajas (`L0..L3`)** fusionado en W4 | 📋 Bloque 4 | **`0.00 ms`** extra en runtime; todas las ramas futuras heredan mejor verificación contra `Estado` |
+| **3A. Tokens atómicos de sintaxis tool-calling (`6` XML + `~8` JSON)** vía *Fast Vocabulary Transfer* | ✅ Implementado (`atomic_vocab.py` + `prepare_base.py`) | Acorta **`-32.1 %` el decode XML** y **`-16.1 %` el prefill JSON** en Qwen3.5 real, **`100 %` simetría BPE en `<function=`** y 100 % hot-plug |
+| **3B. Ajuste ligero de lector de `Estado JSON` en capas bajas (`L0..L3`)** fusionado en W4 | ✅ Implementado (`atomic_vocab.py`, mask de gradiente en filas nuevas) | **`0.00 ms`** extra en runtime tras `merge_and_unload()`; todas las ramas futuras heredan mejor verificación contra `Estado` |
 | **3C. SpinQuant (rotación Cayley aprendida)** | 🔮 Futuro | Reducción adicional de outliers W4 |
 
 ### Etapa 4 — Router 100 % Modular (`CODIRT03`, `train_mlp_router_tree.py`, `toolpack.hpp`, `codi_server`)
@@ -61,7 +61,7 @@
 | **Simetría BPE en `<function=`** + `minority_floor = 1.0` + `Entropy-Focus` (`cap = 0`) | ✅ Validado (Bloque 1: `fp_abs 20 → 2`, `FnName +17.9`!) | Corrige asimetría `20×` en `=` vs `=x` |
 | **5A. Limpieza de flags descartados + exposición limpia en `CODI Studio`** (con tooltips `?`) | ✅ Implementado (`-457` líneas netas!) | Código y UI prolijos con 100 % cobertura de tooltips `?` |
 | **5B. Paralelismo Multi-GPU (`--devices 0,1`)** en `train-tree` | ✅ Implementado (`codi_train.py` + Studio) | `2×` velocidad en máquinas multi-GPU |
-| **5C. `Readout Residual Adapter` por `.toolpack` antes de `lm_head` (`320 KB`, `0.01 ms`)** | 📋 Bloque 4 | Afina logits de tool calling sin distorsionar GDN/KV; 100 % hot-plug |
+| **5C. `Readout Residual Adapter` por `.toolpack` antes de `lm_head` (`320 KB`, `0.01 ms`)** | ✅ Implementado (C++/CUDA/CPU + `train_toolpack.py`, `cos=1.000000`) | `LoraTargetId::READOUT_HEAD = 12` con rotación Hadamard FP64 exacta (`rel_err=2.77e-4`), `ASVD_commit`, `x_res_diff=0.0`, 100 % retrocompatible |
 
 ### Etapa 6 — Motor de Inferencia y Decode (`codi_runtime`, C++/CUDA, `codi_server`)
 | Ítem | Estado | Qué resuelve / Impacto |
@@ -92,5 +92,4 @@ Probados con ablación controlada y descartados definitivamente:
 1. **✅ BLOQUE 1 — Cerrar la receta de entrenamiento:** completado (`fp_abs 20 → 2`, `FnName +17.9` tras simetría BPE).
 2. **✅ BLOQUE 2 — Integrar todo lo ya probado en `codi-engine` + Studio + limpiar basura:** completado (`3905796`: `NoOOV` nativo, `Anytime Banach CODIRT03`, `ASVD_commit >= 0.98`, `Logit-KL`, `Permutación Estado`, Multi-GPU `--devices`, `-457` líneas de código muerto, Studio v2 con 100 % tooltips `?`).
 3. **✅ BLOQUE 3 — Fábrica de Corpus v2 + `CDNV v2` + Benchmark Real a `3.5` Épocas:** completado (`gen_corpus v2` + `CDNV v2` con `LOO-CODIRT03=99.83%`, `rho_codi=0.599`, Gram `D_eff=0.165s`; benchmark `3.5` épocas alcanzó récord **`67.4%` raw / `66.3%` a `14.25 MB` `-51.6%`**, Rama B **`84.9%` a `15.2 MB` `Δ=0.0`, `+2.0` Param F1**, Rama A **`+4.8` pts por `NoOOV` nativo**).
-4. **🚧 BLOQUE 4 — Ola 3 Avanzada (Base v2 + Readout + Mini-Modelo):**
-   Tags atómicos XML+JSON + lector `L0..L3` al re-destilar el `.bacodi` base, `Readout Adapter 320 KB` por `.toolpack`, y Mini-Modelo acoplado (primero Mini-Encoder para corpus/Studio `< 1 s`, luego opcional Mini-Front/EAGLE en runtime).
+4. **✅ BLOQUE 4 — Ola 3 Avanzada (Base v2 + Readout + Mini-Modelo):** completado en código y tests (`atomic_vocab.py` `-32.1%` decode / `-16.1%` prefill / `100%` simetría BPE + `L0..L3`; `mini_encoder.py` `30.6 MiB`, `27,038 prompts/s`, `val_cos=0.9802`; `READOUT_HEAD = 12` en C++/CUDA/CPU/PyTorch con paridad `cos=1.000000`, `rel_err=2.77e-4` y `384 KB`). Quedan para futuro opcional solo los extras de runtime (SpinQuant, Mini-Front `3 ms`, Mini-Draft EAGLE).
