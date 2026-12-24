@@ -69,6 +69,20 @@ def _normalize_unit(Z: np.ndarray) -> np.ndarray:
     return (Z / norms * math.sqrt(D)).astype(np.float32)
 
 
+def _fuse_k0_k4(Z_k0: np.ndarray, Z_k4: np.ndarray, k0_weight: float = 0.35) -> np.ndarray:
+    """Fuse k=0 and k=4 latents in the same D-dimensional hypersphere (100% class-independent).
+
+    Returns L2-normalized `(1 - w) * unit(Z_k4) + w * unit(Z_k0)` with shape `[N, D]`.
+    """
+    if Z_k0.shape != Z_k4.shape:
+        raise ValueError(f"Z_k0 shape {Z_k0.shape} != Z_k4 shape {Z_k4.shape}")
+    w = float(np.clip(k0_weight, 0.0, 1.0))
+    u0 = Z_k0.astype(np.float32) / (np.linalg.norm(Z_k0, axis=1, keepdims=True).astype(np.float32) + 1e-8)
+    u4 = Z_k4.astype(np.float32) / (np.linalg.norm(Z_k4, axis=1, keepdims=True).astype(np.float32) + 1e-8)
+    fused = (1.0 - w) * u4 + w * u0
+    return (fused / (np.linalg.norm(fused, axis=1, keepdims=True) + 1e-8)).astype(np.float32)
+
+
 def _compute_fisher_lda_preconditioner(X: np.ndarray, y: np.ndarray, reg: float = 0.50) -> np.ndarray:
     """Compute regularized intra-class whitening matrix P_LDA [D, D] absorbed offline into W1 (0.00 ms runtime)."""
     D = X.shape[1]
@@ -568,6 +582,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--flat-leaves", action=argparse.BooleanOptionalAction, default=None, help="Emit single flat-leaf root.codirouter (default: auto-True for mproto when <= 64 leaves, False for hierarchical).")
     ap.add_argument("--route-layer", type=int, default=31, help="Residual layer index to extract/route on (31 = final post-CODI; 15 = mid-network layer 15/16).")
     ap.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block before extracting router latents (Upgrade #6).")
+    ap.add_argument("--fuse-k0-k4", action=argparse.BooleanOptionalAction, default=False, help="Fuse k=0 and k=4 latents via L2-normalized (1-w)*unit(z_4) + w*unit(z_0) in same dim D.")
+    ap.add_argument("--k0-weight", type=float, default=0.35, help="Fusion weight for unit(z_0) when --fuse-k0-k4 is enabled (default: 0.35).")
+    ap.add_argument("--dual-anytime", action=argparse.BooleanOptionalAction, default=False, help="Also train & export a companion k=0 CODIRT03 table (<stem>_k0.codirouter) for dual anytime 0->4 halting.")
     ap.add_argument("--latents-cache", default="", help="Optional .npz cache path to save/load extracted W4 latents.")
     args = ap.parse_args(argv)
 
@@ -614,11 +631,22 @@ def main(argv: list[str] | None = None) -> int:
     export_route_layer = req_layer if (0 < req_layer < num_layers - 1) else 0
     D = int(mf.get("hidden_size", 2560))
     labels = [b for _, b in rows]
+    Z_k0: Optional[np.ndarray] = None
+    need_k0 = bool(args.fuse_k0_k4) or bool(args.dual_anytime)
     cache_p = Path(args.latents_cache) if args.latents_cache else None
     if cache_p and cache_p.is_file():
         npz = np.load(cache_p, allow_pickle=True)
-        Z = npz["Z"].astype(np.float32)
-        labels = [str(x) for x in npz["labels"]]
+        if "Z_tr" in npz:
+            Z_sweep = npz["Z_tr"]
+            Z_k0 = Z_sweep[0].astype(np.float32)
+            Z = Z_sweep[-1].astype(np.float32)
+            lbl_key = "y_tr" if "y_tr" in npz else "labels"
+            labels = [str(x) for x in npz[lbl_key]]
+        else:
+            Z = npz["Z"].astype(np.float32)
+            if "Z_k0" in npz:
+                Z_k0 = npz["Z_k0"].astype(np.float32)
+            labels = [str(x) for x in npz["labels"]]
         D = int(Z.shape[1])
         print(f'@@TP hecho={len(labels)} total={len(labels)} unidad=prompts detalle="latentes cargados de cache"', flush=True)
     else:
@@ -634,11 +662,15 @@ def main(argv: list[str] | None = None) -> int:
         K = max(1, rt.info.codi_k)
         use_mid_layer = (0 < req_layer < num_layers - 1) and hasattr(rt, "copy_slot_x_res_layer")
         Z = np.empty((len(rows), D), dtype=np.float32)
+        if need_k0:
+            Z_k0 = np.empty((len(rows), D), dtype=np.float32)
         try:
             for i, (p, _) in enumerate(rows):
                 ids = rt.tokenizer.encode(p, add_special_tokens=False)
                 rt.reset_slot(0, restore_prefix=False)
                 rt.prefill_slot(0, ids)
+                if Z_k0 is not None:
+                    Z_k0[i] = rt.copy_slot_x_res_layer(0, req_layer) if use_mid_layer else rt.copy_slot_x_res(0)
                 rt.step_codi_batch([0], num_steps=K)
                 Z[i] = rt.copy_slot_x_res_layer(0, req_layer) if use_mid_layer else rt.copy_slot_x_res(0)
                 if (i + 1) % 25 == 0 or (i + 1) == len(rows):
@@ -647,9 +679,20 @@ def main(argv: list[str] | None = None) -> int:
             rt.close()
         if cache_p:
             cache_p.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(cache_p, Z=Z, labels=np.array(labels))
+            if Z_k0 is not None:
+                np.savez(cache_p, Z=Z, Z_k0=Z_k0, labels=np.array(labels))
+            else:
+                np.savez(cache_p, Z=Z, labels=np.array(labels))
 
-    X = _normalize_unit(Z)
+    if args.fuse_k0_k4:
+        if Z_k0 is None:
+            raise RuntimeError("--fuse-k0-k4 requires k=0 latents (Z_k0 or Z_tr[0] in cache)")
+        Z_main = _fuse_k0_k4(Z_k0, Z, k0_weight=float(args.k0_weight))
+    else:
+        Z_main = Z
+
+    X = _normalize_unit(Z_main)
+    X_k0 = _normalize_unit(Z_k0) if Z_k0 is not None else None
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Remove stale routers before writing fresh tree
@@ -717,7 +760,27 @@ def main(argv: list[str] | None = None) -> int:
                 route_layer=export_route_layer,
             )
             sz_kb = (out_dir / fname).stat().st_size / 1024.0
-            print(f"[router-tree] {fname} (CODIRT03 MProto INT8 {sz_kb:.1f} KB, K={len(protos_m)}, tau={tau_m:.1f}, layer={req_layer}, flat={use_flat_leaves}, classes={len(classes)}) val_acc={acc*100:.2f}%", flush=True)
+            fuse_tag = f", fuse_k0={float(args.k0_weight):.2f}" if args.fuse_k0_k4 else ""
+            print(f"[router-tree] {fname} (CODIRT03 MProto INT8 {sz_kb:.1f} KB, K={len(protos_m)}, tau={tau_m:.1f}, layer={req_layer}, flat={use_flat_leaves}{fuse_tag}, classes={len(classes)}) val_acc={acc*100:.2f}%", flush=True)
+            if args.dual_anytime and X_k0 is not None:
+                k0_fname = f"{Path(fname).stem}_k0.codirouter"
+                protos_k0, cids_k0, tau_k0, acc_k0 = _train_mproto(
+                    X_k0[sub_X_idx], yi, classes, protos_per_class=int(args.mproto_k), tau=float(args.mproto_tau)
+                )
+                write_codirouter_mproto(
+                    out_dir / k0_fname,
+                    classes=classes,
+                    prototypes=protos_k0,
+                    proto_class_ids=cids_k0,
+                    tau=tau_k0,
+                    parent_branch=parent,
+                    temperature=1.0,
+                    already_rotated=True,
+                    sign_seed=sign_seed,
+                    route_layer=export_route_layer,
+                )
+                sz_k0_kb = (out_dir / k0_fname).stat().st_size / 1024.0
+                print(f"[router-tree] {k0_fname} (CODIRT03 k=0 Companion INT8 {sz_k0_kb:.1f} KB, K={len(protos_k0)}, tau={tau_k0:.1f}, layer={req_layer}, classes={len(classes)}) val_acc={acc_k0*100:.2f}%", flush=True)
         elif args.router_type == "gbdt":
             proj_m, trees_n, bias_v, acc = _train_gbdt(
                 Xi, yi, classes, num_trees=int(args.gbdt_trees), device=args.device

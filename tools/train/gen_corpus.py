@@ -1896,6 +1896,9 @@ def generate_corpus(
     model_hidden_size: Optional[int] = None,
     bacodi_path: Optional[str | Path] = None,
     grounding_missing_ratio: float = 0.15,
+    mini_encoder_path: Optional[str | Path] = None,
+    online_dedup_cos: float = 0.97,
+    tokenizer_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Generate a balanced, deduplicated JSONL corpus for any `tools_schema.json`.
 
@@ -2015,6 +2018,25 @@ def generate_corpus(
                     r["language"] = lcode
                 dest.extend(grp)
 
+    mini_encoder_stats: Optional[dict[str, Any]] = None
+    if mini_encoder_path:
+        from tools.train.mini_encoder import MiniEncoder, filter_online_corpus_examples
+
+        mini_enc = MiniEncoder.load(mini_encoder_path, tokenizer_id=tokenizer_id)
+        tool_rows, raw_me_stats = filter_online_corpus_examples(
+            mini_enc,
+            tool_rows,
+            dedup_cos_threshold=float(online_dedup_cos),
+        )
+        mini_encoder_stats = {
+            "checkpoint": str(Path(mini_encoder_path).expanduser()),
+            "total_candidates": int(raw_me_stats["total_candidates"]),
+            "kept": int(raw_me_stats["kept"]),
+            "rejected_dedup": int(raw_me_stats["rejected_dedup"]),
+            "rejected_collision": int(raw_me_stats["rejected_collision"]),
+            "dedup_cos_threshold": float(raw_me_stats["dedup_cos_threshold"]),
+        }
+
     combined = tool_rows + missing_rows + escalate_rows + prose_rows
 
     # Stage 6: Deduplicate with n-gram Jaccard, then synthesize contrastive state-grounding pairs (1B)
@@ -2098,7 +2120,7 @@ def generate_corpus(
         cat = str(r.get("category") or "other")
         by_category[cat] = by_category.get(cat, 0) + 1
 
-    return {
+    summary: dict[str, Any] = {
         "output": str(out_p),
         "eval_output": str(Path(eval_output_path).expanduser()) if eval_output_path else None,
         "language": language,
@@ -2111,6 +2133,9 @@ def generate_corpus(
         "dedup": dedup_stats,
         "capacity_audit": capacity_audit,
     }
+    if mini_encoder_stats is not None:
+        summary["mini_encoder_filter"] = mini_encoder_stats
+    return summary
 
 
 class _ExplicitIntAction(argparse.Action):
@@ -2193,6 +2218,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fraction of valid tool rows cloned as entity-missing-from-state contrastive pairs (default: 0.15, 0.0=disabled).",
     )
     ap.add_argument(
+        "--mini-encoder",
+        default=None,
+        help="Optional MiniEncoder .pt checkpoint for online latent near-duplicate filtering of generated tool rows.",
+    )
+    ap.add_argument(
+        "--online-dedup-cos",
+        type=float,
+        default=0.97,
+        help="Cosine similarity threshold for --mini-encoder online near-duplicate filtering (default: 0.97).",
+    )
+    ap.add_argument(
         "--audit-cdnv-bacodi",
         default=None,
         help="Optional frozen base .bacodi: after generating the corpus, immediately run directional CDNV using codi-engine on the exact target model.",
@@ -2241,6 +2277,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model_hidden_size=eff_hidden_size,
         bacodi_path=args.bacodi,
         grounding_missing_ratio=args.grounding_missing_ratio,
+        mini_encoder_path=args.mini_encoder,
+        online_dedup_cos=args.online_dedup_cos,
     )
     if args.audit_cdnv_bacodi:
         from .corpus_tools import format_cdnv_report, run_cdnv_diagnostic

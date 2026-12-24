@@ -871,22 +871,57 @@ def compute_directional_cdnv(
 
     eligible = [c for c in all_classes if len(idx_by_class[c]) >= 2]
 
-    # Dual CDNV: compute intra-class whitened projection (CDNV_clean) to separate
-    # prompt/state noise from true semantic branch collisions (offline, <0.1s).
+    # Dual CDNV: compute intra-class whitened projection (CDNV_clean) via exact Gram
+    # eigendecomposition (replaces O(N*D^2) SVD with fast BLAS sgemm + symmetric eigh).
     clean_class_mats: dict[str, np.ndarray] = {}
     clean_centroids: dict[str, np.ndarray] = {}
     if len(eligible) >= 2:
         centered_parts = [class_mats[c] - centroids[c] for c in eligible]
         x_centered = np.concatenate(centered_parts, axis=0)  # [N_elig, D]
-        n_elig = max(1, x_centered.shape[0])
+        n_elig, d_elig = x_centered.shape
+        n_elig_f = float(max(1, n_elig))
         try:
-            _, s_vals, vt = np.linalg.svd(x_centered, full_matrices=False)
-            eig_vals = (s_vals * s_vals) / float(n_elig)
-            lam = max(1e-6, 0.15 * float(np.mean(eig_vals)))
-            # Shrinkage whitening: dampens high intra-class variance directions while preserving unit gain elsewhere
-            scales = np.sqrt(lam / (eig_vals + lam)) - 1.0  # [R]
-            proj = (x_unit @ vt.T) * scales  # [N, R]
-            x_clean = x_unit + proj @ vt
+            def _sym_eigh(g_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                # For large Gram matrices (e.g. 2560x2560), torch.linalg.eigh (MKL/LAPACK)
+                # is ~60x faster than OpenBLAS numpy.linalg.eigh (0.3s vs 18s) with zero GPU RAM.
+                if g_mat.shape[0] > 256:
+                    try:
+                        import torch
+
+                        ev_t, vec_t = torch.linalg.eigh(torch.from_numpy(np.ascontiguousarray(g_mat)))
+                        return ev_t.numpy(), vec_t.numpy()
+                    except Exception:
+                        pass
+                return np.linalg.eigh(g_mat)
+
+            c_f32 = np.ascontiguousarray(x_centered, dtype=np.float32)
+            if d_elig <= n_elig:
+                gram = (c_f32.T @ c_f32) / np.float32(n_elig_f)  # [D, D] symmetric PSD
+                eig_vals, eig_vecs = _sym_eigh(gram)
+                pos_mask = eig_vals > 1e-9
+                eig_vals_pos = eig_vals[pos_mask].astype(np.float64, copy=False)
+                vt = eig_vecs[:, pos_mask].T  # [R, D] float32
+            else:
+                gram = (c_f32 @ c_f32.T) / np.float32(n_elig_f)  # [N_elig, N_elig] symmetric PSD
+                eig_vals, u_vecs = _sym_eigh(gram)
+                pos_mask = eig_vals > 1e-9
+                eig_vals_pos = eig_vals[pos_mask].astype(np.float64, copy=False)
+                if eig_vals_pos.size > 0:
+                    denom = np.sqrt(n_elig_f * eig_vals_pos).astype(np.float32)[:, None]
+                    vt = (u_vecs[:, pos_mask].T @ c_f32) / denom  # [R, D] float32
+                else:
+                    vt = np.empty((0, d_elig), dtype=np.float32)
+
+            if eig_vals_pos.size > 0:
+                lam = max(1e-6, 0.15 * float(np.mean(eig_vals_pos)))
+                # Shrinkage whitening: dampens high intra-class variance directions while preserving unit gain elsewhere
+                scales = (np.sqrt(lam / (eig_vals_pos + lam)) - 1.0).astype(np.float32)  # [R]
+                x_unit_f32 = np.ascontiguousarray(x_unit, dtype=np.float32)
+                proj = (x_unit_f32 @ vt.T) * scales  # [N, R]
+                x_clean = (x_unit_f32 + proj @ vt).astype(np.float64)
+            else:
+                x_clean = x_unit
+
             c_norms = np.linalg.norm(x_clean, axis=1, keepdims=True)
             x_clean_unit = x_clean / np.maximum(c_norms, 1e-12) * math.sqrt(float(dim))
             for c in eligible:
@@ -901,8 +936,8 @@ def compute_directional_cdnv(
         d2 = float(np.dot(diff_v, diff_v))
         if d2 > 1e-12:
             u_v = diff_v / math.sqrt(d2)
-            pa = (xa_m - mu_a_v) @ u_v
-            pb = (xb_m - mu_b_v) @ u_v
+            pa = (xa_m @ u_v) - float(np.dot(mu_a_v, u_v))
+            pb = (xb_m @ u_v) - float(np.dot(mu_b_v, u_v))
             va = float(np.mean(pa * pa))
             vb = float(np.mean(pb * pb))
         else:
@@ -1399,8 +1434,9 @@ def run_cdnv_diagnostic(
     out_json: Optional[str | Path] = None,
     save_latents: Optional[str | Path] = None,
     only_branches: Optional[Sequence[str]] = None,
+    mini_encoder_path: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """Run directional CDNV v2 from pre-extracted `.npz` latents (CPU, < 1 s) or live `z_{K-1}` via codi-engine/PyTorch."""
+    """Run directional CDNV v2 from pre-extracted `.npz` latents (CPU, < 1 s), MiniEncoder, or live `z_{K-1}` via codi-engine/PyTorch."""
     x_k0_arr: Optional[np.ndarray] = None
     sub_labels_arr: Optional[list[str]] = None
 
@@ -1424,11 +1460,12 @@ def run_cdnv_diagnostic(
         _tp(f'hecho=1 total=1 unidad=archivos detalle="Loaded X={x_arr.shape}"')
         _tp(f'resultado="ok cargar_latentes: {x_arr.shape[0]} vectors, dim={x_arr.shape[1]}"')
     else:
-        if not bacodi_path or not data_path:
-            raise ValueError("Specify either --latents <file.npz> OR (--bacodi and --data)")
+        if not data_path or (not bacodi_path and not mini_encoder_path):
+            raise ValueError("Specify either --latents <file.npz> OR (--data with --bacodi or --mini-encoder)")
         model_id = base_model or "Qwen/Qwen3.5-4B"
+        backend_label = "mini_encoder" if mini_encoder_path else engine_backend
         _tp("pasos=extraer_latentes,calcular_cdnv")
-        _tp(f'fase=extraer_latentes detalle="Extracting z_{{K-1}} ({engine_backend}) from {Path(data_path).name}"')
+        _tp(f'fase=extraer_latentes detalle="Extracting z_{{K-1}} ({backend_label}) from {Path(data_path).name}"')
 
         from transformers import AutoTokenizer
         raw_rows = _read_jsonl(data_path)
@@ -1494,7 +1531,29 @@ def run_cdnv_diagnostic(
 
         if prompts:
             x_k0_new: Optional[np.ndarray] = None
-            if engine_backend == "pytorch":
+            if mini_encoder_path:
+                import torch
+                from .mini_encoder import MiniEncoder
+
+                mini_dev = device if (not str(device).startswith("cuda") or torch.cuda.is_available()) else "cpu"
+                mini_enc = MiniEncoder.load(
+                    mini_encoder_path,
+                    tokenizer_id=model_id,
+                    device=mini_dev,
+                    tokenizer=tokenizer,
+                )
+                n_prompts = len(prompts)
+                _tp(f'hecho=0 total={max(1, n_prompts)} unidad=ejemplos detalle="cdnv[mini_encoder] 0/{n_prompts}"')
+                batch_sz = 128
+                chunks: list[np.ndarray] = []
+                for start in range(0, n_prompts, batch_sz):
+                    batch = prompts[start : start + batch_sz]
+                    chunks.append(mini_enc.encode_prompts(batch, batch_size=batch_sz))
+                    done = min(n_prompts, start + len(batch))
+                    _tp(f'hecho={done} total={max(1, n_prompts)} unidad=ejemplos detalle="cdnv[mini_encoder] {done}/{n_prompts}"')
+                x_new = np.concatenate(chunks, axis=0) if chunks else np.empty((0, mini_enc.config.hidden_size), dtype=np.float32)
+                codi_k = int(codi_k_override) if codi_k_override is not None else 0
+            elif engine_backend == "pytorch":
                 import torch
                 from transformers import AutoModelForCausalLM
                 from codi_dev.format_io import BacodiFile
@@ -1562,7 +1621,7 @@ def run_cdnv_diagnostic(
                 save_kwargs["X_k0"] = x_k0_arr.astype(np.float32)
             np.savez_compressed(sp, **save_kwargs)
 
-        _tp(f'resultado="ok extraer_latentes: {len(x_arr)} vectors (codi_k={codi_k}, backend={engine_backend})"')
+        _tp(f'resultado="ok extraer_latentes: {len(x_arr)} vectors (codi_k={codi_k}, backend={backend_label})"')
 
     _tp('fase=calcular_cdnv detalle="Computing pairwise directional CDNV v2"')
     report = compute_directional_cdnv(

@@ -7,6 +7,7 @@ import math
 import os
 import platform
 import re
+import struct
 import threading
 import time
 from collections import Counter, defaultdict
@@ -119,6 +120,139 @@ class RouterConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class Codirt03Table:
+    """Pure-NumPy representation of a CODIRT03 Multi-Prototype Spherical K-Means INT8 router."""
+
+    classes: list[str]
+    parent: str
+    hidden_size: int
+    prototypes_scaled: Any  # np.ndarray float32 [K, D] (unit-scaled by tau)
+    proto_class_ids: Any    # np.ndarray int32 [K]
+    proto_bias: Any         # np.ndarray float32 [K]
+    class_bias: Any         # np.ndarray float32 [C]
+    temperature: float = 1.0
+    route_layer: int = 0
+    tau: float = 20.0
+    sign_seed: int = 0
+
+
+def _load_codirt03_table(path: str | Path) -> Codirt03Table:
+    """Parse a binary CODIRT03 (.codirouter) file into a pure-NumPy `Codirt03Table`."""
+    import numpy as np  # type: ignore
+
+    raw = Path(path).read_bytes()
+    if len(raw) < 64:
+        raise ValueError(f"Truncated CODIRT03 router file (< 64 B): {path}")
+
+    (
+        magic,
+        version,
+        d_dim,
+        k_protos_u32,
+        c_dim,
+        _is_rot,
+        sign_seed,
+        temperature,
+        meta_len,
+        route_layer,
+        _res_u16,
+        k_protos_u16,
+        _res_pad,
+    ) = struct.unpack("<8sIIIIIQfIIHH12s", raw[:64])
+
+    if magic != b"CODIRT03":
+        raise ValueError(f"Expected CODIRT03 magic, got {magic!r} in {path}")
+    if version != 1:
+        raise ValueError(f"Unsupported CODIRT03 version {version} in {path}")
+
+    k_protos = int(k_protos_u16) if int(k_protos_u16) > 0 else int(k_protos_u32)
+    if k_protos <= 0 or d_dim <= 0 or c_dim <= 0:
+        raise ValueError(f"Invalid CODIRT03 dimensions D={d_dim}, K={k_protos}, C={c_dim}")
+
+    pos = 64
+    meta_end = pos + int(meta_len)
+    if meta_end > len(raw):
+        raise ValueError(f"Truncated CODIRT03 metadata in {path}")
+    meta = json.loads(raw[pos:meta_end].decode("utf-8"))
+    pos = meta_end
+
+    n_pq = k_protos * int(d_dim)
+    n_sc = k_protos * 4
+    n_cid = k_protos * 2
+    n_pb = k_protos * 4
+    n_cb = int(c_dim) * 4
+    need = pos + n_pq + n_sc + n_cid + n_pb + n_cb
+    if len(raw) < need:
+        raise ValueError(f"Truncated CODIRT03 payload: got {len(raw)} B, need {need} B")
+
+    proto_q = np.frombuffer(raw, dtype=np.int8, count=n_pq, offset=pos).reshape(k_protos, int(d_dim))
+    pos += n_pq
+    eff_scales = np.frombuffer(raw, dtype="<f4", count=k_protos, offset=pos).copy()
+    pos += n_sc
+    cls_ids = np.frombuffer(raw, dtype="<u2", count=k_protos, offset=pos).astype(np.int32)
+    pos += n_cid
+    proto_bias = np.frombuffer(raw, dtype="<f4", count=k_protos, offset=pos).copy()
+    pos += n_pb
+    class_bias = np.frombuffer(raw, dtype="<f4", count=int(c_dim), offset=pos).copy()
+
+    # In CODIRT03, eff_scales = raw_scales * (tau / sqrt(D)) so dot(x_rms, proto_q) * eff_scales == tau * cos(x, p_q).
+    # Pre-multiply by sqrt(D) so dot(unit(x), prototypes_scaled.T) == tau * cos(x, p_q) directly.
+    prototypes_scaled = (
+        proto_q.astype(np.float32) * (eff_scales * math.sqrt(float(d_dim)))[:, None]
+    ).astype(np.float32)
+
+    classes = [str(c) for c in meta.get("classes", [])]
+    if len(classes) != int(c_dim):
+        raise ValueError(f"CODIRT03 classes length {len(classes)} != header C={c_dim}")
+
+    return Codirt03Table(
+        classes=classes,
+        parent=str(meta.get("parent", "")),
+        hidden_size=int(d_dim),
+        prototypes_scaled=prototypes_scaled,
+        proto_class_ids=cls_ids,
+        proto_bias=proto_bias,
+        class_bias=class_bias,
+        temperature=float(temperature) if float(temperature) > 0.0 else 1.0,
+        route_layer=int(route_layer),
+        tau=float(meta.get("tau", 20.0)),
+        sign_seed=int(sign_seed),
+    )
+
+
+def _score_codirt03_table(table: Codirt03Table, x: Any) -> Any:
+    """Compute CODIRT03 LogSumExp(tau * cos) softmax probabilities for 1D `[D]` or 2D `[N, D]` input."""
+    import numpy as np  # type: ignore
+
+    arr = np.asarray(x, dtype=np.float32)
+    is_1d = arr.ndim == 1
+    if is_1d:
+        arr = arr[None, :]
+    if arr.shape[1] != table.hidden_size:
+        raise ValueError(f"Input dim {arr.shape[1]} != CODIRT03 hidden_size {table.hidden_size}")
+
+    norms = np.linalg.norm(arr, axis=1, keepdims=True) + 1e-8
+    u = arr / norms
+    p_scores = u @ table.prototypes_scaled.T + table.proto_bias[None, :]
+
+    c_dim = len(table.classes)
+    logits = np.full((arr.shape[0], c_dim), -1e9, dtype=np.float32)
+    inv_temp = 1.0 / max(float(table.temperature), 1e-6)
+    for c in range(c_dim):
+        mask = table.proto_class_ids == c
+        if np.any(mask):
+            sub = p_scores[:, mask]
+            mx = np.max(sub, axis=1)
+            lse = mx + np.log(np.sum(np.exp(sub - mx[:, None]), axis=1))
+            logits[:, c] = (lse + table.class_bias[c]) * inv_temp
+
+    mx_l = np.max(logits, axis=1, keepdims=True)
+    ex = np.exp(logits - mx_l)
+    probs = (ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-8)).astype(np.float32)
+    return probs[0] if is_1d else probs
 
 
 class ToolSpecTrie:
@@ -509,6 +643,7 @@ class CodiRuntime:
         self._pack_tries: dict[int, ToolSpecTrie] = {}
         self._merged_trie_cache: dict[tuple[tuple[int, int], ...], ToolSpecTrie] = {}
         self._pack_names: dict[int, str] = {}
+        self._k0_router: Codirt03Table | None = None
 
         # Telemetry callbacks (zero-overhead when empty)
         self._cb_lock = threading.Lock()
@@ -1640,6 +1775,74 @@ class CodiRuntime:
         if rc != 0:
             raise RuntimeError(f"codi_engine_load_router falló: {err.value.decode('utf-8', errors='replace')}")
 
+    def load_anytime_k0_router(self, router_path: str | Path | None) -> None:
+        """Load (or clear if None/'') a companion k=0 CODIRT03 table for zero-loss dual anytime halting."""
+        if not router_path:
+            self._k0_router = None
+            return
+        self._k0_router = _load_codirt03_table(router_path)
+
+    def _route_with_codirt03_table(
+        self,
+        table: Codirt03Table,
+        x_vec: Any,
+        max_k: int | None = None,
+    ) -> RouteDecision:
+        """Score a latent vector against a pure-NumPy CODIRT03 table and map to loaded toolpacks."""
+        probs = _score_codirt03_table(table, x_vec)
+        rcfg = self.get_router_config()
+        k_lim = max(1, min(CODI_MAX_ACTIVE_PACKS_PER_SLOT, int(max_k if max_k is not None else rcfg.max_active_packs)))
+
+        prose_idx = table.classes.index("prose") if "prose" in table.classes else -1
+        prose_score = float(probs[prose_idx]) if prose_idx >= 0 else 0.0
+
+        with self._tp_lock:
+            name_to_pid = {name: pid for pid, name in self._pack_names.items()}
+        if not name_to_pid and self.has_toolpacks:
+            for info in self.list_toolpacks():
+                name_to_pid[info.branch_name] = info.pack_id
+
+        candidates: list[tuple[float, int, str]] = []
+        for idx, cls_name in enumerate(table.classes):
+            if cls_name == "prose":
+                continue
+            pid = name_to_pid.get(cls_name)
+            if pid is not None:
+                candidates.append((float(probs[idx]), int(pid), cls_name))
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+
+        if not candidates:
+            return RouteDecision(
+                packs=[],
+                confidence=prose_score if prose_idx >= 0 else 1.0,
+                prose_score=prose_score if prose_idx >= 0 else 1.0,
+            )
+
+        top1_p, top1_pid, top1_name = candidates[0]
+        if not rcfg.disable_prose and (prose_score >= top1_p or top1_p < rcfg.prose_threshold):
+            return RouteDecision(packs=[], confidence=prose_score, prose_score=prose_score)
+
+        if k_lim >= 2 and len(candidates) >= 2:
+            top2_p, top2_pid, top2_name = candidates[1]
+            if top2_p >= rcfg.multi_branch_tau and top2_p >= rcfg.multi_branch_ratio * top1_p:
+                denom = max(top1_p + top2_p, 1e-8)
+                w1 = (top1_p / denom) * rcfg.merge_gain
+                w2 = (top2_p / denom) * rcfg.merge_gain
+                return RouteDecision(
+                    packs=[
+                        RoutedPack(pack_id=top1_pid, name=top1_name, weight=round(float(w1), 4)),
+                        RoutedPack(pack_id=top2_pid, name=top2_name, weight=round(float(w2), 4)),
+                    ],
+                    confidence=top1_p,
+                    prose_score=prose_score,
+                )
+
+        return RouteDecision(
+            packs=[RoutedPack(pack_id=top1_pid, name=top1_name, weight=1.0)],
+            confidence=top1_p,
+            prose_score=prose_score,
+        )
+
     @property
     def router_route_layer(self) -> int:
         return int(getattr(self, "_router_route_layer", 0) or 0)
@@ -1944,7 +2147,13 @@ class CodiRuntime:
                 return float(d.prose_score) >= tau
             return float(d.confidence) >= tau
 
-        dec = self.route_slot(slot_id, max_k=max_k)
+        if self._k0_router is not None and not self.mock:
+            nl = int(getattr(self.info, "num_layers", 32) or 32)
+            rl = int(self._k0_router.route_layer)
+            x0 = self.copy_slot_x_res_layer(slot_id, rl) if (0 < rl < nl - 1) else self.copy_slot_x_res(slot_id)
+            dec = self._route_with_codirt03_table(self._k0_router, x0, max_k=max_k)
+        else:
+            dec = self.route_slot(slot_id, max_k=max_k)
         if _should_halt(dec):
             return dec, 0
 

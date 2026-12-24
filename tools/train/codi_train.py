@@ -10,6 +10,7 @@ Subcommands:
   split-tree    Partition train/eval JSONL corpora by tree_spec.json (0 data leakage).
   cdnv          Audit branch/tool latent collisions via directional CDNV before training.
   cdnv-fix      Suggest and optionally apply fixes (merge / group_parent / rewrite_descriptions) for CDNV collisions.
+  mini-encoder  Distill a compact Model-Coupled Mini-Encoder from a .bacodi base model and target latents.
   train         Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).
   export        Export one or more .bacodi profiles (default: w4_lm8_g32,e8_mlp_w3_gdn).
   mtp           Train an experimental recursive MTP prose head (opt-in).
@@ -356,6 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("--latents", dest="latents_npz", default=None, help="Pre-extracted .npz file containing arrays 'X' and 'y' (CPU, < 1s).")
     p_cd.add_argument("--base", dest="base_model", default=None, help="Base HF model ID or local path (when extracting live z_{K-1}).")
     p_cd.add_argument("--bacodi", dest="bacodi_path", default=None, help="Frozen base .bacodi file (when extracting live z_{K-1}).")
+    p_cd.add_argument("--mini-encoder", dest="mini_encoder_path", default=None, help="Optional Mini-Encoder .pt checkpoint for fast latent extraction (requires --data, no --bacodi needed).")
     p_cd.add_argument("--data", dest="data_path", default=None, help="Labeled JSONL corpus (when extracting live z_{K-1}).")
     p_cd.add_argument("--label-field", default=None, help="JSONL field used as class label: 'branch' or 'tool' (default: branch).")
     p_cd.add_argument("--codi-k", dest="codi_k_override", type=int, default=None, help="Override codi_k from .bacodi manifest.")
@@ -374,6 +376,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("--only-branches", dest="only_branches", default=None, help="Optional comma-separated branch list to incrementally re-extract (reuses cached latents from --save-latents for untouched branches).")
     p_cd.add_argument("--top-k", type=int, default=None, help="Max worst pairs printed in console report (default: 15).")
     p_cd.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON report to stdout.")
+
+    # mini-encoder
+    p_me = sub.add_parser(
+        "mini-encoder",
+        help="Distill a compact Model-Coupled Mini-Encoder from a .bacodi base model and target latents.",
+    )
+    p_me.add_argument("--bacodi", dest="bacodi_path", required=True, help="Path to frozen base .bacodi file.")
+    p_me.add_argument("--base", "--tokenizer", dest="base_model", default="Qwen/Qwen3.5-4B", help="Base HF tokenizer/model ID or local path (default: Qwen/Qwen3.5-4B).")
+    p_me.add_argument("--latents", dest="latents_npz", required=True, help="Path to target latents (.npz with X/Z_tr + texts, or .npy with --data).")
+    p_me.add_argument("--data", dest="data_path", default=None, help="Optional JSONL corpus if --latents lacks 'texts'/'prompts'.")
+    p_me.add_argument("--output", dest="output_path", required=True, help="Output Mini-Encoder checkpoint path (.pt).")
+    p_me.add_argument("--d-mini", type=int, default=256, help="Mini-Encoder hidden dimension (default: 256).")
+    p_me.add_argument("--n-layers", type=int, default=2, help="Number of bidirectional Transformer layers (default: 2).")
+    p_me.add_argument("--epochs", type=int, default=8, help="Distillation epochs (default: 8).")
+    p_me.add_argument("--batch-size", type=int, default=64, help="Training batch size (default: 64).")
+    p_me.add_argument("--lr", type=float, default=1e-3, help="Peak learning rate (default: 1e-3).")
+    p_me.add_argument("--device", default="cuda:0", help="Compute device (default: cuda:0).")
 
     # train
     p_tr = sub.add_parser("train", help="Train a LoRA adapter (standard SFT or real CODI with --codi-steps K).")
@@ -424,6 +443,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pb.add_argument("--pretune-lora-r", type=int, default=None, help="LoRA rank for optional neutral CODI pre-tuning (default: 16).")
     p_pb.add_argument("--pretune-batch-size", type=int, default=None, help="Effective batch size for optional pre-tuning (default: 8).")
     p_pb.add_argument("--pretune-micro-batch", type=int, default=None, help="Micro-batch size for optional pre-tuning (default: 2).")
+    p_pb.add_argument("--atomic-tool-tokens", action=argparse.BooleanOptionalAction, default=None, help="Add universal atomic XML tool-call syntax tokens with FVT initialization (default: False).")
+    p_pb.add_argument("--atomic-json-tokens", action=argparse.BooleanOptionalAction, default=None, help="Include atomic JSON state punctuation tokens when --atomic-tool-tokens is enabled (default: True).")
+    p_pb.add_argument("--train-state-reader-steps", type=int, default=None, help="Opt-in micro-steps to warm up atomic tokens + L0..L{end} state reader with prose KL anchor before merging into base weights (default: 0).")
+    p_pb.add_argument("--state-reader-layer-end", type=int, default=None, help="Last low-layer index (inclusive) for L0..L{end} state-reader warm-up (default: 3).")
     p_pb.add_argument("--use-chat-template", action=argparse.BooleanOptionalAction, default=None, help="Use tokenizer.apply_chat_template for OpenAI messages format.")
     p_pb.add_argument("--seed", type=int, default=None, help="Random seed (default: 7).")
     p_pb.add_argument("--device", default=None, help="CUDA device (e.g. cuda:0).")
@@ -694,6 +717,7 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         "latents_npz": None,
         "base_model": "Qwen/Qwen3.5-4B",
         "bacodi_path": None,
+        "mini_encoder_path": None,
         "data_path": None,
         "label_field": "branch",
         "codi_k_override": None,
@@ -709,15 +733,21 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     }
     cli_overrides = {k: getattr(args, k, None) for k in defaults}
     merged = merge_config_and_cli(cfg_dict, "cdnv", cli_overrides, defaults)
-    if not merged["latents_npz"] and (not merged["bacodi_path"] or not merged["data_path"]):
+    has_latents = bool(merged["latents_npz"])
+    has_live_bacodi = bool(merged["bacodi_path"] and merged["data_path"])
+    has_mini_encoder = bool(merged["mini_encoder_path"] and merged["data_path"])
+    if not has_latents and not has_live_bacodi and not has_mini_encoder:
         raise SystemExit(
-            "cdnv: specify either --latents <file.npz> (CPU, <1s) OR (--bacodi <base.bacodi> --data <corpus.jsonl>)"
+            "cdnv: specify either --latents <file.npz> (CPU, <1s), "
+            "OR (--mini-encoder <enc.pt> --data <corpus.jsonl>), "
+            "OR (--bacodi <base.bacodi> --data <corpus.jsonl>)"
         )
     only_b = [b.strip() for b in str(merged["only_branches"] or "").split(",") if b.strip()] or None
     report = run_cdnv_diagnostic(
         latents_npz=merged["latents_npz"],
         base_model=merged["base_model"],
         bacodi_path=merged["bacodi_path"],
+        mini_encoder_path=merged.get("mini_encoder_path"),
         data_path=merged["data_path"],
         label_field=str(merged["label_field"]),
         codi_k_override=merged["codi_k_override"],
@@ -734,6 +764,63 @@ def _cmd_cdnv(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
     else:
         print(format_cdnv_report(report, top_k=int(merged["top_k"])), flush=True)
+    return 0
+
+
+def _cmd_mini_encoder(args: argparse.Namespace) -> int:
+    import numpy as np
+    from tools.train.mini_encoder import _load_prompts_file, train_mini_encoder
+
+    lat_path = Path(args.latents_npz).expanduser()
+    if not lat_path.is_file():
+        raise SystemExit(f"mini-encoder: latents file not found: {lat_path}")
+
+    prompts: Optional[list[str]] = None
+    if lat_path.suffix.lower() == ".npz":
+        npz = np.load(lat_path, allow_pickle=True)
+        if "X" in npz:
+            target_latents = np.asarray(npz["X"], dtype=np.float32)
+        elif "Z_tr" in npz:
+            target_latents = np.asarray(npz["Z_tr"], dtype=np.float32)
+        else:
+            raise SystemExit(
+                f"mini-encoder: .npz file must contain 'X' or 'Z_tr'; found {list(npz.keys())}"
+            )
+        for tk in ("texts", "prompts"):
+            if tk in npz:
+                prompts = [str(v) for v in npz[tk].tolist()]
+                break
+    else:
+        target_latents = np.asarray(np.load(lat_path), dtype=np.float32)
+
+    if prompts is None:
+        if not args.data_path:
+            raise SystemExit(
+                "mini-encoder: latents file lacks 'texts'/'prompts'; specify --data <corpus.jsonl>"
+            )
+        prompts = _load_prompts_file(Path(args.data_path).expanduser())
+
+    if len(prompts) != int(target_latents.shape[0]):
+        raise SystemExit(
+            f"mini-encoder: prompt count ({len(prompts)}) != latent rows ({target_latents.shape[0]})"
+        )
+
+    _, metrics = train_mini_encoder(
+        prompts,
+        target_latents,
+        bacodi_path=args.bacodi_path,
+        tokenizer_id=str(args.base_model),
+        output_path=args.output_path,
+        d_mini=int(args.d_mini),
+        n_layers=int(args.n_layers),
+        epochs=int(args.epochs),
+        batch_size=int(args.batch_size),
+        lr=float(args.lr),
+        device=str(args.device),
+        emit_tp=True,
+    )
+    summary = {k: v for k, v in metrics.items() if k != "history"}
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 0
 
 
@@ -1566,6 +1653,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "cdnv":
         return _cmd_cdnv(args, cfg_dict)
+
+    if args.command == "mini-encoder":
+        return _cmd_mini_encoder(args)
 
     if args.command == "train":
         tcfg = _build_train_config(args, cfg_dict)
