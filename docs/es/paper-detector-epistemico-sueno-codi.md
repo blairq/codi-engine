@@ -98,19 +98,28 @@ El complemento ortogonal $\mathcal{V}_\perp = \mathrm{span}(U_r)^\perp$ de dimen
 Dada una trayectoria $\gamma_K(x) = (z_0, \dots, z_K)$ y las estadísticas precomputadas $(\mu_{\mathrm{ID}}, U_r, \{p_{c,m}\})$, definimos cinco magnitudes escalares evaluables en $O(rD + CMD)$:
 
 1. **Desplazamiento por paso y Energía de Pensamiento:**
-   $$\delta_t(x) = \|z_{t+1} - z_t\|_2 = \sqrt{2\bigl(1 - \langle z_{t+1}, z_t \rangle\bigr)}, \qquad E_{\mathrm{think}}(x) = \sum_{t=0}^{K-1} \delta_t(x)$$
+
+$$\delta_t(x) = \|z_{t+1} - z_t\|_2 = \sqrt{2\bigl(1 - \langle z_{t+1}, z_t \rangle\bigr)}, \qquad E_{\mathrm{think}}(x) = \sum_{t=0}^{K-1} \delta_t(x)$$
+
 2. **Tasa Local de Contracción de Banach:**
-   $$\rho_t(x) = \frac{\delta_t(x)}{\delta_{t-1}(x) + \varepsilon}, \qquad \bar{\rho}(x) = \max_{1 \le t \le K-1} \rho_t(x)$$
+
+$$\rho_t(x) = \frac{\delta_t(x)}{\delta_{t-1}(x) + \varepsilon}, \qquad \bar{\rho}(x) = \max_{1 \le t \le K-1} \rho_t(x)$$
+
 3. **Curvatura Angular (Indicador de Oscilación / Zigzag):**
-   $$\kappa_t(x) = 1 - \frac{\langle z_{t+1} - z_t,\; z_t - z_{t-1} \rangle}{\delta_t(x)\,\delta_{t-1}(x) + \varepsilon} \in [0, 2]$$
-   Un avance suave hacia un atractor cumple $\kappa_t \approx 0$; un rebote entre dos conos opuestos produce $\kappa_t \to 2$.
-4. **Residuo Ortogonal al Subespacio Efectivo (Energía OOD, estilo ViM/NeCo/HARP):**
-   Sea $v_t = \Pi_{\mathbb{S}}(z_t - \mu_{\mathrm{ID}})$ o directamente $z_t$ centrado:
-   $$r_\perp(z_t) = \bigl\|(I_D - U_r U_r^\top)(z_t - \mu_{\mathrm{ID}})\bigr\|_2 = \sqrt{\|z_t - \mu_{\mathrm{ID}}\|_2^2 - \bigl\|U_r^\top (z_t - \mu_{\mathrm{ID}})\bigr\|_2^2}$$
-   *(Nótese la identidad de Pitágoras: NO se forma nunca la matriz $D \times D$; basta un producto matriz-vector $U_r^\top (z_t - \mu_{\mathrm{ID}}) \in \mathbb{R}^r$, es decir $rD$ multiplicaciones!)*
-5. **Alineación Prototípica Máxima, Margen Inter-Clase y Entropía:**
-   Sean $s_c(z_t) = \max_{1 \le m \le M} \langle z_t, p_{c,m} \rangle$, y $s_{(1)}(z_t) \ge s_{(2)}(z_t)$ los dos mayores valores sobre $c \in \mathcal{C}$:
-   $$s_{\max}(z_t) = s_{(1)}(z_t), \qquad m(z_t) = s_{(1)}(z_t) - s_{(2)}(z_t), \qquad H(z_t) = -\sum_{c=0}^{C-1} P(c \mid z_t) \log P(c \mid z_t)$$
+
+$$\kappa_t(x) = 1 - \frac{\langle z_{t+1} - z_t,\; z_t - z_{t-1} \rangle}{\delta_t(x)\,\delta_{t-1}(x) + \varepsilon} \in [0, 2]$$
+
+Un avance suave hacia un atractor cumple $\kappa_t \approx 0$; un rebote entre dos conos opuestos produce $\kappa_t \to 2$.
+
+4. **Residuo Ortogonal al Subespacio Efectivo (Energía OOD, estilo ViM/NeCo/HARP):** sea $z_t - \mu_{\mathrm{ID}}$ el vector centrado respecto de la media in-distribution:
+
+$$r_\perp(z_t) = \bigl\|(I_D - U_r U_r^\top)(z_t - \mu_{\mathrm{ID}})\bigr\|_2 = \sqrt{\|z_t - \mu_{\mathrm{ID}}\|_2^2 - \bigl\|U_r^\top (z_t - \mu_{\mathrm{ID}})\bigr\|_2^2}$$
+
+*(Por la identidad de Pitágoras nunca se materializa la matriz $D \times D$: basta el producto $U_r^\top (z_t - \mu_{\mathrm{ID}}) \in \mathbb{R}^r$, es decir $rD$ multiplicaciones.)*
+
+5. **Alineación Prototípica Máxima, Margen Inter-Clase y Entropía:** sean $s_c(z_t) = \max_{1 \le m \le M} \langle z_t, p_{c,m} \rangle$ y $s_{(1)}(z_t) \ge s_{(2)}(z_t)$ los dos mayores valores sobre $c \in \mathcal{C}$:
+
+$$s_{\max}(z_t) = s_{(1)}(z_t), \qquad m(z_t) = s_{(1)}(z_t) - s_{(2)}(z_t), \qquad H(z_t) = -\sum_{c=0}^{C-1} P(c \mid z_t) \log P(c \mid z_t)$$
 
 ---
 
@@ -183,7 +192,7 @@ Esto induce una partición exacta de toda consulta entrante $x$ en **4 regímene
 | Régimen | Condición Geométrica sobre $\gamma_K(x)$ | Interpretación Cognitiva | Acción en Tiempo Real | Acción en el Ciclo de Sueño |
 |---|---|---|---|---|
 | **A. Reflejo (*System 1*)** | $H(z_0)$ bajo, $m(z_0) > \tau_m$, $r_\perp(z_0)$ bajo $\Rightarrow$ frena en `k=0` | Dominio conocido, sin ambigüedad | Ejecución instantánea (`0` capas CODI, `0 ms` extra) | Ninguna (ya compilado) |
-| **B. Esfuerzo Resuelto (*System 2 → Aha!*)** | Duda en `k=0` ($k_{\mathrm{halt}} > 0$), pero $\bar{\rho} < 0.75$, $\bar{\kappa} < 0.5$, $H(z_K) \ll H(z_0)$, $r_\perp(z_K)$ bajo | Entró a pensar y **aterrizó estable** en un atractor conocido | Ejecuta cartucho `.toolpack` ganador en `K_exec = 4` | **Candidato a Sueño Nivel 1 (`k=4→k=0`) y Nivel 2 (si verificado `OK`)** |
+| **B. Esfuerzo Resuelto (System 2 → Aha!)** | Duda en `k=0` ($k_{\mathrm{halt}} > 0$), pero $\bar{\rho} < 0.75$, $\bar{\kappa} < 0.5$, $H(z_K) \ll H(z_0)$, $r_\perp(z_K)$ bajo | Entró a pensar y **aterrizó estable** en un atractor conocido | Ejecuta cartucho `.toolpack` ganador en `K_exec = 4` | **Candidato a Sueño Nivel 1 (`k=4→k=0`) y Nivel 2 (si verificado `OK`)** |
 | **C. Ambigüedad Aleatórica** | $r_\perp(z_K)$ bajo, $s_{\max}(z_K)$ moderado/alto, pero $m(z_K) < \tau_m$ o $\bar{\kappa} > 0.8$ (rebote entre 2 conos) | Entiende el dominio, pero falta información o hay choque entre 2 acciones | Pedir aclaración (`ask_clarification`) o multi-branch `top-2` | **Candidato a Sueño Nivel 3C (cirugía contrastiva de frontera CDNV)** |
 | **D. Frontera Epistémica (OOD)** | $S_{\mathrm{epist}}(x) > \tau_E$ ($r_\perp(z_K)$ alto, $s_{\max}(z_K)$ bajo, sin contracción a ningún cono) | **Tema no preentrenado o cartucho ausente** (*"sé que no sé"*) | **NO alucinar:** escalar a teacher/RAG/humano o responder con abstención honesta | **Candidato a Sueño Nivel 3D (clustering esférico → nuevo `.toolpack`)** |
 
@@ -289,11 +298,11 @@ Obsérvese la verificación directa del **Teorema 2** en la Consulta 4:
 ### 6.2 Recorrido Completo de un Bucle de Auto-Mejora Recursiva por Anillos
 
 ```mermaid
-flowchart LR
-    D1["Dia 1: Tema nuevo (Regimen D, r_perp = 7 sigma)"] -->|"Escala a docs/teacher, 0 alucinacion"| C1["Cluster esferico en S^(D-1) (ES + EN)"]
+flowchart TD
+    D1["Dia 1: Tema nuevo (Regimen D, r_perp = +7 sigma)"] -->|"Escala a docs / teacher (0 alucinacion)"| C1["Cluster esferico en S^(D-1) (ES + EN)"]
     C1 -->|"Sueno Nivel 3D (~3 min GPU)"| P1["Nuevo cartucho .toolpack (~14 MB, ASVD 0.98)"]
     P1 -->|"Hot-Swap en CODIRT03 (0 downtime)"| D2["Dia 2: Consultas pasan a Regimen B (k=4, 92%+ acierto)"]
-    D2 -->|"Sueno Nivel 1 (k=4 -> k=0, 0 GPU, 2s)"| D3["Dia 3: Consultas frecuentes pasan a Regimen A (k=0, 15x mas rapido)"]
+    D2 -->|"Sueno Nivel 1 (k=4 -> k=0, 0 GPU, 2 s)"| D3["Dia 3: Consultas frecuentes pasan a Regimen A (k=0, 15x mas rapido)"]
     D3 -->|"Siguiente anillo: consultas compuestas multi-capa"| D4["Nueva Frontera Epistemica detectada"]
 ```
 
