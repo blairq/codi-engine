@@ -1696,7 +1696,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "pretune-k4":
-        from .train_codi_base_router import train_codi_k_base
+        from tools.train.train_codi_base_router import train_codi_k_base
         train_codi_k_base(
             base_model=args.base,
             train_data=args.data,
