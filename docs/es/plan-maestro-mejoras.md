@@ -115,3 +115,13 @@ Línea de investigación derivada directamente de la contracción de Banach $\ma
   - **100% compatible con toda nuestra teoría:** como $R_1 \in O(D)$ sigue siendo estrictamente ortogonal, el **Teorema 1** (invarianza de trayectoria CODI y Detector Epistémico), `CODIRT03`, `.toolpack` y `READOUT_HEAD = 12` se mantienen exactos sin cambiar las matemáticas.
   - **Impacto esperado:** menor error de cuantización $\|\eta_q\|$ (especialmente crítico en `E8P 2-bit` / `W3`), menor piso de ruido en el residuo ortogonal $r_\perp^{\mathrm{raw}}$ del Detector Epistémico, y posible ganancia extra en fidelidad base de prosa + tools.
   - **Trade-off a evaluar en ablación:** `prepare-base` suma ~2–3 min de calibración Cayley-SGD + almacenamiento de $R_1$ (`~12.5 MB` FP16 denso o factorizado en bloques ortogonales en el header `.bacodi`) y costo de rotación de *embeddings*/`lm_head` frente a FWHT $O(D\log D)$ — conviene evaluar si el salto en `W4_g32` y `E8P 2-bit` justifica reemplazar Hadamard fijo por defecto o dejarlo como perfil `--rotation spinquant`.
+
+---
+
+## 🎯 TODO Interno Pendiente — Eliminar Rama Supervisada `escalate` (Reemplazo *Zero-Shot* por Detector Epistémico)
+
+- **Problema de fondo:** Entrenar a mano una rama supervisada de derivación/escalamiento (`escalate`) intenta aproximar con ~50–100 ejemplos sintéticos el **complemento infinito** de los dominios soportados (*problema mal planteado / ill-posed*): cualquier consulta fuera de alcance con fraseo nuevo queda mal cubierta, y además esa rama contamina $U_r^{\mathrm{raw}}$ y $s_{\max}$ al absorber direcciones de OOD dentro del subespacio "conocido".
+- **Propuesta de mejora:** Dejar de entrenar una rama supervisada de derivación y delegar el escalamiento al **Detector Epistémico (Régimen D: $r_\perp^{\mathrm{raw}}$ + $d_M$ + $s_{\max}$ + señal anti-*Prose-Sink* $\mathrm{JS}(p_0 \| p_K)$ / $H_{\mathrm{tok}}$)**:
+  - **Beneficio 1 (Coherencia geométrica):** Todo lo que cae fuera del soporte conocido se deriva automáticamente *zero-shot* sin tener que inventar corpus negativo de "todo lo que el modelo no hace".
+  - **Beneficio 2 (Menos tamaño y menos tiempo de entrenamiento):** Se elimina 1 `.toolpack` entero (`~14 MB`), sus prototipos y su corpus sintético.
+  - **Requisito estricto de validación científica (0 % fuga):** Medir $\mathrm{AUROC}_{\mathrm{epist}}$ sobre una base **100 % libre de fuga** (base congelada pura o `pretune-k4` entrenado *exclusivamente* sobre las ramas reales de dominio + prosa, excluyendo estrictamente tanto `escalate` como cualquier dominio propietario de prueba) y comprobar que el Detector Epistémico atrapa *zero-shot* tanto pedidos complejos fuera de alcance como conocimiento no preentrenado.
