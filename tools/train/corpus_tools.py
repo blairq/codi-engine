@@ -241,10 +241,13 @@ def load_tree_spec(
             parent = ""
             tools = [str(t).strip() for t in spec if str(t).strip()]
             desc = ""
+            mode = "tool"
         elif isinstance(spec, dict):
             parent = str(spec.get("parent") or "").strip()
             tools = [str(t).strip() for t in (spec.get("tools") or []) if str(t).strip()]
             desc = str(spec.get("description") or "").strip()
+            raw_mode = str(spec.get("mode") or "tool").strip().lower()
+            mode = "knowledge" if raw_mode == "knowledge" else "tool"
         else:
             raise ValueError(f"Invalid spec for branch {branch!r}: expected dict or list")
 
@@ -252,6 +255,7 @@ def load_tree_spec(
             "parent": parent,
             "tools": tools,
             "description": desc,
+            "mode": mode,
         }
         for tool_name in tools:
             prev = tool_to_branch.get(tool_name)
@@ -380,10 +384,17 @@ def _clean_and_assign_row(
     if not assigned_branch:
         return None, is_missing_param, leak_key
 
+    if assigned_branch == "prose":
+        out_kind = "prose"
+    elif assigned_branch in branches_meta and branches_meta[assigned_branch].get("mode") == "knowledge":
+        out_kind = "knowledge"
+    else:
+        out_kind = ex.kind
+
     out_row: dict[str, Any] = {
         "prompt": clean_prompt,
         "completion": ex.completion,
-        "kind": "prose" if assigned_branch == "prose" else ex.kind,
+        "kind": out_kind,
         "branch": assigned_branch,
     }
     if resolved_tool:
@@ -676,6 +687,7 @@ def split_corpus_for_tree(
         "branches": {
             b: {
                 "parent": branches_meta[b]["parent"],
+                "mode": branches_meta[b].get("mode", "tool"),
                 "tools": branches_meta[b]["tools"],
                 "file": branch_files[b],
                 "train_count": branch_counts[b],

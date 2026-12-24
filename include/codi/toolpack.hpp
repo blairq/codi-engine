@@ -1265,22 +1265,31 @@ public:
         const size_t start_c = has_prose_class ? 1 : 0;
         float prose_logit = include_prose ? logits[0] : -1e30f;
 
+        // Global softmax over ALL C_ trained classes so unloaded sibling classes never inflate remaining probabilities.
+        float max_l = -1e30f;
+        for (size_t c = 0; c < C_; ++c) {
+            if (c == 0 && has_prose_class && disable_prose) continue;
+            if (logits[c] > max_l) max_l = logits[c];
+        }
+
         struct RawC { std::string name; float logit; };
         std::vector<RawC> cands;
-        float max_l = include_prose ? prose_logit : -1e30f;
         for (size_t c = start_c; c < C_; ++c) {
             const std::string& cname = classes_[c];
             if (std::find(eligible_names.begin(), eligible_names.end(), cname) != eligible_names.end()) {
-                float l = logits[c];
-                if (l > max_l) max_l = l;
-                cands.push_back({cname, l});
+                cands.push_back({cname, logits[c]});
             }
         }
         if (cands.empty()) return false;
 
+        double denom = 0.0;
+        for (size_t c = 0; c < C_; ++c) {
+            if (c == 0 && has_prose_class && disable_prose) continue;
+            denom += std::exp(static_cast<double>(logits[c] - max_l));
+        }
+        if (denom <= 0.0) denom = 1.0;
+
         double exp_prose = include_prose ? std::exp(static_cast<double>(prose_logit - max_l)) : 0.0;
-        double denom = exp_prose;
-        for (const auto& rc : cands) denom += std::exp(static_cast<double>(rc.logit - max_l));
         out_prose_score = include_prose ? static_cast<float>(exp_prose / denom) : 0.0f;
         for (const auto& rc : cands) {
             out_scores.push_back({rc.name, static_cast<float>(std::exp(static_cast<double>(rc.logit - max_l)) / denom)});
@@ -1318,8 +1327,24 @@ public:
         std::vector<float> logits;
         compute_all_logits(x_unit.data(), D, logits);
 
-        // 3. Output logits para prose (clase 0, enmascarada si cfg.disable_prose) y cada rama cargada
+        // 3. Global softmax over ALL C_ trained classes (masking only c==0 when cfg.disable_prose).
+        // Unloaded classes remain in the denominator so hot-unplugged prompts fall back to prose instead of misrouting.
         float prose_logit = cfg.disable_prose ? -1e30f : logits[0];
+        float max_l = -1e30f;
+        for (size_t c = 0; c < C_; ++c) {
+            if (c == 0 && cfg.disable_prose) continue;
+            if (logits[c] > max_l) max_l = logits[c];
+        }
+        double denom = 0.0;
+        for (size_t c = 0; c < C_; ++c) {
+            if (c == 0 && cfg.disable_prose) continue;
+            denom += std::exp(static_cast<double>(logits[c] - max_l));
+        }
+        if (denom <= 0.0) denom = 1.0;
+
+        double exp_prose = cfg.disable_prose ? 0.0 : std::exp(static_cast<double>(prose_logit - max_l));
+        res.prose_score = cfg.disable_prose ? 0.0f : static_cast<float>(exp_prose / denom);
+
         struct Cand {
             size_t pack_idx;
             float  logit;
@@ -1329,30 +1354,19 @@ public:
         };
         std::vector<Cand> cands;
         cands.reserve(packs.size());
-        float max_l = cfg.disable_prose ? -1e30f : prose_logit;
         for (size_t c = 1; c < C_; ++c) {
             // Buscar pack cargado con branch_name == classes_[c]
             for (size_t pi = 0; pi < packs.size(); ++pi) {
                 if (packs[pi].branch_name == classes_[c]) {
                     float l = logits[c];
-                    if (l > max_l) max_l = l;
-                    cands.push_back({pi, l, 0.0f, packs[pi].priority, packs[pi].pack_id});
+                    float p = static_cast<float>(std::exp(static_cast<double>(l - max_l)) / denom);
+                    cands.push_back({pi, l, p, packs[pi].priority, packs[pi].pack_id});
                     break;
                 }
             }
         }
         if (cands.empty()) {
             return res;
-        }
-
-        double exp_prose = cfg.disable_prose ? 0.0 : std::exp(static_cast<double>(prose_logit - max_l));
-        double denom = exp_prose;
-        for (auto& cd : cands) {
-            denom += std::exp(static_cast<double>(cd.logit - max_l));
-        }
-        res.prose_score = cfg.disable_prose ? 0.0f : static_cast<float>(exp_prose / denom);
-        for (auto& cd : cands) {
-            cd.prob = static_cast<float>(std::exp(static_cast<double>(cd.logit - max_l)) / denom);
         }
 
         std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
@@ -1363,8 +1377,8 @@ public:
 
         const auto& top1 = cands[0];
         res.top_confidence = top1.prob;
-        // Corte Prosa: si prose gana o 1 - prose_score < prose_threshold -> 0 packs (omitido si disable_prose)
-        if (!cfg.disable_prose && (res.prose_score >= top1.prob || (1.0f - res.prose_score) < cfg.prose_threshold)) {
+        // Corte Prosa: si prose gana o top1.prob < prose_threshold -> 0 packs (omitido si disable_prose)
+        if (!cfg.disable_prose && (res.prose_score >= top1.prob || top1.prob < cfg.prose_threshold)) {
             return res;
         }
 
@@ -1515,7 +1529,7 @@ public:
 
         res.prose_score = cfg.disable_prose ? 0.0f : prose_score;
         res.top_confidence = root_scores[0].prob;
-        if (!cfg.disable_prose && (prose_score >= root_scores[0].prob || (1.0f - prose_score) < cfg.prose_threshold)) {
+        if (!cfg.disable_prose && (prose_score >= root_scores[0].prob || root_scores[0].prob < cfg.prose_threshold)) {
             return res;
         }
 

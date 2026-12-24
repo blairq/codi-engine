@@ -499,6 +499,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tt.add_argument("--readout-adapter", action=argparse.BooleanOptionalAction, default=False, help="Enable modular rank-r readout residual adapter right before lm_head inside .toolpack (default: False).")
     p_tt.add_argument("--readout-rank", type=int, default=32, help="Rank for the modular readout residual adapter (default: 32).")
     p_tt.add_argument("--router-type", choices=["mproto", "gbdt", "mlp"], default="mproto", help="Router architecture: 'mproto' (CODIRT03 Multi-Proto K-Means INT8, recommended best), 'gbdt' (CODIRT02 ResLin+GBDT INT8), or 'mlp' (CODIRT01; default: mproto).")
+    p_tt.add_argument("--dual-anytime", action=argparse.BooleanOptionalAction, default=True, help="Train companion k=0 CODIRT03 router for zero-loss dual anytime halting when --router-type mproto (default: True).")
     p_tt.add_argument("--route-layer", type=int, default=31, help="Residual layer index for routing: 31 (post-CODI full) or 15 (mid-network layer 15/16, -50%% commit; default: 31).")
     p_tt.add_argument("--fisher-lda", action=argparse.BooleanOptionalAction, default=True, help="Absorb Fisher-LDA whitening into MLP W1 offline (default: True).")
     p_tt.add_argument("--clean-intent", action=argparse.BooleanOptionalAction, default=False, help="Strip leading Estado/State JSON block when training the router (Upgrade #6).")
@@ -520,6 +521,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--data", dest="data_path", default=None, help="Branch JSONL corpus file or directory.")
     p_tp.add_argument("--negatives", dest="negatives_path", default=None, help="Optional prose/negative JSONL corpus.")
     p_tp.add_argument("--output", dest="output_path", default=None, help="Output .toolpack file path.")
+    p_tp.add_argument(
+        "--pack-mode",
+        dest="pack_mode",
+        choices=["tool", "knowledge"],
+        default=None,
+        help="Toolpack mode: 'tool' (XML tool-call weighting + Trie) or 'knowledge' (unconstrained prose adapter, no XML Trie; default: tool).",
+    )
     p_tp.add_argument(
         "--profile",
         choices=_tp_profile_choices,
@@ -1230,6 +1238,8 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
             try:
                 data_file = split_dir / f"{branch}.jsonl"
                 parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
+                raw_b_mode = str((branches_meta.get(branch) or {}).get("mode") or "tool").strip().lower()
+                branch_mode = "knowledge" if raw_b_mode == "knowledge" else "tool"
                 out_tp = toolpacks_dir / f"{branch}.toolpack"
                 cmd_tp = [
                     sys.executable,
@@ -1250,6 +1260,8 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     str(data_file),
                     "--output",
                     str(out_tp),
+                    "--pack-mode",
+                    branch_mode,
                     "--profile",
                     str(merged["profile"]),
                     "--lora-r",
@@ -1324,6 +1336,8 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         for idx, branch in enumerate(runnable_branches):
             data_file = split_dir / f"{branch}.jsonl"
             parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
+            raw_b_mode = str((branches_meta.get(branch) or {}).get("mode") or "tool").strip().lower()
+            branch_mode = "knowledge" if raw_b_mode == "knowledge" else "tool"
             out_tp = toolpacks_dir / f"{branch}.toolpack"
             print(f"@@TP fase=train:{branch} detalle=\"Training {branch}.toolpack\"", flush=True)
             print(f"@@TP hecho={idx} total={total_stages} unidad=ramas detalle=\"Training {branch}.toolpack\"", flush=True)
@@ -1337,6 +1351,7 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                 data_path=str(data_file),
                 negatives_path=str(negatives_path) if negatives_path.is_file() else "",
                 output_path=str(out_tp),
+                pack_mode=branch_mode,
                 profile=str(merged["profile"]),
                 lora_r=lora_r,
                 lora_alpha=lora_alpha,
@@ -1378,6 +1393,7 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
             )
             router_tree_script = Path(__file__).resolve().parent / "train_mlp_router_tree.py"
             if router_tree_script.is_file():
+                rt_type = str(getattr(args, "router_type", "mproto") or "mproto")
                 cmd_rt = [
                     sys.executable,
                     "-u",
@@ -1393,7 +1409,7 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     "--tokenizer",
                     str(merged["base_model"]),
                     "--router-type",
-                    str(getattr(args, "router_type", "mproto") or "mproto"),
+                    rt_type,
                     "--route-layer",
                     str(int(getattr(args, "route_layer", 31) or 31)),
                     "--fisher-lda" if bool(getattr(args, "fisher_lda", True)) else "--no-fisher-lda",
@@ -1401,6 +1417,8 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     "--device",
                     primary_device,
                 ]
+                if rt_type == "mproto":
+                    cmd_rt.append("--dual-anytime" if bool(getattr(args, "dual_anytime", True)) else "--no-dual-anytime")
                 proc = subprocess.run(cmd_rt, check=False)
                 if proc.returncode != 0:
                     return proc.returncode

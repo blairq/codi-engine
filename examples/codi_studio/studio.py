@@ -132,6 +132,10 @@ def safe_inspect_toolpack(path: Path) -> dict[str, Any]:
         info["path"] = str(p.resolve())
         info["name"] = p.name
         info["size_mib"] = round(size_bytes / (1024 ** 2), 2)
+        raw_mode = info.get("pack_mode")
+        if not raw_mode and isinstance(info.get("metadata"), dict):
+            raw_mode = info["metadata"].get("pack_mode")
+        info["pack_mode"] = "knowledge" if str(raw_mode or "").strip().lower() == "knowledge" else "tool"
         return info
     except Exception as exc:
         return {
@@ -139,6 +143,7 @@ def safe_inspect_toolpack(path: Path) -> dict[str, Any]:
             "path": str(p.resolve()),
             "name": p.name,
             "branch_name": p.stem,
+            "pack_mode": "tool",
             "size_bytes": size_bytes,
             "size_mib": round(size_bytes / (1024 ** 2), 2),
             "warning": str(exc),
@@ -927,7 +932,9 @@ class StudioApp:
     def compute_capacity_audit(self, active_bacodi: dict[str, Any] | None = None) -> dict[str, Any] | None:
         tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
         tree_spec_path = self.workdir / "specs" / "tree_spec.json"
-        if not tools_schema:
+        tree_spec = self._read_json(tree_spec_path) or {}
+        branches_dict = (tree_spec.get("branches") or {}) if isinstance(tree_spec, dict) else {}
+        if not tools_schema and not branches_dict:
             return None
         hidden_size = 2560
         if active_bacodi and active_bacodi.get("hidden_size"):
@@ -947,11 +954,19 @@ class StudioApp:
         try:
             from tools.train.gen_corpus import audit_group_capacity
 
-            return audit_group_capacity(
+            result = audit_group_capacity(
                 tools_schema,
                 tree_spec_path=tree_spec_path if tree_spec_path.is_file() else None,
                 model_hidden_size=hidden_size,
             )
+            if isinstance(result, dict) and isinstance(result.get("groups"), list):
+                for grp in result["groups"]:
+                    if isinstance(grp, dict):
+                        b_meta = branches_dict.get(grp.get("group") or "")
+                        if isinstance(b_meta, dict):
+                            b_mode = str(b_meta.get("mode") or "tool").strip().lower()
+                            grp["mode"] = "knowledge" if b_mode == "knowledge" else "tool"
+            return result
         except Exception:
             return None
 
@@ -1029,7 +1044,7 @@ class StudioApp:
 
         step_status = {
             "1": bool(active_bacodi and active_bacodi.get("valid")),
-            "2": len(tools_schema) > 0 and len(branches_dict) > 0,
+            "2": len(branches_dict) > 0,
             "3": split_summary is not None,
             "4": cdnv_report is not None,
             "5": len(toolpacks) > 0,

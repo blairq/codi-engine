@@ -141,6 +141,7 @@ class ToolpackTrainConfig:
     data_path: str = ""
     negatives_path: Optional[str] = None
     output_path: str = ""
+    pack_mode: str = "tool"
     profile: str = "toolpack_std"
     lora_r: int = 16
     lora_alpha: float = 16.0
@@ -1080,6 +1081,9 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
 
+    pack_mode = "knowledge" if str(getattr(cfg, "pack_mode", "tool") or "tool").strip().lower() == "knowledge" else "tool"
+    is_knowledge = pack_mode == "knowledge"
+
     _tp("pasos=preparar,extraer_latentes,entrenar_lora,calibrar_router,rotar_exportar")
 
     # ------------------------------------------------------------------
@@ -1120,8 +1124,12 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
         short_system="",
     )
 
-    pos_train = [ex for ex in train_ex if ex.kind != "prose"] or list(train_ex)
-    neg_examples: list[CorpusExample] = [ex for ex in train_ex if ex.kind == "prose"]
+    non_prose_train = [ex for ex in train_ex if ex.kind != "prose"]
+    pos_train = non_prose_train if non_prose_train else list(train_ex)
+    if is_knowledge:
+        neg_examples: list[CorpusExample] = [ex for ex in train_ex if ex.kind == "prose"] if non_prose_train else []
+    else:
+        neg_examples = [ex for ex in train_ex if ex.kind == "prose"]
     if cfg.negatives_path:
         neg_examples.extend(
             load_corpus_file(
@@ -1692,7 +1700,7 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     pool_idx = 0
     rng_shuf = random.Random(cfg.seed)
     # Track per-example weights & losses for round-1 minority balancing (#14) + round-2 Hard-Example Boosting (#3)
-    if bool(getattr(cfg, "minority_balance", True)):
+    if bool(getattr(cfg, "minority_balance", True)) and not is_knowledge:
         fn_counts: dict[str, int] = {}
         ex_fn_tags: list[str] = []
         for ex_item in train_pool:
@@ -1867,7 +1875,9 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             )
             dec_idx_kl: list[int] = []
             dec_w_kl: list[float] = []
-            if bool(getattr(cfg, "entropy_value_focus", False)):
+            if is_knowledge:
+                loss_ex = loss_tok.mean()
+            elif bool(getattr(cfg, "entropy_value_focus", False)):
                 loss_ex, dec_idx_kl, dec_w_kl = _compute_entropy_value_loss(loss_tok, c_ids, ex.kind != "prose")
             else:
                 tok_w = torch.tensor(
@@ -1895,10 +1905,16 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
             else:
                 codi_w = codi_w_max
             if codi_w > 0.0:
-                cot_str = _build_generic_symbolic_cot(ex.completion, ex.kind != "prose")
-                cot_ids = _encode_active_vocab(cot_str)
+                if is_knowledge:
+                    cot_str = f"{ex.think}\n" if ex.think else ""
+                else:
+                    cot_str = _build_generic_symbolic_cot(ex.completion, ex.kind != "prose")
+                cot_ids = _encode_active_vocab(cot_str) if cot_str else []
                 if cot_ids:
-                    if not dec_idx_kl:
+                    if is_knowledge:
+                        dec_idx_kl = list(range(len(c_ids)))
+                        dec_w_kl = [1.0] * len(c_ids)
+                    elif not dec_idx_kl:
                         dec_idx_kl, dec_w_kl = _classify_decision_tokens(tokenizer, c_ids, ex.kind != "prose")
                     if dec_idx_kl:
                         with torch.no_grad():
@@ -2021,16 +2037,28 @@ def train_toolpack(cfg: ToolpackTrainConfig) -> Path:
     _tp(f'fase=rotar_exportar detalle="Rotating {len(lora_pairs)} LoRA pairs in FP64 & writing .toolpack"')
     _tp(f'hecho=0 total={max(1, len(lora_pairs))} unidad=tensores detalle="Starting FP64 Hadamard rotation"')
 
-    trie_json = build_branch_trie_json(
-        cfg.branch_name,
-        [ex.completion for ex in (pos_train + val_ex)],
-        tokenizer=tokenizer,
-    )
+    if is_knowledge:
+        trie_json = {
+            "format": "codi_tool_trie_v1",
+            "branch_name": cfg.branch_name,
+            "pack_mode": "knowledge",
+            "max_ctx": 8,
+            "tools": [],
+            "sequences": [],
+        }
+    else:
+        trie_json = build_branch_trie_json(
+            cfg.branch_name,
+            [ex.completion for ex in (pos_train + val_ex)],
+            tokenizer=tokenizer,
+        )
+        trie_json["pack_mode"] = "tool"
     meta_dict = {
         "format": "codi_toolpack_v1",
         "branch_name": cfg.branch_name,
         "parent_branch": cfg.parent_branch,
         "description": cfg.description,
+        "pack_mode": pack_mode,
         "profile": cfg.profile,
         "base_model": cfg.base_model,
         "codi_k": codi_k,

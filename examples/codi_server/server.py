@@ -88,6 +88,41 @@ def _normalize_sample_entry(item: Any, *, default_source: str) -> dict[str, Any]
     return None
 
 
+def _peek_sidecar_pack_mode(
+    path: Path,
+    branch_name: str,
+    samples_dir: Path | None = None,
+) -> str:
+    safe_branch = branch_name.replace("/", "_").strip()
+    candidates: list[Path] = []
+    if path.parent.exists():
+        candidates.append(path.with_suffix(".samples.json"))
+        if safe_branch:
+            candidates.append(path.parent / f"{safe_branch}.samples.json")
+    if samples_dir and samples_dir.is_dir():
+        candidates.append(samples_dir / f"{path.stem}.samples.json")
+        if safe_branch:
+            candidates.append(samples_dir / f"{safe_branch}.samples.json")
+
+    seen_paths: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen_paths:
+            continue
+        seen_paths.add(key)
+        if not cand.is_file():
+            continue
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(raw, dict):
+            pm = str(raw.get("pack_mode") or "").strip().lower()
+            if pm in ("knowledge", "tool"):
+                return pm
+    return ""
+
+
 def _extract_from_sidecar_json(
     path: Path,
     branch_name: str,
@@ -377,8 +412,8 @@ class CodiHTTPServer(ThreadingHTTPServer):
         return dict(info)
 
     @staticmethod
-    def _peek_toolpack_meta(path: Path) -> tuple[str, list[str], str]:
-        """Read (parent_branch, tools, description) from a .toolpack binary header."""
+    def _peek_toolpack_meta(path: Path) -> tuple[str, list[str], str, str]:
+        """Read (parent_branch, tools, description, pack_mode) from a .toolpack header."""
         try:
             from codi_runtime.hub import inspect_toolpack  # type: ignore
 
@@ -386,9 +421,28 @@ class CodiHTTPServer(ThreadingHTTPServer):
             pb = str(info.get("parent_branch") or "").strip()
             tools = [str(t) for t in (info.get("tools") or []) if str(t).strip()]
             desc = str(info.get("description") or "").strip()
-            return pb, tools, desc
+            raw_mode = info.get("pack_mode")
+            if not raw_mode and isinstance(info.get("metadata"), dict):
+                raw_mode = info["metadata"].get("pack_mode")
+            pack_mode = "knowledge" if str(raw_mode or "").strip().lower() == "knowledge" else "tool"
+            return pb, tools, desc, pack_mode
         except Exception:
-            return "", [], ""
+            # Fallback for lightweight JSON mock .toolpack files in unit tests
+            try:
+                if path.is_file() and path.stat().st_size <= 65536:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        pb = str(raw.get("parent_branch") or "").strip()
+                        tools = [str(t) for t in (raw.get("tools") or []) if str(t).strip()]
+                        desc = str(raw.get("description") or "").strip()
+                        raw_mode = raw.get("pack_mode")
+                        if not raw_mode and isinstance(raw.get("metadata"), dict):
+                            raw_mode = raw["metadata"].get("pack_mode")
+                        pack_mode = "knowledge" if str(raw_mode or "").strip().lower() == "knowledge" else "tool"
+                        return pb, tools, desc, pack_mode
+            except Exception:
+                pass
+            return "", [], "", "tool"
 
     def register_toolpack_path(
         self,
@@ -402,9 +456,13 @@ class CodiHTTPServer(ThreadingHTTPServer):
         key = raw_str if is_mock_uri else str(p)
         prev = self.known_toolpacks.get(key) or {}
         size = p.stat().st_size if (not is_mock_uri and p.is_file()) else prev.get("file_bytes", 0)
-        peek_pb, peek_tools, peek_desc = ("", [], "")
-        if not is_mock_uri and p.is_file() and (not prev.get("tools") or (parent_branch is None and not prev.get("parent_branch"))):
-            peek_pb, peek_tools, peek_desc = self._peek_toolpack_meta(p)
+        peek_pb, peek_tools, peek_desc, peek_mode = ("", [], "", "")
+        if not is_mock_uri and p.is_file() and (
+            not prev.get("pack_mode")
+            or not prev.get("tools")
+            or (parent_branch is None and not prev.get("parent_branch"))
+        ):
+            peek_pb, peek_tools, peek_desc, peek_mode = self._peek_toolpack_meta(p)
         pb = (
             parent_branch.strip()
             if parent_branch is not None and parent_branch.strip()
@@ -413,6 +471,13 @@ class CodiHTTPServer(ThreadingHTTPServer):
         resolved_name = branch_name or prev.get("name") or (raw_str[len("mock://"):].strip("/") if is_mock_uri else p.stem)
         resolved_tools = prev.get("tools") or peek_tools
         resolved_desc = prev.get("description") or peek_desc
+        resolved_mode = peek_mode if peek_mode == "knowledge" else (prev.get("pack_mode") or peek_mode or "")
+        if resolved_mode != "knowledge" and not is_mock_uri:
+            sidecar_mode = _peek_sidecar_pack_mode(p, resolved_name, samples_dir=self.samples_dir)
+            if sidecar_mode == "knowledge":
+                resolved_mode = "knowledge"
+        if resolved_mode not in ("knowledge", "tool"):
+            resolved_mode = "tool"
         sample_prompts = prev.get("sample_prompts")
         if not sample_prompts:
             sample_prompts = _extract_sample_prompts(
@@ -429,6 +494,7 @@ class CodiHTTPServer(ThreadingHTTPServer):
             "parent_branch": pb,
             "tools": resolved_tools,
             "description": resolved_desc,
+            "pack_mode": resolved_mode,
             "sample_prompts": sample_prompts,
         }
         self.known_toolpacks[key] = entry
@@ -663,6 +729,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             for kpath, meta in sorted(self.server.known_toolpacks.items(), key=lambda kv: kv[1]["name"]):
                 lp = loaded_by_path.get(kpath) or loaded_by_name.get(meta["name"])
                 seen_names.add(meta["name"])
+                lp_mode = str(getattr(lp, "pack_mode", "") or "").strip().lower() if lp else ""
+                pack_mode = lp_mode if lp_mode in ("knowledge", "tool") else (meta.get("pack_mode") or "tool")
                 catalog.append(
                     {
                         "name": lp.branch_name if lp else meta["name"],
@@ -674,6 +742,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                         "parent_branch": (lp.parent_branch if (lp and lp.parent_branch) else meta.get("parent_branch", "")),
                         "tools": meta.get("tools") or [],
                         "description": meta.get("description") or "",
+                        "pack_mode": pack_mode,
                         "sample_prompts": meta.get("sample_prompts") or [],
                     }
                 )
@@ -686,6 +755,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                         "",
                         samples_dir=self.server.samples_dir,
                     )
+                    p_mode = str(getattr(p, "pack_mode", "") or "").strip().lower()
                     catalog.append(
                         {
                             "name": p.branch_name,
@@ -697,14 +767,17 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                             "parent_branch": p.parent_branch,
                             "tools": [],
                             "description": "",
+                            "pack_mode": p_mode if p_mode in ("knowledge", "tool") else "tool",
                             "sample_prompts": sp,
                         }
                     )
             prompts_by_name = {c["name"]: c.get("sample_prompts") or [] for c in catalog}
+            modes_by_name = {c["name"]: c.get("pack_mode") or "tool" for c in catalog}
             data_list = []
             for p in packs:
                 d = p.to_dict()
                 d["sample_prompts"] = prompts_by_name.get(p.branch_name, [])
+                d["pack_mode"] = d.get("pack_mode") or modes_by_name.get(p.branch_name, "tool")
                 data_list.append(d)
             self._send_json(
                 HTTPStatus.OK,
@@ -929,6 +1002,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
         tp_dict = info.to_dict()
         sample_prompts = meta.get("sample_prompts") or []
         tp_dict["sample_prompts"] = sample_prompts
+        tp_dict["pack_mode"] = tp_dict.get("pack_mode") or meta.get("pack_mode") or "tool"
         self._send_json(
             HTTPStatus.OK,
             {"status": "loaded", "toolpack": tp_dict, "sample_prompts": sample_prompts},
@@ -1101,11 +1175,31 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
+        pack_mode = str(
+            (self.server.known_toolpacks.get(norm_path) or {}).get("pack_mode")
+            or getattr(loaded_match, "pack_mode", "")
+            or body.get("pack_mode")
+            or ""
+        ).strip().lower()
+        if pack_mode not in ("knowledge", "tool"):
+            for _meta in self.server.known_toolpacks.values():
+                if target_branch and _meta.get("name") == target_branch:
+                    pm = str(_meta.get("pack_mode") or "").strip().lower()
+                    if pm in ("knowledge", "tool"):
+                        pack_mode = pm
+                        break
+        if pack_mode not in ("knowledge", "tool"):
+            pack_mode = "tool"
+
         on_routed_names = {str(p.get("name") or "") for p in on_result["routed_packs"] if isinstance(p, dict)}
         off_routed_names = {str(p.get("name") or "") for p in off_result["routed_packs"] if isinstance(p, dict)}
-        tool_effect = bool(on_result["has_tool_call"] and not off_result["has_tool_call"])
         route_effect = bool(target_branch and (target_branch in on_routed_names) and (target_branch not in off_routed_names))
-        layer_effect_verified = bool(tool_effect or route_effect)
+        if pack_mode == "knowledge":
+            text_effect = bool(on_result["text"].strip() != off_result["text"].strip())
+            layer_effect_verified = bool(route_effect or text_effect)
+        else:
+            tool_effect = bool(on_result["has_tool_call"] and not off_result["has_tool_call"])
+            layer_effect_verified = bool(tool_effect or route_effect)
 
         self._send_json(
             HTTPStatus.OK,
@@ -1113,6 +1207,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "branch_name": target_branch,
                 "path": norm_path,
+                "pack_mode": pack_mode,
                 "on": on_result,
                 "off": off_result,
                 "layer_effect_verified": layer_effect_verified,

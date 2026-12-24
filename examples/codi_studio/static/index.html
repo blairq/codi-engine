@@ -1838,6 +1838,13 @@
         <input type="text" id="mb-parent-custom" class="mono" placeholder="workspace" oninput="updateBranchModalPreview()" />
       </div>
       <div class="field">
+        <label>Tipo de cartucho (.toolpack)</label>
+        <select id="branchModeInput" class="mono">
+          <option value="tool">Herramientas (XML &lt;tool_call&gt;)</option>
+          <option value="knowledge">Conocimiento / Skill (prosa sin tool_call)</option>
+        </select>
+      </div>
+      <div class="field">
         <label>Descripción de la rama (ayuda a distinguirla en CDNV)</label>
         <input type="text" id="mb-desc" placeholder="ej: Control de volumen, micrófonos y reproducción de audio." />
       </div>
@@ -2271,6 +2278,7 @@ const FIELD_HELP = {
   "mb-name": { es: "Identificador único en snake_case de la rama (.toolpack) o del sub-router agrupador.", en: "Unique snake_case identifier for the branch or sub-router.", def: "ej. audio, pagos, workspace" },
   "mb-parent-sel": { es: "Sub-router padre bajo el cual cuelga esta rama. Dejalo en raíz (vacío) para nivel 1.", en: "Parent sub-router for this branch (leave empty for root level 1).", def: "Raíz (nivel 1)" },
   "mb-parent-custom": { es: "Escribí un nombre nuevo en snake_case si querés crear un sub-router padre nuevo al vuelo.", en: "Type a new snake_case name to create a new parent sub-router.", def: "Opcional (ej. workspace)" },
+  "branchModeInput": { es: "Modo del cartucho .toolpack: 'tool' entrena llamadas estructuradas XML <tool_call>; 'knowledge' entrena conocimiento especializado o skills en prosa sin tool_call (hot-unplug).", en: "Cartridge .toolpack mode: 'tool' trains structured XML <tool_call> outputs; 'knowledge' trains specialized domain knowledge/skills in prose without tool_call (hot-unplug).", def: "tool (o knowledge para manuales/skills)" },
   "mb-desc": { es: "Descripción breve de qué responsabilidad cubre esta rama (ayuda a la documentación y al diseñador IA).", en: "Short description of what this branch handles.", def: "1 frase clara del dominio" },
   "mt-name": { es: "Nombre exacto de la función en snake_case tal como aparecerá en <function=...>.", en: "Exact snake_case function name emitted in <function=...>.", def: "ej. audio_set_volume" },
   "mt-branch": { es: "Rama (.toolpack) a la que pertenece esta herramienta (ideal 2 a 6 herramientas por rama).", en: "Leaf branch (.toolpack) owning this tool (2-6 tools ideal).", def: "Rama seleccionada" },
@@ -2724,17 +2732,20 @@ function renderTreeSvg() {
   for (const b of bNames) {
     const parentId = ensureParentChain(branches[b].parent || "");
     const tList = branches[b].tools || [];
+    const isKnowledge = branches[b].mode === "knowledge";
+    const subLabel = isKnowledge ? "📚 Conocimiento" : `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`;
+    const leafColor = isKnowledge ? "#38bdf8" : (b === "escalate" ? "#38bdf8" : "#f59e0b");
     if (nodeMap.has(b)) {
       const ex = nodeMap.get(b);
       ex.kind = "leaf";
       ex.tools = tList;
-      ex.sub = `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`;
-      ex.color = b === "escalate" ? "#38bdf8" : "#f59e0b";
+      ex.sub = subLabel;
+      ex.color = leafColor;
     } else {
       nodeMap.set(b, {
         id: b, parent: parentId, label: b,
-        sub: `${tList.length} ${tList.length === 1 ? "tool" : "tools"}`,
-        kind: "leaf", color: b === "escalate" ? "#38bdf8" : "#f59e0b",
+        sub: subLabel,
+        kind: "leaf", color: leafColor,
         tools: tList, children: []
       });
     }
@@ -2862,9 +2873,13 @@ function renderCrud() {
     const cnt = (branches[b].tools || []).length;
     const p = String(branches[b].parent || "").trim();
     const depth = computeBranchDepth(b, branches);
+    const isKnowledge = branches[b].mode === "knowledge";
+    const modeBadge = isKnowledge
+      ? `<span style="display:inline-block;margin-left:5px;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38);vertical-align:middle;">📚 Conocimiento</span>`
+      : "";
     return `
       <div class="crud-item ${state.selBranch === b ? "active" : ""}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;" onclick="selectBranch('${esc(b)}')" title="${p ? `Sub-router padre: ${esc(p)}` : "Hija de la Raíz (Nivel 1)"}">
-        <span style="overflow:hidden;text-overflow:ellipsis;flex:1;">${p ? `<span style="color:#a78bfa;opacity:.9;">${esc(p)}/</span>` : ""}${esc(b)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;flex:1;">${p ? `<span style="color:#a78bfa;opacity:.9;">${esc(p)}/</span>` : ""}${esc(b)}${modeBadge}</span>
         <span style="opacity:.7;font-size:11px;">L${depth} · ${cnt}</span>
         <button type="button" class="btn btn-sm" style="padding:1px 6px;font-size:11px;" title="Editar rama / mover de sub-router" onclick="event.stopPropagation();openBranchModal('${esc(b)}','leaf')">✎</button>
       </div>
@@ -3067,6 +3082,7 @@ function openBranchModal(editName = null, mode = "leaf") {
   const typeGrid = document.getElementById("mb-type-grid");
   const nameInput = document.getElementById("mb-name");
   const descInput = document.getElementById("mb-desc");
+  const modeSel = document.getElementById("branchModeInput");
   const parentSel = document.getElementById("mb-parent-sel");
   const customWrap = document.getElementById("mb-parent-custom-wrap");
   const customInp = document.getElementById("mb-parent-custom");
@@ -3093,6 +3109,7 @@ function openBranchModal(editName = null, mode = "leaf") {
     nameInput.value = editName;
     nameInput.readOnly = true;
     descInput.value = branches[editName].description || "";
+    if (modeSel) modeSel.value = branches[editName].mode === "knowledge" ? "knowledge" : "tool";
     const curP = String(branches[editName].parent || "").trim();
     if (curP && subs.includes(curP)) {
       parentSel.value = curP;
@@ -3112,6 +3129,7 @@ function openBranchModal(editName = null, mode = "leaf") {
     nameInput.readOnly = false;
     nameInput.value = "";
     descInput.value = "";
+    if (modeSel) modeSel.value = "tool";
     parentSel.value = "";
     customInp.value = "";
     customWrap.style.display = "none";
@@ -3145,17 +3163,21 @@ function submitBranchModal() {
   const sel = document.getElementById("mb-parent-sel").value;
   const parent = (sel === "__custom__" ? document.getElementById("mb-parent-custom").value : sel).trim().replace(/^\/+|\/+$/g, "");
   const desc = (document.getElementById("mb-desc").value || "").trim() || `${clean} tools`;
+  const modeSelEl = document.getElementById("branchModeInput");
+  const modeVal = (modeSelEl && modeSelEl.value === "knowledge") ? "knowledge" : "tool";
 
   if (state._mbEdit && state.treeSpec.branches[state._mbEdit]) {
     state.treeSpec.branches[state._mbEdit].parent = parent;
     state.treeSpec.branches[state._mbEdit].description = desc;
+    state.treeSpec.branches[state._mbEdit].mode = modeVal;
     state.selBranch = state._mbEdit;
   } else {
     if (!state.treeSpec.branches[clean]) {
-      state.treeSpec.branches[clean] = { parent, description: desc, tools: [] };
+      state.treeSpec.branches[clean] = { parent, description: desc, mode: modeVal, tools: [] };
     } else {
       state.treeSpec.branches[clean].parent = parent;
       state.treeSpec.branches[clean].description = desc;
+      state.treeSpec.branches[clean].mode = modeVal;
     }
     state.selBranch = clean;
     state.selTool = null;

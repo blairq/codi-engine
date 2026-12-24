@@ -322,6 +322,10 @@ class ToolSpecTrie:
     ) -> "ToolSpecTrie":
         data = json.loads(spec) if isinstance(spec, str) else dict(spec)
         trie = cls(max_ctx=int(data.get("max_ctx", 8)))
+        if str(data.get("pack_mode") or "").strip().lower() == "knowledge" or (
+            not data.get("tools") and not data.get("sequences")
+        ):
+            return trie
         im_end = tok.convert_tokens_to_ids("<|im_end|>")
         end_tok = [im_end] if (im_end is not None and im_end >= 0) else ([eos_id] if eos_id is not None else [])
 
@@ -1735,15 +1739,24 @@ class CodiRuntime:
                     if got > 0:
                         try:
                             raw_json = jbuf.raw[:got].decode("utf-8", errors="replace").rstrip("\x00")
+                            raw_dict = json.loads(raw_json)
                             if not hasattr(self, "_pack_schemas"):
                                 self._pack_schemas = {}
-                            self._pack_schemas[pack_id] = json.loads(raw_json)
-                            self._pack_tries[pack_id] = ToolSpecTrie.from_json_spec(
-                                self.tokenizer,
-                                raw_json,
-                                eos_id=next(iter(self.eos_ids), None),
+                            self._pack_schemas[pack_id] = raw_dict
+                            is_knowledge_or_empty = (
+                                str(raw_dict.get("pack_mode") or "").strip().lower() == "knowledge"
+                                or (not raw_dict.get("tools") and not raw_dict.get("sequences"))
                             )
-                            found.has_trie = True
+                            if is_knowledge_or_empty:
+                                self._pack_tries.pop(pack_id, None)
+                                found.has_trie = False
+                            else:
+                                self._pack_tries[pack_id] = ToolSpecTrie.from_json_spec(
+                                    self.tokenizer,
+                                    raw_dict,
+                                    eos_id=next(iter(self.eos_ids), None),
+                                )
+                                found.has_trie = True
                         except Exception:
                             pass
             return found

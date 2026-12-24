@@ -1400,9 +1400,15 @@
         return;
       }
       const verified = Boolean(data.layer_effect_verified);
+      const isKnowledge = data.pack_mode === 'knowledge';
+      const branchLbl = escapeHtml(data.branch_name || layer.name);
       const verdictHtml = verified
-        ? `<div class="ab-verdict ok">✓ Efecto de capa verificado: "${escapeHtml(data.branch_name || layer.name)}" activa con ON y desactivada con OFF (estado previo restaurado).</div>`
-        : `<div class="ab-verdict warn">⚠ No se detectó diferencia de tool_call/enrutamiento entre ON y OFF para "${escapeHtml(data.branch_name || layer.name)}" (estado previo restaurado).</div>`;
+        ? (isKnowledge
+            ? `<div class="ab-verdict ok">✓ Efecto de capa de conocimiento verificado: "${branchLbl}" activa con ON y desactivada con OFF (estado previo restaurado).</div>`
+            : `<div class="ab-verdict ok">✓ Efecto de capa verificado: "${branchLbl}" activa con ON y desactivada con OFF (estado previo restaurado).</div>`)
+        : (isKnowledge
+            ? `<div class="ab-verdict warn">⚠ No se detectó diferencia de respuesta/enrutamiento entre ON y OFF para "${branchLbl}" (estado previo restaurado).</div>`
+            : `<div class="ab-verdict warn">⚠ No se detectó diferencia de tool_call/enrutamiento entre ON y OFF para "${branchLbl}" (estado previo restaurado).</div>`);
       assistantNode.innerHTML = `<div class="ab-compare-card">
         <div class="ab-compare-head">
           <span>⚖️ Comparación Hot-Plug · ${escapeHtml(data.branch_name || layer.name)}</span>
@@ -1448,9 +1454,16 @@
     bodyEl.style.flexDirection = 'column';
     bodyEl.style.gap = '7px';
     bodyEl.innerHTML = visible.map(layer => {
+      const isKnowledge = layer.pack_mode === 'knowledge';
+      const modePill = isKnowledge
+        ? '<span style="display:inline-block;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38);">📚 Conocimiento</span>'
+        : '';
+      const offHint = isKnowledge
+        ? 'Capa apagada — hacé clic de nuevo para comprobar que el modelo pierde el conocimiento especializado'
+        : 'Capa apagada — hacé clic de nuevo para comprobar que ya no dispara tool calling';
       const badgeHtml = layer.loaded
         ? '<span class="lp-badge-on">ON</span>'
-        : '<span class="lp-badge-off">OFF (capa apagada)</span><span class="lp-hint">Capa apagada — hacé clic de nuevo para comprobar que ya no dispara tool calling</span>';
+        : `<span class="lp-badge-off">OFF (capa apagada)</span><span class="lp-hint">${offHint}</span>`;
       const chipsHtml = (layer.prompts || []).slice(0, 6).map((sp, idx) => {
         const promptText = String(sp.prompt || '');
         const toolTag = sp.expected_tool ? `<span class="lp-chip-tool">[${escapeHtml(sp.expected_tool)}]</span>` : '';
@@ -1463,6 +1476,7 @@
         <div class="lp-group-head">
           <div class="lp-group-title">
             <span>${escapeHtml(layer.name)}</span>
+            ${modePill}
             ${badgeHtml}
           </div>
           <button type="button" class="lp-dismiss-btn" data-dismiss="${escapeHtml(layer.name)}" title="Quitar preguntas fijadas de ${escapeHtml(layer.name)}">×</button>
@@ -1698,6 +1712,7 @@
         pack_id: p.pack_id,
         lora_rank_max: p.lora_rank_max || 0,
         parent_branch: p.parent_branch || '',
+        pack_mode: p.pack_mode || 'tool',
         sample_prompts: p.sample_prompts || []
       }));
       catalogByName.clear();
@@ -1707,12 +1722,14 @@
         const prompts = Array.isArray(item.sample_prompts) && item.sample_prompts.length
           ? item.sample_prompts
           : (existing?.prompts || []);
+        const packMode = item.pack_mode || existing?.pack_mode || 'tool';
         if (item.loaded) {
           const justActivated = !existing || !existing.loaded;
           pinnedLayerPrompts.set(item.name, {
             name: item.name,
             path: item.path || existing?.path || '',
             pack_id: item.pack_id || null,
+            pack_mode: packMode,
             loaded: true,
             prompts,
             dismissed: justActivated ? false : Boolean(existing?.dismissed)
@@ -1724,6 +1741,7 @@
             ...existing,
             path: item.path || existing.path || '',
             pack_id: null,
+            pack_mode: packMode,
             loaded: false,
             prompts
           });
@@ -1750,6 +1768,10 @@
         const stateColor = item.loaded ? 'var(--green)' : 'var(--muted)';
         const stateLabel = item.loaded ? `ACTIVA · id=${item.pack_id} · r=${item.lora_rank_max}` : 'inactiva (clic para cargar)';
         const realTools = (item.tools || []).filter(t => t !== 'ask_clarification');
+        const isKnowledge = item.pack_mode === 'knowledge';
+        const modePill = isKnowledge
+          ? '<span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.38);vertical-align:middle;">📚 Conocimiento</span>'
+          : '';
         const chipsHtml = realTools.length
           ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;padding-left:23px;">${realTools.map(t => `<button type="button" class="burst-btn tt-probe-btn" data-branch="${escapeHtml(item.name)}" data-tool="${escapeHtml(t)}" style="padding:1px 6px;font-size:10px;opacity:.9;" title="Enviar pregunta de prueba para ${escapeHtml(t)}">⚡ ${escapeHtml(t)}</button>`).join('')}</div>`
           : '';
@@ -1762,7 +1784,7 @@
                 data-name="${escapeHtml(item.name)}"
                 style="width:15px;height:15px;accent-color:var(--green);cursor:pointer;flex-shrink:0;" />
               <div class="tt-item-info">
-                <span class="tt-branch">${escapeHtml(item.name)}</span>
+                <span class="tt-branch">${escapeHtml(item.name)}${modePill}</span>
                 <span class="tt-meta" style="color:${stateColor}">${sizeMb} MiB · ${stateLabel}</span>
               </div>
             </label>
