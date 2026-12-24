@@ -619,6 +619,13 @@ class ContinuousBatchScheduler:
                         for s_ep in admitted_slots:
                             s_ep.k_steps_executed = int(default_k)
                         first_tokens = self.runtime.run_codi_batch(slot_ids)
+                        if want_ep_native and default_k > 0:
+                            for s_ep in admitted_slots:
+                                if s_ep.request.include_epistemic:
+                                    try:
+                                        s_ep.z_traj.append(self.runtime.copy_slot_x_res(s_ep.slot_id))
+                                    except Exception:
+                                        pass
                     if want_ep_native and len(admitted_slots) == 1 and admitted_slots[0].request.include_epistemic:
                         top64_0 = self.runtime.compute_last_logit_top64()
                         if top64_0 is not None:
