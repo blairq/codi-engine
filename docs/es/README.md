@@ -20,7 +20,7 @@ rotaciones **Hadamard `Q_res`**, cuantización **`W4` / `E8P 2-bit`** y **Concur
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Niveles-8B5CF6?style=flat-square)](#árbol-de-herramientas-jerárquico-tool-tree-y-router-mlproutertree)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
 
-**[README Raíz](../../README.md)** · **[Full English Docs](../en/README.md)** · **[Detector Epistémico y Conocimiento](detector-epistemico-y-conocimiento.md)** · **[Guía codi-studio (ES)](tools/studio.md)** · **[Guía de Entrenamiento (ES)](tools/train.md)** · **[Hoja de Ruta (ES)](roadmap-upgrades.md)**
+**[README Raíz](../../README.md)** · **[Full English Docs](../en/README.md)** · **[Detector Epistémico y Conocimiento](detector-epistemico-y-conocimiento.md)** · **[Paper Epistémico (PDF)](paper-detector-epistemico-sueno-codi.pdf)** · **[Historia Matemática (PDF)](historia-matematica-codi.pdf)** · **[Guía codi-studio (ES)](tools/studio.md)** · **[Guía de Entrenamiento (ES)](tools/train.md)** · **[Hoja de Ruta (ES)](roadmap-upgrades.md)**
 
 *Sin vLLM · Sin PyTorch en release · Sin llama.cpp · `0` spills en PTX · `0` `<tools>` en prompt · `0 %` catastrophic forgetting*
 
@@ -514,8 +514,9 @@ codi-engine/
 ├── Makefile                        # Build, release, tests y benchmarks unificados
 ├── CMakeLists.txt                  # Build C++20 + CUDA multi-arch + Vulkan opcional
 ├── docs/
-│   ├── en/                         # Docs en inglés (README, architecture, benchmarks, huggingface-hub, tools/train)
-│   ├── es/                         # Docs en español (README, tools/train)
+│   ├── en/                         # Docs en inglés (README, architecture, benchmarks, epistemic-and-knowledge, huggingface-hub, tools/train)
+│   ├── es/                         # Docs en español (README, detector-epistemico, paper-detector-epistemico-sueno-codi.{md,pdf}, historia-matematica-codi.{md,pdf}, tools/)
+│   ├── render_paper_pdf.py         # Generador de PDFs (MathJax 3 + Mermaid SVG + notas al pie vía Chrome headless)
 │   ├── diseno-tool-tree-codi.md    # Especificación técnica completa: Tool Tree + CODI + CODITP01
 │   └── images/                     # Diagramas vectoriales SVG (arquitectura, formatos, Nivel 2)
 ├── include/codi/

@@ -605,7 +605,7 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    max-height: 180px;
+    max-height: 300px;
     overflow-y: auto;
   }
 
@@ -715,23 +715,39 @@
   }
 
   .lp-badge-on {
-    padding: 1px 6px;
+    padding: 2px 8px;
     border-radius: 3px;
+    font-family: var(--mono);
     font-size: 10px;
     font-weight: 700;
     background: var(--green-dim);
     color: var(--green);
     border: 1px solid rgba(16, 185, 129, 0.45);
+    cursor: pointer;
+    transition: filter 0.12s, transform 0.08s;
+  }
+
+  .lp-badge-on:hover:not(:disabled) {
+    filter: brightness(1.25);
+    border-color: var(--green);
   }
 
   .lp-badge-off {
-    padding: 1px 6px;
+    padding: 2px 8px;
     border-radius: 3px;
+    font-family: var(--mono);
     font-size: 10px;
     font-weight: 700;
     background: var(--amber-dim);
     color: var(--amber);
     border: 1px solid rgba(245, 158, 11, 0.45);
+    cursor: pointer;
+    transition: filter 0.12s, transform 0.08s;
+  }
+
+  .lp-badge-off:hover:not(:disabled) {
+    filter: brightness(1.25);
+    border-color: var(--amber);
   }
 
   .lp-hint {
@@ -1065,9 +1081,28 @@
     </div>
   </section>
 
-  <!-- Right: Prometheus Telemetry -->
+  <!-- Right: Tool Tree (Top) + Prometheus Telemetry -->
   <aside class="panel">
-    <div class="panel-header">
+    <div class="tt-block" id="toolTreePanel" style="border-top:none;" title="Hot-Plug Tool Tree API (/v1/toolpacks)">
+      <div class="hs-head">
+        <span>Tool Tree (Hot-Plug)</span>
+        <span style="color:var(--muted)">Packs: <strong id="ttPacksCount" style="color:var(--green)">0</strong> · Multi: <strong id="ttMultiCount" style="color:var(--amber)">0</strong></span>
+      </div>
+      <div class="tt-form">
+        <input id="toolpackPathInput" type="text" placeholder="/ruta/rama.toolpack" autocomplete="off" />
+        <button id="loadToolpackBtn" type="button" class="burst-btn">+ Cargar</button>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;margin-top:4px;border-radius:5px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28);cursor:pointer;font-size:12px;">
+        <input id="disableProseChk" type="checkbox" style="width:15px;height:15px;accent-color:var(--amber);cursor:pointer;flex-shrink:0;" />
+        <span><strong>Solo tools (bloquear prosa)</strong> <span style="color:var(--muted)">· enmascara clase 0</span></span>
+      </label>
+      <div id="ttStatusMsg" class="tt-status"></div>
+      <div id="toolpackList" class="tt-list">
+        <div class="tt-meta">Sin .toolpack cargados (modo base / prosa)</div>
+      </div>
+    </div>
+
+    <div class="panel-header" style="border-top:1px solid var(--border);">
       <span class="panel-title">Telemetría Prometheus (1s)</span>
       <span id="uptimeLbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">0s</span>
     </div>
@@ -1125,25 +1160,6 @@
         <div id="abCompareList" style="display:flex;flex-direction:column;gap:5px;font-size:11px;max-height:175px;overflow-y:auto;">
           <div class="tt-meta">Enviá un prompt, tildá/destildá capas y tocá 🔁 Re-probar para comparar TTFT, tok/s, confianza y tool llamada.</div>
         </div>
-      </div>
-    </div>
-
-    <div class="tt-block" id="toolTreePanel" title="Hot-Plug Tool Tree API (/v1/toolpacks)">
-      <div class="hs-head">
-        <span>Tool Tree (Hot-Plug)</span>
-        <span style="color:var(--muted)">Packs: <strong id="ttPacksCount" style="color:var(--green)">0</strong> · Multi: <strong id="ttMultiCount" style="color:var(--amber)">0</strong></span>
-      </div>
-      <div class="tt-form">
-        <input id="toolpackPathInput" type="text" placeholder="/ruta/rama.toolpack" autocomplete="off" />
-        <button id="loadToolpackBtn" type="button" class="burst-btn">+ Cargar</button>
-      </div>
-      <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;margin-top:4px;border-radius:5px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28);cursor:pointer;font-size:12px;">
-        <input id="disableProseChk" type="checkbox" style="width:15px;height:15px;accent-color:var(--amber);cursor:pointer;flex-shrink:0;" />
-        <span><strong>Solo tools (bloquear prosa)</strong> <span style="color:var(--muted)">· enmascara clase 0</span></span>
-      </label>
-      <div id="ttStatusMsg" class="tt-status"></div>
-      <div id="toolpackList" class="tt-list">
-        <div class="tt-meta">Sin .toolpack cargados (modo base / prosa)</div>
       </div>
     </div>
 
@@ -1625,8 +1641,8 @@
         ? 'Capa apagada — hacé clic de nuevo para comprobar que el modelo pierde el conocimiento especializado'
         : 'Capa apagada — hacé clic de nuevo para comprobar que ya no dispara tool calling';
       const badgeHtml = layer.loaded
-        ? '<span class="lp-badge-on">ON</span>'
-        : `<span class="lp-badge-off">OFF (capa apagada)</span><span class="lp-hint">${offHint}</span>`;
+        ? `<button type="button" class="lp-badge-on lp-toggle-btn" data-toggle-layer="${escapeHtml(layer.name)}" title="Clic para apagar (OFF) la capa ${escapeHtml(layer.name)}">ON</button>`
+        : `<button type="button" class="lp-badge-off lp-toggle-btn" data-toggle-layer="${escapeHtml(layer.name)}" title="Clic para encender (ON) la capa ${escapeHtml(layer.name)}">OFF (capa apagada)</button><span class="lp-hint">${offHint}</span>`;
       const chipsHtml = (layer.prompts || []).slice(0, 6).map((sp, idx) => {
         const promptText = String(sp.prompt || '');
         const toolTag = sp.expected_tool ? `<span class="lp-chip-tool">[${escapeHtml(sp.expected_tool)}]</span>` : '';
@@ -1668,6 +1684,19 @@
         if (!layer || !layer.prompts?.[idx]) return;
         const sp = layer.prompts[idx];
         compareLayerOnOff(layer, sp.prompt, sp.state || null);
+      });
+    });
+
+    bodyEl.querySelectorAll('.lp-toggle-btn').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const lName = btn.dataset.toggleLayer;
+        if (!lName) return;
+        btn.disabled = true;
+        try {
+          await toggleLayerByName(lName);
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
 
@@ -2122,6 +2151,66 @@
     } catch (e) {
       stEl.style.color = 'var(--red)';
       stEl.textContent = `Error: ${e.message}`;
+    }
+  }
+
+  async function toggleLayerByName(layerName) {
+    const stEl = document.getElementById('ttStatusMsg');
+    const cat = catalogByName.get(layerName);
+    const pin = pinnedLayerPrompts.get(layerName);
+    const isLoaded = Boolean(cat ? cat.loaded : pin?.loaded);
+    const packId = Number(cat?.pack_id || pin?.pack_id || 0);
+    const path = String(cat?.path || pin?.path || '');
+    lastInteractedLayer = layerName || lastInteractedLayer;
+    try {
+      if (isLoaded) {
+        if (packId > 0) {
+          await unloadToolpack(packId);
+        }
+      } else {
+        if (!path) {
+          if (stEl) {
+            stEl.style.color = 'var(--red)';
+            stEl.textContent = 'Sin ruta de archivo para recargar esta capa';
+          }
+          return;
+        }
+        if (stEl) {
+          stEl.style.color = 'var(--muted)';
+          stEl.textContent = `Cargando ${layerName}...`;
+        }
+        const r = await fetch('v1/toolpacks/load', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ path })
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          if (stEl) {
+            stEl.style.color = 'var(--red)';
+            stEl.textContent = `Error: ${d.error?.message || r.statusText}`;
+          }
+          return;
+        }
+        const loadedName = d.toolpack?.branch_name || layerName;
+        const sp = d.sample_prompts || d.toolpack?.sample_prompts || cat?.sample_prompts || pin?.prompts || [];
+        pinnedLayerPrompts.set(loadedName, {
+          name: loadedName,
+          path,
+          pack_id: d.toolpack?.pack_id || null,
+          pack_mode: d.toolpack?.pack_mode || cat?.pack_mode || pin?.pack_mode || 'tool',
+          loaded: true,
+          prompts: sp,
+          dismissed: false
+        });
+        renderLayerPromptsPanel();
+        if (stEl) {
+          stEl.style.color = 'var(--green)';
+          stEl.textContent = `Capa activada: ${loadedName}`;
+        }
+      }
+    } finally {
+      await refreshToolpacks();
     }
   }
 

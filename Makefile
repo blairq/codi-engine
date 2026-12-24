@@ -17,8 +17,12 @@ STUDIO_DIR    ?= ./runs/studio
 MODEL         ?= ./runs/base/base-w4_lm8_g32.bacodi
 TOKENIZER     ?= Qwen/Qwen3.5-4B
 TOOLPACKS_DIR ?= ./runs/toolpacks
+TOOLPACKS     ?=
 ROUTER        ?=
+EPISTEMIC_CAL ?=
+BANACH_TAU    ?= 0.70
 API_KEY       ?= codi-dev-key
+NO_AUTH       ?= 0
 BACKEND       ?= auto
 MAX_SLOTS     ?= 8
 NO_PROSE      ?= 0
@@ -102,10 +106,14 @@ http-server:
 		--model $(MODEL) \
 		--tokenizer $(TOKENIZER) \
 		$(if $(wildcard $(TOOLPACKS_DIR)),--toolpacks-dir $(TOOLPACKS_DIR),) \
+		$(foreach tp,$(TOOLPACKS),--toolpack $(tp)) \
 		$(if $(ROUTER),--router $(ROUTER),) \
+		$(if $(EPISTEMIC_CAL),--epistemic-cal $(EPISTEMIC_CAL),) \
+		--banach-tau $(BANACH_TAU) \
 		$(if $(filter 1 true yes,$(NO_PROSE)),--no-prose,) \
-		--backend $(BACKEND) --max-slots $(MAX_SLOTS) \
-		--host $(HOST) --port $(PORT) --api-key $(API_KEY)
+		--backend $(BACKEND) --device $(CUDA_DEV) --max-slots $(MAX_SLOTS) \
+		--host $(HOST) --port $(PORT) \
+		$(if $(filter 1 true yes,$(NO_AUTH)),--no-auth,--api-key $(API_KEY))
 
 http-server-mock:
 	$(PYTHON) examples/codi_server/server.py \

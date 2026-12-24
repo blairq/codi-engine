@@ -19,7 +19,7 @@ with **CODI continuous latent reasoning (`K` steps)**, **hot-plug hierarchical T
 [![CODI](https://img.shields.io/badge/CODI-K%20Latent%20Steps-06B6D4?style=flat-square)](#codi-continuous-latent-loop-k-steps)
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Levels-8B5CF6?style=flat-square)](#hierarchical-tool-tree-and-router-mlproutertree)
 
-**[Root README](../../README.md)** · **[Documentación en Español](../es/README.md)** · **[Epistemic & Knowledge](epistemic-and-knowledge.md)** · **[Architecture](architecture.md)** · **[Benchmarks](benchmarks.md)** · **[Hugging Face Hub](huggingface-hub.md)** · **[Training Guide](tools/train.md)**
+**[Root README](../../README.md)** · **[Documentación en Español](../es/README.md)** · **[Epistemic & Knowledge](epistemic-and-knowledge.md)** · **[Epistemic Paper (ES, PDF)](../es/paper-detector-epistemico-sueno-codi.pdf)** · **[Math History (ES, PDF)](../es/historia-matematica-codi.pdf)** · **[Architecture](architecture.md)** · **[Benchmarks](benchmarks.md)** · **[Hugging Face Hub](huggingface-hub.md)** · **[Training Guide](tools/train.md)**
 
 *No vLLM · No PyTorch in release · No llama.cpp · `0` PTX spills · `0` `<tools>` in prompt · `0%` catastrophic forgetting*
 
@@ -485,8 +485,9 @@ codi-engine/
 ├── Makefile                        # Unified build, release, test, and benchmark targets
 ├── CMakeLists.txt                  # C++20 + multi-arch CUDA + optional Vulkan build
 ├── docs/
-│   ├── en/                         # Full English docs (README, architecture, benchmarks, huggingface-hub, tools/train)
-│   ├── es/                         # Full Spanish docs (README, tools/train)
+│   ├── en/                         # Full English docs (README, architecture, benchmarks, epistemic-and-knowledge, huggingface-hub, tools/train)
+│   ├── es/                         # Full Spanish docs (README, paper-detector-epistemico-sueno-codi.{md,pdf}, historia-matematica-codi.{md,pdf}, tools/)
+│   ├── render_paper_pdf.py         # PDF generator (MathJax 3 + Mermaid SVG + footnotes via headless Chrome)
 │   ├── diseno-tool-tree-codi.md    # Low-level executable spec for Tool Tree + CODITP01
 │   └── images/                     # Vector SVG diagrams (architecture, binary formats, Level 2)
 ├── include/codi/
