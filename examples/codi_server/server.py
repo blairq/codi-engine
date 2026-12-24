@@ -31,9 +31,11 @@ from codi_runtime import (  # noqa: E402
     CodiHubClient,
     CodiRuntime,
     ContinuousBatchScheduler,
+    EpistemicTelemetry,
     PrometheusMetrics,
     check_manifest_compatibility,
     inspect_bacodi,
+    parse_feedback_tags,
 )
 from codi_runtime.state_filter import (  # noqa: E402
     filter_state_for_branch,
@@ -383,6 +385,7 @@ class CodiHTTPServer(ThreadingHTTPServer):
         self.hub_client = CodiHubClient()
         self._engine_compat_cache: dict[str, Any] | None = None
         self._compare_lock = threading.Lock()
+        self.epistemic_tag: bool = False
         super().__init__(server_address, CodiRequestHandler)
 
     def get_engine_compat_info(self) -> dict[str, Any]:
@@ -707,6 +710,25 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"status": "ok", "router_config": rcfg.to_dict()})
             return
 
+        if route == "/v1/epistemic/episodes":
+            if not self._check_auth(allow_query_param=True):
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+            except ValueError:
+                limit = 50
+            episodes = self.server.scheduler.experience_store.list_recent(limit=limit)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "count": len(episodes),
+                    "episodes": episodes,
+                },
+            )
+            return
+
         if route == "/v1/toolpacks":
             if not self._check_auth():
                 return
@@ -837,6 +859,12 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 return
             self._handle_hub_install()
+            return
+
+        if route == "/v1/epistemic/feedback":
+            if not self._check_auth():
+                return
+            self._handle_epistemic_feedback()
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
@@ -1096,6 +1124,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 "tool_name": tool_name,
                 "routed_packs": m_dict.get("routed_packs") or [],
                 "latency_ms": float(m_dict.get("total_ms") or wall_ms),
+                "epistemic_telemetry": res.epistemic,
             }
 
         with self.server._compare_lock:
@@ -1329,6 +1358,35 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_epistemic_feedback(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        episode_id = str(body.get("episode_id") or "").strip()
+        verdict = str(body.get("verdict") or "").strip()
+        if not episode_id:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": "'episode_id' is required"}},
+            )
+            return
+        try:
+            fb = self.server.scheduler.experience_store.add_feedback(
+                episode_id,
+                verdict=verdict,
+                truth=str(body.get("truth") or ""),
+                target_pack=str(body.get("target_pack") or ""),
+                verifier=str(body.get("verifier") or "operator"),
+                trust_tier=str(body.get("trust_tier") or "tier_1"),
+            )
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": str(exc)}})
+            return
+        except KeyError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": str(exc)}})
+            return
+        self._send_json(HTTPStatus.OK, {"status": "ok", "feedback": fb})
+
     def _handle_chat_completions(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -1348,8 +1406,93 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
         priority = int(body.get("priority", 1))
         use_prefix = bool(body.get("use_prefix_snapshot", True))
         include_telemetry = bool(body.get("include_telemetry", False))
+        include_epistemic = bool(body.get("include_epistemic", True))
+        include_epistemic_tag = bool(
+            body.get("include_epistemic_tag", getattr(self.server, "epistemic_tag", False))
+        )
+        req_episode_id = str(body.get("episode_id") or "").strip() or None
         filter_state = bool(body.get("filter_state", getattr(self.server, "filter_state", False)))
         model_id = str(body.get("model") or self.server.runtime.model_name)
+
+        # Intercept inline <feedback ...>...</feedback> tags in the last user turn
+        if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "user":
+            raw_user = str(messages[-1].get("content") or "")
+            fb_items, remaining_user = parse_feedback_tags(raw_user)
+            if fb_items:
+                recorded_ids: list[str] = []
+                fb_errors: list[str] = []
+                for item in fb_items:
+                    try:
+                        fb = self.server.scheduler.experience_store.add_feedback(
+                            item["episode_id"],
+                            verdict=item["verdict"],
+                            truth=item.get("truth", ""),
+                            target_pack=item.get("target_pack", ""),
+                            verifier=item.get("verifier", "operator"),
+                            trust_tier=item.get("trust_tier", "tier_1"),
+                        )
+                        recorded_ids.append(fb["episode_id"])
+                    except Exception as exc:
+                        fb_errors.append(str(exc))
+
+                if not remaining_user:
+                    if recorded_ids:
+                        ack_text = f"✓ Feedback registrado para {', '.join(recorded_ids)}"
+                        if fb_errors:
+                            ack_text += f" (errores: {'; '.join(fb_errors)})"
+                    else:
+                        ack_text = f"⚠ No se pudo registrar feedback: {'; '.join(fb_errors) or 'sin episodios válidos'}"
+                    ack_id = f"chatcmpl-fb-{int(time.time() * 1000)}"
+                    if not stream:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "id": ack_id,
+                                "object": "chat.completion",
+                                "created": int(time.time()),
+                                "model": model_id,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "message": {"role": "assistant", "content": ack_text},
+                                        "finish_reason": "stop",
+                                    }
+                                ],
+                                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                                "feedback_recorded": recorded_ids,
+                                "feedback_errors": fb_errors,
+                            },
+                        )
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    created = int(time.time())
+                    evt1 = {
+                        "id": ack_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ack_text}, "finish_reason": None}],
+                    }
+                    evt2 = {
+                        "id": ack_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "feedback_recorded": recorded_ids,
+                    }
+                    self.wfile.write(f"data: {json.dumps(evt1, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(evt2, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                messages = list(messages[:-1]) + [{**messages[-1], "content": remaining_user}]
 
         if filter_state and messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "user":
             st_obj, st_lbl, clean_intent = split_state_and_intent(str(messages[-1].get("content") or ""))
@@ -1372,6 +1515,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     priority=priority,
                     use_prefix_snapshot=use_prefix,
                     include_telemetry=include_telemetry,
+                    include_epistemic=include_epistemic,
+                    episode_id=req_episode_id,
                 )
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
@@ -1388,6 +1533,9 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 elif raw_text.lstrip().startswith("<think>"):
                     msg_obj["reasoning_content"] = raw_text.lstrip()[len("<think>"):].strip()
                     msg_obj["content"] = ""
+            if include_epistemic_tag and res.epistemic is not None:
+                tag_str = EpistemicTelemetry.format_tag_from_dict(res.epistemic)
+                msg_obj["content"] = f"{tag_str}\n{msg_obj['content']}"
 
             payload: dict[str, Any] = {
                 "id": res.request_id,
@@ -1408,6 +1556,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 },
                 "codi_metrics": res.metrics_dict(),
             }
+            if res.epistemic is not None:
+                payload["epistemic_telemetry"] = res.epistemic
             if include_telemetry:
                 payload["codi_telemetry"] = res.telemetry
             self._send_json(HTTPStatus.OK, payload)
@@ -1425,6 +1575,7 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
         created = int(time.time())
         sent_role = False
         req_id = f"chatcmpl-{int(time.time() * 1000)}"
+        buffered_deltas: list[str] = []
 
         try:
             for chunk in self.server.scheduler.stream(
@@ -1433,6 +1584,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 priority=priority,
                 use_prefix_snapshot=use_prefix,
                 include_telemetry=include_telemetry,
+                include_epistemic=include_epistemic,
+                episode_id=req_episode_id,
             ):
                 if chunk.error:
                     err_evt = {"error": {"message": chunk.error}}
@@ -1441,6 +1594,10 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     break
 
                 if not chunk.done:
+                    if include_epistemic_tag:
+                        if chunk.text_delta:
+                            buffered_deltas.append(chunk.text_delta)
+                        continue
                     delta: dict[str, Any] = {}
                     if not sent_role:
                         delta["role"] = "assistant"
@@ -1460,6 +1617,38 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 else:
                     res = chunk.result
+                    if include_epistemic_tag:
+                        if res is not None and res.epistemic is not None:
+                            tag_delta = EpistemicTelemetry.format_tag_from_dict(res.epistemic) + "\n"
+                            tag_evt = {
+                                "id": res.request_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"role": "assistant", "content": tag_delta},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            self.wfile.write(f"data: {json.dumps(tag_evt, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            sent_role = True
+                        for piece in buffered_deltas:
+                            d_obj: dict[str, Any] = {"content": piece}
+                            if not sent_role:
+                                d_obj["role"] = "assistant"
+                                sent_role = True
+                            p_evt = {
+                                "id": res.request_id if res else req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}],
+                            }
+                            self.wfile.write(f"data: {json.dumps(p_evt, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
                     final_evt: dict[str, Any] = {
                         "id": res.request_id if res else req_id,
                         "object": "chat.completion.chunk",
@@ -1480,6 +1669,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                             "total_tokens": res.prompt_tokens + res.completion_tokens,
                         }
                         final_evt["codi_metrics"] = res.metrics_dict()
+                        if res.epistemic is not None:
+                            final_evt["epistemic_telemetry"] = res.epistemic
                         if include_telemetry:
                             final_evt["codi_telemetry"] = res.telemetry
                     self.wfile.write(f"data: {json.dumps(final_evt, ensure_ascii=False)}\n\n".encode("utf-8"))
@@ -1555,6 +1746,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.70,
         help="Anytime Adaptive Banach Halting confidence threshold (default: 0.70; 0.0 disables).",
     )
+    ap.add_argument(
+        "--epistemic-cal",
+        default=None,
+        help="Optional EpistemicCalibration .npz file (auto-probes epistemic_cal.npz in --router or --model dir).",
+    )
+    ap.add_argument(
+        "--epistemic-tag",
+        action="store_true",
+        help="Prepend inline <epistemic .../> tag to assistant responses (default: off).",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -1588,6 +1789,25 @@ def main(argv: list[str] | None = None) -> int:
         rcfg = runtime.get_router_config()
         rcfg.disable_prose = True
         runtime.set_router_config(rcfg)
+
+    ep_cal_path: Path | None = None
+    if getattr(args, "epistemic_cal", None):
+        ep_cal_path = Path(args.epistemic_cal).expanduser()
+    else:
+        probe_dirs: list[Path] = []
+        if args.router:
+            rp = Path(args.router).expanduser()
+            probe_dirs.append(rp if rp.is_dir() else rp.parent)
+        if args.model:
+            probe_dirs.append(Path(args.model).expanduser().parent)
+        for pdir in probe_dirs:
+            cand = pdir / "epistemic_cal.npz"
+            if cand.is_file():
+                ep_cal_path = cand
+                break
+    if ep_cal_path is not None and ep_cal_path.is_file():
+        runtime.load_epistemic_calibration(ep_cal_path)
+
     metrics = PrometheusMetrics()
     scheduler = ContinuousBatchScheduler(
         runtime,
@@ -1600,6 +1820,7 @@ def main(argv: list[str] | None = None) -> int:
     api_key = None if args.no_auth else args.api_key
     httpd = CodiHTTPServer((args.host, args.port), runtime, scheduler, metrics, api_key)
     httpd.filter_state = bool(args.filter_state)
+    httpd.epistemic_tag = bool(getattr(args, "epistemic_tag", False))
     if args.samples_dir:
         httpd.samples_dir = Path(args.samples_dir).expanduser().resolve()
     elif args.toolpacks_dir:

@@ -884,6 +884,65 @@
     border: 1px solid rgba(245, 158, 11, 0.35);
   }
 
+  /* Epistemic telemetry pill & feedback buttons */
+  .ep-wrap {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ep-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .ep-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    user-select: none;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .ep-pill.reg-A { border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.14); color: #34d399; }
+  .ep-pill.reg-B { border-color: rgba(59, 130, 246, 0.55); background: rgba(59, 130, 246, 0.14); color: #60a5fa; }
+  .ep-pill.reg-C { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.14); color: #fbbf24; }
+  .ep-pill.reg-D { border-color: rgba(239, 68, 68, 0.65); background: rgba(239, 68, 68, 0.16); color: #f87171; font-weight: 700; }
+  .ep-fb-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .ep-fb-btn:hover { color: var(--text); border-color: var(--text); }
+  .ep-fb-btn.sent-ok { border-color: rgba(16, 185, 129, 0.6); color: #34d399; }
+  .ep-fb-btn.sent-bad { border-color: rgba(239, 68, 68, 0.6); color: #f87171; }
+  .ep-details {
+    display: none;
+    background: #0b1119;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 6px 8px;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .ep-details.open { display: block; }
+
   details.raw-prom {
     border-top: 1px solid var(--border);
     padding: 10px 12px;
@@ -1191,6 +1250,102 @@
     );
   }
 
+  function epistemicRegimeTitle(ep) {
+    const reg = String(ep?.regime || 'A').toUpperCase();
+    if (reg === 'A') return 'A · Reflejo';
+    if (reg === 'B') return 'B · Razonado';
+    if (reg === 'C') return 'C · Ambiguo';
+    return 'D · ⚠ Frontera Epistémica';
+  }
+
+  function renderEpistemicBadgeInline(ep) {
+    if (!ep || !ep.regime) return '';
+    const reg = String(ep.regime).toUpperCase();
+    const risk = Number(ep.s_epist ?? 0).toFixed(3);
+    return `<span class="ep-pill reg-${escapeHtml(reg)}" style="cursor:default;">${escapeHtml(epistemicRegimeTitle(ep))} · risk ${risk}</span>`;
+  }
+
+  async function sendEpistemicFeedback(episodeId, verdict, statusEl, btnEl) {
+    if (!episodeId) return;
+    try {
+      const resp = await fetch('v1/epistemic/feedback', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ episode_id: episodeId, verdict })
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        if (statusEl) statusEl.textContent = `⚠ ${err.error?.message || resp.statusText}`;
+        return;
+      }
+      if (btnEl) btnEl.classList.add(verdict === 'ok' ? 'sent-ok' : 'sent-bad');
+      if (statusEl) statusEl.textContent = verdict === 'ok' ? '✓ Bien registrado' : '✗ Mal registrado';
+    } catch (e) {
+      if (statusEl) statusEl.textContent = `⚠ ${e.message}`;
+    }
+  }
+
+  function buildEpistemicNode(ep) {
+    if (!ep || !ep.regime) return null;
+    const reg = String(ep.regime).toUpperCase();
+    const epId = String(ep.episode_id || '');
+    const shortId = epId.length > 14 ? epId.slice(0, 14) + '…' : epId;
+    const risk = Number(ep.s_epist ?? 0).toFixed(3);
+    const aleat = Number(ep.s_aleat ?? 0).toFixed(3);
+    const rPerp = Number(ep.r_perp_raw ?? 0).toFixed(3);
+    const dm = Number(ep.d_maha_cls ?? 0).toFixed(2);
+    const hPay = Number(ep.h_payload ?? 0).toFixed(2);
+    const kSteps = Number(ep.k_steps_used ?? 0);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'ep-wrap';
+
+    const bar = document.createElement('div');
+    bar.className = 'ep-bar';
+
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = `ep-pill reg-${reg}`;
+    pill.title = 'Click para ver métricas epistémicas completas';
+    pill.textContent = `${epistemicRegimeTitle(ep)} · risk=${risk} · r⊥=${rPerp} · H_pay=${hPay} · k=${kSteps} · ${shortId}`;
+
+    const btnOk = document.createElement('button');
+    btnOk.type = 'button';
+    btnOk.className = 'ep-fb-btn';
+    btnOk.textContent = '✓ Bien';
+
+    const btnBad = document.createElement('button');
+    btnBad.type = 'button';
+    btnBad.className = 'ep-fb-btn';
+    btnBad.textContent = '✗ Mal';
+
+    const fbStatus = document.createElement('span');
+    fbStatus.style.color = 'var(--muted)';
+
+    const details = document.createElement('div');
+    details.className = 'ep-details';
+    details.textContent =
+      `episode_id=${epId} | pack=${ep.routed_pack || 'prose'} | calibrated=${ep.calibrated ? 'yes' : 'fallback'} | ` +
+      `S_epist=${risk} (dom=${Number(ep.s_epist_dom ?? 0).toFixed(3)}, prose=${Number(ep.s_epist_prose ?? 0).toFixed(3)}) | ` +
+      `S_aleat=${aleat} | r_perp=${rPerp} | d_M=${dm} | s_max=${Number(ep.s_max ?? 0).toFixed(3)} | ` +
+      `T2=${Number(ep.t2_bound ?? 0).toFixed(3)} | delta_g=${Number(ep.delta_g ?? 0).toFixed(3)} | ` +
+      `rho_max=${Number(ep.rho_max ?? 0).toFixed(3)} | kappa_max=${Number(ep.kappa_max ?? 0).toFixed(3)} | ` +
+      `H_tok0=${Number(ep.h_tok_0 ?? 0).toFixed(2)} | H_payload=${hPay}` +
+      (ep.h_payload_token ? ` (${ep.h_payload_token})` : '');
+
+    pill.addEventListener('click', () => details.classList.toggle('open'));
+    btnOk.addEventListener('click', () => sendEpistemicFeedback(epId, 'ok', fbStatus, btnOk));
+    btnBad.addEventListener('click', () => sendEpistemicFeedback(epId, 'wrong', fbStatus, btnBad));
+
+    bar.appendChild(pill);
+    bar.appendChild(btnOk);
+    bar.appendChild(btnBad);
+    bar.appendChild(fbStatus);
+    wrap.appendChild(bar);
+    wrap.appendChild(details);
+    return wrap;
+  }
+
   function appendMessage(role, content, metrics) {
     const wrap = document.createElement('div');
     wrap.className = 'msg ' + role;
@@ -1291,6 +1446,8 @@
           b.innerHTML = renderMetricsBadges(data.codi_metrics);
           assistantNode.appendChild(b);
         }
+        const epNode = buildEpistemicNode(data.epistemic_telemetry || data.codi_metrics?.epistemic_telemetry);
+        if (epNode) assistantNode.appendChild(epNode);
         recordAbRun(prompt, content, data.codi_metrics);
         return;
       }
@@ -1300,6 +1457,7 @@
       let buf = '';
       let acc = '';
       let finalMetrics = null;
+      let finalEpistemic = null;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -1321,6 +1479,7 @@
               chatLog.scrollTop = chatLog.scrollHeight;
             }
             if (evt.codi_metrics) finalMetrics = evt.codi_metrics;
+            if (evt.epistemic_telemetry) finalEpistemic = evt.epistemic_telemetry;
           } catch (_) {}
         }
       }
@@ -1337,6 +1496,8 @@
         b.innerHTML = renderMetricsBadges(finalMetrics);
         assistantNode.appendChild(b);
       }
+      const epNodeStream = buildEpistemicNode(finalEpistemic || finalMetrics?.epistemic_telemetry);
+      if (epNodeStream) assistantNode.appendChild(epNodeStream);
       recordAbRun(prompt, acc, finalMetrics);
     } catch (e) {
       assistantNode.innerHTML = '<div class="msg-bubble" style="border-color:var(--red);color:var(--red)">Error: ' + escapeHtml(e.message) + '</div>';
@@ -1356,6 +1517,7 @@
       ? side.routed_packs.map(p => `${escapeHtml(p.name)} (${Number(p.weight ?? 1).toFixed(2)})`).join(', ')
       : 'PROSA';
     const lat = Number(side.latency_ms || 0).toFixed(1);
+    const epBadge = renderEpistemicBadgeInline(side.epistemic_telemetry);
     return `<div class="ab-col ${cls}">
       <div class="ab-col-title">
         <span style="color:${badgeColor}">${escapeHtml(label)}</span>
@@ -1364,6 +1526,7 @@
       <div class="msg-badges">
         ${tcBadge}
         <span class="badge">ROUTE <strong>${rPacks}</strong></span>
+        ${epBadge}
       </div>
       <div>${renderContent(side.text || '')}</div>
     </div>`;

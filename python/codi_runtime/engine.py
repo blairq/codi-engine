@@ -15,6 +15,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .epistemic import (
+    EpistemicCalibration,
+    EpistemicDetector,
+    compute_top64_from_logits,
+    strip_epistemic_tags,
+)
 from .metrics import StepTelemetryEvent
 
 CODI_MAX_LOADED_TOOLPACKS = 64
@@ -648,6 +654,8 @@ class CodiRuntime:
         self._merged_trie_cache: dict[tuple[tuple[int, int], ...], ToolSpecTrie] = {}
         self._pack_names: dict[int, str] = {}
         self._k0_router: Codirt03Table | None = None
+        self._main_router_table: Codirt03Table | None = None
+        self._epistemic_detector: EpistemicDetector | None = None
 
         # Telemetry callbacks (zero-overhead when empty)
         self._cb_lock = threading.Lock()
@@ -1133,7 +1141,7 @@ class CodiRuntime:
         use_empty_think = (int(self.info.codi_k) > 0) and (not self.has_toolpacks) and bool(self.info.has_prefix_snapshot)
         asst_suffix = "<|im_start|>assistant\n<think>\n\n</think>\n\n" if use_empty_think else "<|im_start|>assistant\n"
         if has_snap and not sys_msgs and len(non_sys) == 1 and non_sys[0].get("role") == "user":
-            user_text = non_sys[0].get("content", "").strip()
+            user_text = strip_epistemic_tags(non_sys[0].get("content", "")).strip()
             if self.prefix_text and self.prefix_text.endswith("<|im_start|>user\n"):
                 return f"{user_text}<|im_end|>\n{asst_suffix}", True
             if self.prefix_text and self.prefix_text.endswith("<|im_end|>\n"):
@@ -1146,7 +1154,7 @@ class CodiRuntime:
             starts_in_user = bool(self.prefix_text and self.prefix_text.endswith("<|im_start|>user\n"))
             for idx, m in enumerate(non_sys):
                 role = m.get("role", "user")
-                content = m.get("content", "").strip()
+                content = strip_epistemic_tags(m.get("content", "")).strip()
                 if idx == 0 and starts_in_user and role == "user":
                     parts.append(f"{content}<|im_end|>\n")
                 else:
@@ -1159,14 +1167,14 @@ class CodiRuntime:
         if not sys_msgs and self.prefix_text:
             parts.append(self.prefix_text)
             if self.prefix_text.endswith("<|im_start|>user\n") and non_sys and non_sys[0].get("role") == "user":
-                parts.append(f"{non_sys[0].get('content', '').strip()}<|im_end|>\n")
+                parts.append(f"{strip_epistemic_tags(non_sys[0].get('content', '')).strip()}<|im_end|>\n")
                 non_sys = non_sys[1:]
         else:
             for m in sys_msgs:
-                parts.append(f"<|im_start|>system\n{m.get('content', '').strip()}<|im_end|>\n")
+                parts.append(f"<|im_start|>system\n{strip_epistemic_tags(m.get('content', '')).strip()}<|im_end|>\n")
         for m in non_sys:
             role = m.get("role", "user")
-            content = m.get("content", "").strip()
+            content = strip_epistemic_tags(m.get("content", "")).strip()
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
         parts.append(asst_suffix)
         return "".join(parts), False
@@ -1766,6 +1774,7 @@ class CodiRuntime:
         if not router_path:
             self._router_route_layer = 0
             self._router_format = ""
+            self._main_router_table = None
         else:
             try:
                 raw_hdr = Path(router_path).read_bytes()[:64]
@@ -1776,6 +1785,11 @@ class CodiRuntime:
                         self._router_format = magic
                         if rl > 0:
                             self._router_route_layer = rl
+                    if magic == "CODIRT03":
+                        try:
+                            self._main_router_table = _load_codirt03_table(router_path)
+                        except Exception:
+                            self._main_router_table = None
             except Exception:
                 pass
         if self.mock or not self._lib or not self._handle:
@@ -1787,6 +1801,65 @@ class CodiRuntime:
         rc = self._lib.codi_engine_load_router(self._handle, p_bytes, err, ctypes.sizeof(err))
         if rc != 0:
             raise RuntimeError(f"codi_engine_load_router falló: {err.value.decode('utf-8', errors='replace')}")
+
+    def load_epistemic_calibration(self, path: str | Path | None) -> EpistemicCalibration | None:
+        """Load (or clear if None/'') an `EpistemicCalibration` `.npz` file."""
+        if not path:
+            self._epistemic_detector = None
+            return None
+        cal = EpistemicCalibration.load(path)
+        self._epistemic_detector = EpistemicDetector(cal)
+        return cal
+
+    def get_epistemic_detector(self, auto_bootstrap: bool = True) -> EpistemicDetector | None:
+        """Return active `EpistemicDetector`, optionally bootstrapping from loaded CODIRT03 router or mock."""
+        if self._epistemic_detector is not None:
+            return self._epistemic_detector
+        if not auto_bootstrap:
+            return None
+        table = self._main_router_table or self._k0_router
+        if table is not None:
+            cal = EpistemicCalibration.from_router_table(table)
+            self._epistemic_detector = EpistemicDetector(cal)
+            return self._epistemic_detector
+        if self.mock:
+            import numpy as np  # type: ignore
+
+            d = max(16, min(64, int(self.info.hidden_size) or 64))
+            r = 4
+            eye = np.eye(d, r, dtype=np.float32)
+            mu_proj = np.eye(2, r, dtype=np.float32)
+            inv_eigs = np.ones(r, dtype=np.float32) * 10.0
+            cal = EpistemicCalibration(
+                U_r_raw=eye,
+                U_r=eye,
+                mu_proj=mu_proj,
+                inv_eigs=inv_eigs,
+                classes=["prose", "audio"],
+                d_eff=float(r),
+                eps_p=0.05,
+                l_p=1.0,
+                mu_perp=0.20,
+                sigma_perp=0.08,
+                mu_m=1.20,
+                sigma_m=0.40,
+                calibrated=False,
+            )
+            self._epistemic_detector = EpistemicDetector(cal)
+            return self._epistemic_detector
+        return None
+
+    def compute_last_logit_top64(self) -> tuple[float, Any, Any, float] | None:
+        """Fast NumPy extraction of `(entropy_nats, top64_ids, top64_probs, tail_prob)` from last logits."""
+        if self.mock or not self._lib or not self._handle or not self._has_copy_last_logits:
+            return None
+        try:
+            logits = self.copy_last_logits()
+            if logits is None or getattr(logits, "size", 0) == 0:
+                return None
+            return compute_top64_from_logits(logits)
+        except Exception:
+            return None
 
     def load_anytime_k0_router(self, router_path: str | Path | None) -> None:
         """Load (or clear if None/'') a companion k=0 CODIRT03 table for zero-loss dual anytime halting."""
@@ -2133,6 +2206,7 @@ class CodiRuntime:
         max_k: int | None = None,
         max_steps: int | None = None,
         banach_tau: float = 0.70,
+        out_z_traj: list[Any] | None = None,
     ) -> tuple[RouteDecision, int]:
         """Anytime Adaptive Banach Halting over CODI latent steps.
 
@@ -2151,7 +2225,15 @@ class CodiRuntime:
         tau = float(banach_tau)
         if tau <= 0.0 or k_total == 0:
             if k_total > 0:
-                self.step_codi_batch([slot_id], num_steps=k_total)
+                if out_z_traj is not None and not self.mock:
+                    for _ in range(k_total):
+                        self.step_codi_batch([slot_id], num_steps=1)
+                        try:
+                            out_z_traj.append(self.copy_slot_x_res(slot_id))
+                        except Exception:
+                            pass
+                else:
+                    self.step_codi_batch([slot_id], num_steps=k_total)
             dec = self.route_slot(slot_id, max_k=max_k)
             return dec, k_total
 
@@ -2172,6 +2254,11 @@ class CodiRuntime:
 
         for s in range(1, k_total + 1):
             self.step_codi_batch([slot_id], num_steps=1)
+            if out_z_traj is not None and not self.mock:
+                try:
+                    out_z_traj.append(self.copy_slot_x_res(slot_id))
+                except Exception:
+                    pass
             dec = self.route_slot(slot_id, max_k=max_k)
             if _should_halt(dec) or s == k_total:
                 return dec, s
