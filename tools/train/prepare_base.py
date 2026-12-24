@@ -436,7 +436,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # Phase 1: Prepare general active vocabulary
     # ------------------------------------------------------------------
-    _tp(f'fase=preparar_vocab tope=120 detalle="Building general active vocab (max={cfg.vocab_max})"')
+    _tp(f'fase=preparar_vocab detalle="Building general active vocab (max={cfg.vocab_max})"')
     _tp('hecho=0 total=2 unidad=pasos detalle="Loading tokenizer"')
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model)
 
@@ -483,7 +483,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
                 if t in atomic_audit["token_id_map"]
             ]
             _tp(
-                f'fase=warmup_state_reader tope=1800 '
+                f'fase=warmup_state_reader '
                 f'detalle="Warming up atomic tokens + L0..L{cfg.state_reader_layer_end} ({cfg.train_state_reader_steps} steps)"'
             )
             model_atomic, state_reader_stats = _warmup_atomic_and_state_reader(
@@ -529,7 +529,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # Phase 2: Optional neutral CODI pre-tuning -> base_merged/
     # ------------------------------------------------------------------
-    _tp('fase=pretuning_codi tope=3600 detalle="Optional neutral CODI pre-tuning"')
+    _tp('fase=pretuning_codi detalle="Optional neutral CODI pre-tuning"')
     base_merged_dir = out_dir / "base_merged"
     hf_source_for_export = effective_base_model
 
@@ -583,7 +583,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
                 break
 
     total_profiles = max(1, len(cfg.profiles))
-    _tp(f'fase=exportar_base tope=900 detalle="Exporting {total_profiles} frozen base .bacodi profile(s)"')
+    _tp(f'fase=exportar_base detalle="Exporting {total_profiles} frozen base .bacodi profile(s)"')
     _tp(f'hecho=0 total={total_profiles} unidad=perfiles detalle="Starting export"')
 
     exported_files: list[str] = []

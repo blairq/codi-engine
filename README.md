@@ -136,6 +136,8 @@ Open `http://127.0.0.1:8090/` (or launch directly in **Google Colab** with persi
 | **[Guía de Entrenamiento Tool Tree (ES)](docs/es/tools/train.md)** | ES | Guía completa en español para diseñar, entrenar, recalibrar y publicar árboles `.toolpack` + `.codirouter` |
 | **[Architectural Upgrades & Roadmap (EN)](docs/en/roadmap-upgrades.md)** | EN | Mid-network Layer-16 routing, GBDT INT8 router, Hard-Example Boosting, Dual CDNV & Fisher-LDA `W1` whitening |
 | **[Hoja de Ruta y Upgrades (ES)](docs/es/roadmap-upgrades.md)** | ES | Ruteo en capa 16, router GBDT INT8, Hard-Example Boosting, CDNV doble y pre-acondicionado Fisher-LDA |
+| **[Historia Matemática CODI (ES)](docs/es/historia-matematica-codi.md)** | ES | Evolución matemática completa de 65+ ablaciones: Hadamard, `Exact-.bacodi`, `ASVD`, `Logit-KL`, `Readout Adapter` |
+| **[Paper: Detector Epistémico y Sueño Modular (ES)](docs/es/paper-detector-epistemico-sueno-codi.md)** | ES | Preprint matemático: trayectorias latentes $\gamma(x)$, 4 teoremas, 4 regímenes cognitivos y *Dream–Consolidate–Swap* |
 | **[Tool Tree Design Spec](docs/diseno-tool-tree-codi.md)** | ES | Low-level executable engineering specification for `CODITP01` & Tool Tree runtime |
 
 ---
