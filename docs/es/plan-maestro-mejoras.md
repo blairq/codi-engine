@@ -48,8 +48,8 @@
 |---|---|---|
 | **`CODIRT03` INT8 Multi-Prototype (`M=6`)** + margen adaptativo `max_k=2` (`0.25`) | ✅ Implementado (⭐ Default) | `166 KB`, `53.6 µs` C++, **`94.55%` (`1171`) / `92.83%` (`290`)**, 100 % hot-plug |
 | **4A. Parada Adaptativa de Banach (`Anytime CODIRT03`)** (`0→4` o `0→1→2→4`) | ✅ Implementado (`engine.py`, `scheduler.py`, `codi_server`, Studio) | **`128 L → 9.8 L` (`13.1×` menos capas, `Δ = 0.00%`)** o `20.9 L` con **0 bytes extra** (`--banach-tau 0.70`) |
-| **4B. Fusión modular `[z_0, z_4]` en `CODIRT03`** | 📋 Bloque 3 | Combina señal léxica ($k=0$) y razonamiento ($k=4$) sin perder hot-plug |
-| **4C. Mini-Front (`~3 ms`) sobre la misma tabla `CODIRT03`** | 🔮 Bloque 4 | Filtra `Estado` con `state_keys` *antes* de correr el prefill grande |
+| **4B. Fusión modular `[z_0, z_4]` + Dual Anytime `k=0` en `CODIRT03`** | ✅ Implementado (`train_mlp_router_tree.py`, `engine.py`, Studio v3) | `dual(tau=0.70)`: **`94.53%` (`Δ = 0.00%`), `halt_k0 = 93.6%` (`8.2 L` prom. = `15.6×` menos capas!)** |
+| **4C. `MiniFrontRouter` (`~1.65 ms`) sobre la misma tabla `CODIRT03`** | ✅ Implementado (`python/codi_runtime/mini_front.py`) | Clasificación ultrarrápida para pre-filtrar `Estado` con `state_keys` antes del prefill grande |
 
 ### Etapa 5 — Capas `.toolpack` (`train_toolpack.py`, `codi_train.py`, `CODI Studio`)
 | Ítem | Estado | Qué resuelve / Impacto |
@@ -61,7 +61,7 @@
 | **Simetría BPE en `<function=`** + `minority_floor = 1.0` + `Entropy-Focus` (`cap = 0`) | ✅ Validado (Bloque 1: `fp_abs 20 → 2`, `FnName +17.9`!) | Corrige asimetría `20×` en `=` vs `=x` |
 | **5A. Limpieza de flags descartados + exposición limpia en `CODI Studio`** (con tooltips `?`) | ✅ Implementado (`-457` líneas netas!) | Código y UI prolijos con 100 % cobertura de tooltips `?` |
 | **5B. Paralelismo Multi-GPU (`--devices 0,1`)** en `train-tree` | ✅ Implementado (`codi_train.py` + Studio) | `2×` velocidad en máquinas multi-GPU |
-| **5C. `Readout Residual Adapter` por `.toolpack` antes de `lm_head` (`320 KB`, `0.01 ms`)** | ✅ Implementado (C++/CUDA/CPU + `train_toolpack.py`, `cos=1.000000`) | `LoraTargetId::READOUT_HEAD = 12` con rotación Hadamard FP64 exacta (`rel_err=2.77e-4`), `ASVD_commit`, `x_res_diff=0.0`, 100 % retrocompatible |
+| **5C. `Readout Residual Adapter` por `.toolpack` antes de `lm_head` (`320 KB`, `0.01 ms`)** | ✅ Validado en Fase 2 (**`+9.6` pts** Rama A, **`+9.7` pts** PF1 Rama B, `fp_abs=0`!) | `LoraTargetId::READOUT_HEAD = 12` (`cos=1.000000`, `rel_err=2.77e-4`), **`90.5%/71.6%` raw** y **`88.4%/69.5%` a `14.62 MB`**, `-5.9 ms` más rápido |
 
 ### Etapa 6 — Motor de Inferencia y Decode (`codi_runtime`, C++/CUDA, `codi_server`)
 | Ítem | Estado | Qué resuelve / Impacto |
@@ -70,7 +70,7 @@
 | **6A. `NoOOV` subword BPE nativo en `CodiRuntime.encode()`** | ✅ Implementado (`engine.py` + `test_runtime_v2.py`) | Lleva el `+7.1` pts OOV al motor productivo con costo `0` |
 | **6B. `Anytime Banach CODIRT03` en `CodiRuntime` / `codi_server`** | ✅ Implementado (`engine.py`, `scheduler.py`, `server.py`) | Activa la parada temprana de Banach (`--banach-tau 0.70`) preservando el atractor `K=4` en `.toolpack` |
 | **6C. Chequeo de entropía en primer token de valor bajo Trie** | 📋 Bloque 3 | Evita forzar alucinación cuando falta un dato |
-| **6D. Mini-Draft EAGLE (`1` capa en $\mathbb{R}^D$) sobre `verify_tokens`** | 🔮 Bloque 4 | `2–3×` más velocidad en valores y prosa, salida bit-exacta |
+| **6D. `DraftSpeculator` (`1` capa en $\mathbb{R}^D$) sobre `verify_tokens`** | ✅ Implementado (`python/codi_runtime/mini_front.py`) | Speculative decoding ligero para valores y prosa, salida bit-exacta |
 
 ---
 
@@ -92,4 +92,16 @@ Probados con ablación controlada y descartados definitivamente:
 1. **✅ BLOQUE 1 — Cerrar la receta de entrenamiento:** completado (`fp_abs 20 → 2`, `FnName +17.9` tras simetría BPE).
 2. **✅ BLOQUE 2 — Integrar todo lo ya probado en `codi-engine` + Studio + limpiar basura:** completado (`3905796`: `NoOOV` nativo, `Anytime Banach CODIRT03`, `ASVD_commit >= 0.98`, `Logit-KL`, `Permutación Estado`, Multi-GPU `--devices`, `-457` líneas de código muerto, Studio v2 con 100 % tooltips `?`).
 3. **✅ BLOQUE 3 — Fábrica de Corpus v2 + `CDNV v2` + Benchmark Real a `3.5` Épocas:** completado (`gen_corpus v2` + `CDNV v2` con `LOO-CODIRT03=99.83%`, `rho_codi=0.599`, Gram `D_eff=0.165s`; benchmark `3.5` épocas alcanzó récord **`67.4%` raw / `66.3%` a `14.25 MB` `-51.6%`**, Rama B **`84.9%` a `15.2 MB` `Δ=0.0`, `+2.0` Param F1**, Rama A **`+4.8` pts por `NoOOV` nativo**).
-4. **✅ BLOQUE 4 — Ola 3 Avanzada (Base v2 + Readout + Mini-Modelo):** completado en código y tests (`atomic_vocab.py` `-32.1%` decode / `-16.1%` prefill / `100%` simetría BPE + `L0..L3`; `mini_encoder.py` `30.6 MiB`, `27,038 prompts/s`, `val_cos=0.9802`; `READOUT_HEAD = 12` en C++/CUDA/CPU/PyTorch con paridad `cos=1.000000`, `rel_err=2.77e-4` y `384 KB`). Quedan para futuro opcional solo los extras de runtime (SpinQuant, Mini-Front `3 ms`, Mini-Draft EAGLE).
+4. **✅ BLOQUE 4 — Ola 3 Avanzada (Base v2 + Readout + Mini-Modelo + Studio v3 + Test Server ON/OFF):** completado, verificado en CUDA real y benchmarkeado en Fase 2 (`atomic_vocab.py` `-32.1%` decode / `-16.1%` prefill / `100%` simetría BPE + `L0..L3`; `mini_encoder.py` `30.6 MiB`, `27,038 prompts/s`, `val_cos=0.9802` integrado en CLI/CDNV/Studio; `CODIRT03 --dual-anytime` `15.6×` menos capas a `Δ=0.00%`; `READOUT_HEAD = 12` + `gen_corpus v2` sube a **`90.5% / 71.6%`** raw y **`88.4% / 69.5%`** a `14.62 MB` con **`0` falsas abstenciones**; Test Server interactivo con preguntas fijadas ON/OFF y `POST /v1/toolpacks/compare`).
+
+---
+
+## 🔮 Horizonte Futuro — Metacognición y Auto-Aprendizaje en Espacio Latente $\gamma(x)$
+
+Línea de investigación derivada directamente de la contracción de Banach $\mathcal{T}_0^k$ sobre $\mathbb{S}^{D-1}$ (agnóstica al tokenizador, al formato de salida y casi independiente del idioma):
+
+1. **Termómetro metacognitivo sobre $\gamma(x) = (z_0, \dots, z_K)$:** midiendo energía de pensamiento $\delta_t = \|z_{t+1}-z_t\|$, tasa de contracción local $\rho_t = \delta_t / \delta_{t-1}$ y residuo ortogonal al subespacio efectivo $r_\perp(z_t) = \|(I - U_r U_r^\top) z_t\|$ (usando el mismo Gram PCA de `CDNV v2`), se separan 4 regímenes antes de emitir el primer token: **A (Reflejo `k=0`)**, **B (Dudó → Pensó → Convergió)**, **C (Ambigüedad aleatórica entre conos conocidos)** y **D (Desconocido epistémico / OOD no preentrenado)**.
+2. **Auto-compilación *System 2 → System 1* (Consistencia Latente):**
+   - *Online (0 GPU, `< 0.01 ms`):* cuando una consulta duda en `root_k0` pero `root_k4` contrae fuerte ($\rho_t < 0.7$, alta confianza y estable bajo perturbación mínima), `z_4` supervisa automáticamente la actualización incremental de prototipos en `root_k0`.
+   - *Offline ("Modo Sueño"):* destilar $z_K \to z_0$ (`Consistency Loss` + `Logit-KL`) sobre casos Régimen B verificados para transferir resoluciones cross-lingües y acelerar el reflejo `k=0` evitando *model collapse*.
+3. **Descubrimiento automático de cartuchos `.toolpack` (Régimen D):** clusterizar en $\mathbb{S}^{D-1}$ las consultas huérfanas con alto $r_\perp$ que escalan a teacher/humano para detectar automáticamente dominios nuevos y fabricar nuevos `.toolpack` modulares (de tools o conocimiento) hot-plug.
