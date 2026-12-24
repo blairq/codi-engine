@@ -101,9 +101,9 @@ Raíz (Nivel 1 — root.codirouter, parent="")
      - En vivo por HTTP (sin reiniciar): `POST /v1/router/config` con `{"disable_prose": true}` (o `false` para volver a permitir prosa)
      - En la Web UI: tildá **"Solo tools (bloquear prosa)"** en el panel Tool Tree
      - En C / Python API: `RouterConfig(disable_prose=True)` con `set_router_config(...)`
-2. **Nivel 1 — Derivación / Escalamiento como rama hermana dedicada:**
-   - Cuando un pedido requiere derivar a un modelo más grande o a un flujo externo mediante una llamada estructurada (p. ej. `<function=escalate_request>`), entrenalo como una rama propia de Nivel 1 (`--branch escalation`).
-   - Así compite limpiamente contra las ramas de dominio en el router raíz (y puede usarse como fallback ante baja confianza cuando no es prosa).
+2. **Escalamiento Zero-Shot vía Régimen Epistémico `D` (reemplaza cartuchos `escalate` supervisados):**
+   - Preferí el **Detector Epistémico** integrado (`codi_runtime.epistemic`) en lugar de entrenar una rama supervisada `escalate`. Las ramas negativas supervisadas intentan modelar el complemento infinito del dominio y suelen colisionar en CDNV con ramas reales; el Régimen `D` (`Frontera Epistémica`) detecta consultas OOD, cavidades inter-cluster y alta entropía factual en modo **Zero-Shot** mediante `r_perp_raw`, `d_maha_cls` y `h_payload`. Consultá la **[Guía del Detector Epistémico y Conocimiento](../detector-epistemico-y-conocimiento.md)**.
+   - Solo entrená una rama dedicada Nivel 1 (`--branch escalation`) si tu flujo requiere emitir explícitamente un `<function=escalate_request>` estructurado para un conjunto bien acotado de intenciones.
 3. **Hojas — Clarificación (`pedir_aclaracion` / `ask_clarification`) adentro de cada hoja `.toolpack`:**
    - Saber si falta un parámetro obligatorio (por ejemplo, fecha/hora en `calendar_create_event`, o rama destino en `git_merge`) depende de las entidades y el esquema de **esa** rama específica.
    - Incluí entre `10 %` y `20 %` de ejemplos de clarificación dentro del corpus de cada hoja `.toolpack` (ya sea mediante una herramienta estructurada `<function=pedir_aclaracion>` / `<function=ask_clarification>` o una pregunta breve y directa), evitando que el modelo adivine parámetros inexistentes o caiga erróneamente en prosa.
@@ -210,6 +210,23 @@ python3 tools/train/codi_train.py toolpack \
   --lora-r 16 --lora-alpha 16 \
   --epochs 3 --device cuda:0
 
+# Cartucho de conocimiento puro (--pack-mode knowledge: prosa libre, has_trie=False)
+# Declarar "mode": "knowledge" y "tools": [] en specs/tree_spec.json para incluirlo en train-tree
+python3 tools/train/codi_train.py toolpack \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --branch tech_manual \
+  --pack-mode knowledge \
+  --description "Manual técnico de referencia y procedimientos operativos" \
+  --data ./data/tech_manual/ \
+  --negatives ./data/prose_negatives.jsonl \
+  --output ./runs/toolpacks/tech_manual.toolpack \
+  --profile toolpack_std \
+  --lora-r 16 --lora-alpha 16 --epochs 4 \
+  --readout-adapter --readout-rank 32 \
+  --asvd-energy 0.98 \
+  --device cuda:0
+
 # Sub-rama jerárquica Nivel 2: devops/git (con --parent devops)
 python3 tools/train/codi_train.py toolpack \
   --base Qwen/Qwen3.5-4B \
@@ -243,12 +260,13 @@ python3 tools/train/train_mlp_router_tree.py \
   --dual-anytime \
   --device 0
 
-# Servir con parada temprana Anytime Banach CODIRT03:
-codi_server \
+# Servir con parada temprana Anytime Banach CODIRT03 + Detector Epistémico:
+python3 examples/codi_server/server.py \
   --model ./runs/base/base-w4_lm8_g32.bacodi \
   --toolpacks-dir ./runs/toolpacks \
   --router ./runs/routers/root.codirouter \
-  --banach-tau 0.70
+  --banach-tau 0.70 \
+  --epistemic-cal ./runs/routers/epistemic_cal.npz
 
 # Calibración conjunta liviana vía codi_train.py router:
 python3 tools/train/codi_train.py router \

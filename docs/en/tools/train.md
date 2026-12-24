@@ -101,9 +101,9 @@ Root (Level 1 — root.codirouter, parent="")
      - Live HTTP toggle (no restart): `POST /v1/router/config` with `{"disable_prose": true}` (or `false` to re-enable)
      - Web UI: check **"Solo tools (bloquear prosa)"** in the Tool Tree panel
      - C / Python API: `RouterConfig(disable_prose=True)` via `set_router_config(...)`
-2. **Derivation / Escalation belongs at Level 1:**
-   - If your application escalates complex reasoning or out-of-scope tasks to a larger model via a structured tool call (e.g., `<function=escalate_request>`), train it as a dedicated Level 1 branch (`--branch escalation`).
-   - It competes cleanly alongside domain branches at the root router without polluting prose or individual domain packs.
+2. **Zero-Shot Escalation via Epistemic Regime `D` (replaces supervised `escalate` cartridges):**
+   - Prefer the built-in **Epistemic Detector** (`codi_runtime.epistemic`) over training a supervised `escalate` branch. Supervised negative branches try to model the infinite complement of the domain and frequently collide in CDNV with real branches; Regime `D` (`Frontera Epistémica`) detects out-of-distribution queries, inter-cluster cavities, and high factual entropy **zero-shot** via `r_perp_raw`, `d_maha_cls`, and `h_payload`. See the **[Epistemic & Knowledge Guide](../epistemic-and-knowledge.md)**.
+   - Only add a dedicated Level 1 `escalation` `.toolpack` if your workflow specifically requires emitting a structured `<function=escalate_request>` tool call for a known, well-defined set of escalation intents.
 3. **Missing-data / clarification (`missing_info` / `ask_clarification`) belongs inside each leaf `.toolpack`:**
    - Whether a required parameter is missing depends on that leaf's specific tools and entities (for example, `calendar_create_event` missing a date/time, or `git_merge` missing a target branch).
    - Include `10–20%` clarification examples directly inside each leaf's training JSONL (either a structured `<function=ask_clarification>` call or a concise natural-language question) so the leaf handles incomplete prompts without misrouting to prose.
@@ -210,6 +210,23 @@ python3 tools/train/codi_train.py toolpack \
   --lora-r 16 --lora-alpha 16 \
   --epochs 3 --device cuda:0
 
+# Knowledge cartridge (--pack-mode knowledge: unconstrained prose, has_trie=False)
+# Declare "mode": "knowledge" and "tools": [] in specs/tree_spec.json to include in train-tree
+python3 tools/train/codi_train.py toolpack \
+  --base Qwen/Qwen3.5-4B \
+  --bacodi ./runs/base/base-w4_lm8_g32.bacodi \
+  --branch tech_manual \
+  --pack-mode knowledge \
+  --description "Technical reference manual and operating procedures" \
+  --data ./data/tech_manual/ \
+  --negatives ./data/prose_negatives.jsonl \
+  --output ./runs/toolpacks/tech_manual.toolpack \
+  --profile toolpack_std \
+  --lora-r 16 --lora-alpha 16 --epochs 4 \
+  --readout-adapter --readout-rank 32 \
+  --asvd-energy 0.98 \
+  --device cuda:0
+
 # Level 2 hierarchical sub-branch: devops/git (parent = "devops")
 python3 tools/train/codi_train.py toolpack \
   --base Qwen/Qwen3.5-4B \
@@ -243,12 +260,13 @@ python3 tools/train/train_mlp_router_tree.py \
   --dual-anytime \
   --device 0
 
-# Serve with Anytime Banach CODIRT03 halting:
-codi_server \
+# Serve with Anytime Banach CODIRT03 halting + Epistemic Detector:
+python3 examples/codi_server/server.py \
   --model ./runs/base/base-w4_lm8_g32.bacodi \
   --toolpacks-dir ./runs/toolpacks \
   --router ./runs/routers/root.codirouter \
-  --banach-tau 0.70
+  --banach-tau 0.70 \
+  --epistemic-cal ./runs/routers/epistemic_cal.npz
 
 # Lightweight linear/joint router calibration via codi_train.py router:
 python3 tools/train/codi_train.py router \
