@@ -17,6 +17,7 @@ with **CODI continuous latent reasoning (`K` steps)**, **hot-plug hierarchical T
 [![Vulkan](https://img.shields.io/badge/Vulkan-1.2%2F1.3%20Wave32%2F64%20%2B%20WMMA-AC162C?style=flat-square&logo=vulkan&logoColor=white)](docs/en/benchmarks.md)
 [![CPU Multi-ISA](https://img.shields.io/badge/CPU-AVX--512%20%7C%20AVX2%20%7C%20Scalar-F59E0B?style=flat-square)](docs/en/benchmarks.md)
 [![Tool Tree](https://img.shields.io/badge/Tool%20Tree-Hot--Plug%201..4%20Levels-8B5CF6?style=flat-square)](docs/en/architecture.md)
+[![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(%3C%242k%2Fmo%20Free)-0EA5E9?style=flat-square)](LICENSE)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blairq/codi-engine/blob/master/examples/codi_studio/colab.ipynb)
 
 **[Full English Docs](docs/en/README.md)** · **[Documentación en Español](docs/es/README.md)** · **[codi-studio Guide (EN)](docs/en/tools/studio.md)** · **[Guía codi-studio (ES)](docs/es/tools/studio.md)**
@@ -136,3 +137,12 @@ Open `http://127.0.0.1:8090/` (or launch directly in **Google Colab** with persi
 | **[Architectural Upgrades & Roadmap (EN)](docs/en/roadmap-upgrades.md)** | EN | Mid-network Layer-16 routing, GBDT INT8 router, Hard-Example Boosting, Dual CDNV & Fisher-LDA `W1` whitening |
 | **[Hoja de Ruta y Upgrades (ES)](docs/es/roadmap-upgrades.md)** | ES | Ruteo en capa 16, router GBDT INT8, Hard-Example Boosting, CDNV doble y pre-acondicionado Fisher-LDA |
 | **[Tool Tree Design Spec](docs/diseno-tool-tree-codi.md)** | ES | Low-level executable engineering specification for `CODITP01` & Tool Tree runtime |
+
+---
+
+## License
+
+`codi-engine` is dual-licensed under the **[CODI Engine Source-Available License v1.0](LICENSE)**:
+
+- **Free (Community & Small Commercial):** Free for personal, academic, research, and commercial use as long as aggregate gross revenue attributable to deployments using `codi-engine` does **not exceed USD 2,000/month**.
+- **Commercial Per-Token License (`> USD 2,000/month`):** Deployments exceeding USD 2,000/month require a usage-based **per-token Commercial License** (see [COMMERCIAL.md](COMMERCIAL.md)). Contact **`ortegajorge@gmail.com`** for commercial licensing.

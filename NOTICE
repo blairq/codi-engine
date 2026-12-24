@@ -1,0 +1,13 @@
+codi-engine
+Copyright (c) 2026 Jorge Ortega <ortegajorge@gmail.com>
+
+This software is licensed under the CODI Engine Source-Available License v1.0
+(see the LICENSE and COMMERCIAL.md files in the root of this repository).
+
+- Free for personal, academic, research, and commercial use up to USD 2,000/month
+  in aggregate gross revenue.
+- Commercial deployments exceeding USD 2,000/month require a Commercial Per-Token
+  License from Jorge Ortega (ortegajorge@gmail.com).
+
+Third-party pretrained model weights (such as Qwen3.5) and external dependencies
+remain subject to their own respective licenses.
