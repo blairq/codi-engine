@@ -105,3 +105,13 @@ Línea de investigación derivada directamente de la contracción de Banach $\ma
    - *Online (0 GPU, `< 0.01 ms`):* cuando una consulta duda en `root_k0` pero `root_k4` contrae fuerte ($\rho_t < 0.7$, alta confianza y estable bajo perturbación mínima), `z_4` supervisa automáticamente la actualización incremental de prototipos en `root_k0`.
    - *Offline ("Modo Sueño"):* destilar $z_K \to z_0$ (`Consistency Loss` + `Logit-KL`) sobre casos Régimen B verificados para transferir resoluciones cross-lingües y acelerar el reflejo `k=0` evitando *model collapse*.
 3. **Descubrimiento automático de cartuchos `.toolpack` (Régimen D):** clusterizar en $\mathbb{S}^{D-1}$ las consultas huérfanas con alto $r_\perp$ que escalan a teacher/humano para detectar automáticamente dominios nuevos y fabricar nuevos `.toolpack` modulares (de tools o conocimiento) hot-plug.
+
+---
+
+## 🔧 TODO Interno Pendiente — Rotaciones Optimizadas (`SpinQuant` vs Hadamard Fijo)
+
+- **Contexto:** Hoy nuestra implementación usa rotación **Hadamard fija** ($Q_{\mathrm{res}} = H S$, estilo QuaRot: `0` calibración previa, transformada rápida $O(D\log D)$, `cos = 0.9997` en `W4_g32`, aunque deja un residuo de cuantización $\|\eta_q\| \approx 0.0245$ — mayor en perfiles `W3` / `E8P 2-bit`).
+- **Oportunidad (`SpinQuant` — Cayley-SGD sobre $R_1 \in SO(D)$):** reemplazar las rotaciones fijas por rotaciones ortogonales **aprendidas offline sobre un muestreo pequeño de calibración** (`~128–256` textos representativos durante `prepare-base`):
+  - **100% compatible con toda nuestra teoría:** como $R_1 \in O(D)$ sigue siendo estrictamente ortogonal, el **Teorema 1** (invarianza de trayectoria CODI y Detector Epistémico), `CODIRT03`, `.toolpack` y `READOUT_HEAD = 12` se mantienen exactos sin cambiar las matemáticas.
+  - **Impacto esperado:** menor error de cuantización $\|\eta_q\|$ (especialmente crítico en `E8P 2-bit` / `W3`), menor piso de ruido en el residuo ortogonal $r_\perp^{\mathrm{raw}}$ del Detector Epistémico, y posible ganancia extra en fidelidad base de prosa + tools.
+  - **Trade-off a evaluar en ablación:** `prepare-base` suma ~2–3 min de calibración Cayley-SGD + almacenamiento de $R_1$ (`~12.5 MB` FP16 denso o factorizado en bloques ortogonales en el header `.bacodi`) y costo de rotación de *embeddings*/`lm_head` frente a FWHT $O(D\log D)$ — conviene evaluar si el salto en `W4_g32` y `E8P 2-bit` justifica reemplazar Hadamard fijo por defecto o dejarlo como perfil `--rotation spinquant`.
