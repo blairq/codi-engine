@@ -72,6 +72,8 @@ class PrepareBaseConfig:
     sign_seed: int = 20260924
     device: str = "cuda:0"
     use_chat_template: bool = False
+    atomic_tool_tokens: bool = False
+    atomic_json_tokens: bool = True
     # Optional lightweight generic CODI pre-tuning hyperparameters (only if data_path is given)
     pretune_epochs: float = 1.0
     pretune_lr: float = 1e-4
@@ -244,6 +246,48 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
     _tp('hecho=0 total=2 unidad=pasos detalle="Loading tokenizer"')
     tokenizer = AutoTokenizer.from_pretrained(cfg.base_model)
 
+    effective_base_model = cfg.base_model
+    atomic_audit: Optional[dict[str, Any]] = None
+    atomic_savings: Optional[dict[str, float]] = None
+    if cfg.atomic_tool_tokens:
+        from .atomic_vocab import add_atomic_tool_tokens, measure_token_savings
+
+        tokenizer_before = AutoTokenizer.from_pretrained(cfg.base_model)
+        model_atomic = AutoModelForCausalLM.from_pretrained(
+            cfg.base_model, dtype=torch.bfloat16, device_map="cpu"
+        )
+        atomic_audit = add_atomic_tool_tokens(
+            tokenizer,
+            model_atomic,
+            include_json=bool(cfg.atomic_json_tokens),
+        )
+        sample_xml = [t for t in _NEUTRAL_CALIB_TEXTS if "<tool_call>" in t]
+        sample_json = [
+            'State: {"active":true,"locked":false,"items":[{"id":"a","ok":true},{"id":"b","ok":false}]}',
+            'Estado: {"ready":true,"busy":false,"nodes":[{"name":"n1","on":true},{"name":"n2","on":false}]}',
+        ]
+        atomic_savings = measure_token_savings(
+            tokenizer_before,
+            tokenizer,
+            sample_xml,
+            json_samples=sample_json if cfg.atomic_json_tokens else None,
+        )
+        print(
+            f"[prepare-base] Atomic vocab: +{len(atomic_audit['added_tokens'])} tokens "
+            f"({atomic_audit['old_vocab_size']} -> {atomic_audit['new_vocab_size']}, "
+            f"fvt={atomic_audit['fvt_initialized']}, "
+            f"xml_save={atomic_savings['xml_reduction_pct']:.1f}%, "
+            f"json_save={atomic_savings['json_reduction_pct']:.1f}%, "
+            f"bpe_sym={atomic_savings['bpe_symmetry_pct']:.1f}%)",
+            flush=True,
+        )
+        base_atomic_dir = out_dir / "base_atomic"
+        base_atomic_dir.mkdir(parents=True, exist_ok=True)
+        model_atomic.save_pretrained(str(base_atomic_dir))
+        tokenizer.save_pretrained(str(base_atomic_dir))
+        del model_atomic
+        effective_base_model = str(base_atomic_dir)
+
     extra_examples: list[CorpusExample] = []
     vocab_src = cfg.vocab_corpus or cfg.data_path
     if vocab_src:
@@ -267,7 +311,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
     # ------------------------------------------------------------------
     _tp('fase=pretuning_codi tope=3600 detalle="Optional neutral CODI pre-tuning"')
     base_merged_dir = out_dir / "base_merged"
-    hf_source_for_export = cfg.base_model
+    hf_source_for_export = effective_base_model
 
     if cfg.data_path and cfg.codi_steps > 0:
         from peft import PeftModel
@@ -276,7 +320,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
         _tp('hecho=0 total=2 unidad=pasos detalle="Training neutral CODI LoRA"')
         tmp_adapter_dir = out_dir / "pretune_adapter"
         tcfg = TrainConfig(
-            base_model=cfg.base_model,
+            base_model=effective_base_model,
             data_path=cfg.data_path,
             output_dir=str(tmp_adapter_dir),
             codi_steps=cfg.codi_steps,
@@ -291,7 +335,7 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
         )
         adapter_out = train_lora(tcfg)
         _tp('hecho=1 total=2 unidad=pasos detalle="Merging neutral CODI LoRA into base_merged/"')
-        model_m = AutoModelForCausalLM.from_pretrained(cfg.base_model, dtype=torch.bfloat16, device_map="cpu")
+        model_m = AutoModelForCausalLM.from_pretrained(effective_base_model, dtype=torch.bfloat16, device_map="cpu")
         model_m = PeftModel.from_pretrained(model_m, str(adapter_out))
         model_m = model_m.merge_and_unload()
         base_merged_dir.mkdir(parents=True, exist_ok=True)
@@ -403,7 +447,13 @@ def prepare_base_model(cfg: PrepareBaseConfig) -> dict[str, Any]:
         "codi_k": int(cfg.codi_steps),
         "active_vocab_size": len(active_vocab),
         "prefix_snapshot": not bool(cfg.no_prefix_snapshot),
+        "atomic_tool_tokens": bool(cfg.atomic_tool_tokens),
+        "atomic_json_tokens": bool(cfg.atomic_json_tokens),
     }
+    if atomic_audit is not None:
+        base_meta["atomic_vocab_audit"] = atomic_audit
+    if atomic_savings is not None:
+        base_meta["atomic_vocab_savings"] = atomic_savings
     meta_path = out_dir / "base_meta.json"
     meta_path.write_text(json.dumps(base_meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     _tp(f'resultado="ok exportar_base: {len(exported_files)} profile(s) -> {meta_path.name}"')
