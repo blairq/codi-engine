@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import math
 import queue
 import re
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
@@ -17,11 +18,14 @@ from .epistemic import (
     EpistemicTelemetry,
     ExperienceStore,
     classify_input_modality,
+    compute_behavioral_metrics,
     generate_episode_id,
     is_payload_token,
     is_payload_token_for_modality,
 )
 from .metrics import PrometheusMetrics, StepTelemetryEvent
+from .schema_constrainer import is_structural_intervention
+from .state_filter import split_state_and_intent
 from .state_validator import validate_tool_call_against_state
 
 
@@ -46,6 +50,14 @@ class GenerationResult:
     epistemic: dict[str, Any] | None = None
     episode_id: str = ""
     state_validation: dict[str, Any] | None = None
+    used_trie: bool = False
+    trie_tokens_accepted: int = 0
+    prefix_cache_hit: bool = False
+    prefix_cached_tokens: int = 0
+    schema_interventions: int = 0
+    schema_interventions_structural: int = 0
+    schema_intervention_log: list[dict[str, Any]] = field(default_factory=list)
+    early_stop_pathology: str = ""
 
     def metrics_dict(self) -> dict[str, object]:
         d: dict[str, object] = {
@@ -55,18 +67,28 @@ class GenerationResult:
             "batch_mode": self.batch_mode,
             "slot_id": self.slot_id,
             "max_batch_seen": self.max_batch_seen,
+            "used_trie": bool(self.used_trie),
+            "trie_tokens_accepted": int(self.trie_tokens_accepted),
+            "prefix_cache_hit": bool(self.prefix_cache_hit),
+            "prefix_cached_tokens": int(self.prefix_cached_tokens),
+            "schema_interventions": int(self.schema_interventions),
+            "schema_interventions_structural": int(self.schema_interventions_structural),
             "routed_packs": [
                 {"name": str(p["name"]), "weight": round(float(p["weight"]), 4)}
                 for p in self.routed_packs
             ],
             "router_confidence": round(float(self.router_confidence), 4),
         }
+        if self.early_stop_pathology:
+            d["early_stop_pathology"] = str(self.early_stop_pathology)
         if self.banach_steps_used is not None:
             d["banach_steps_used"] = int(self.banach_steps_used)
         if self.epistemic is not None:
             d["epistemic_telemetry"] = self.epistemic
         if self.state_validation is not None:
             d["state_validation"] = self.state_validation
+        if self.schema_intervention_log:
+            d["schema_intervention_log"] = list(self.schema_intervention_log)
         return d
 
 
@@ -148,6 +170,66 @@ class _ActiveSlot:
     _clean_prefix_idx: int = 0
     _think_prefix_resolved: bool = False
     user_prompt_hint: str = ""
+    trie_tokens_accepted: int = 0
+    prefix_cache_hit: bool = False
+    prefix_cached_tokens: int = 0
+    schema_interventions: int = 0
+    schema_interventions_structural: int = 0
+    schema_intervention_log: list[dict[str, Any]] = field(default_factory=list)
+    early_stop_pathology: str = ""
+    think_tokens_total: int = 0
+    _think_active: bool = False
+    h_n: int = 0
+    h_sum_t: float = 0.0
+    h_sum_t2: float = 0.0
+    h_sum_y: float = 0.0
+    h_sum_ty: float = 0.0
+
+
+def _push_entropy(slot: _ActiveSlot, t_idx: int, h_val: float) -> None:
+    """O(1) online OLS accumulator update for per-token logit entropy."""
+    y_f = float(h_val)
+    if not math.isfinite(y_f) or y_f < 0.0:
+        return
+    t_f = float(max(0, int(t_idx)))
+    slot.h_n += 1
+    slot.h_sum_t += t_f
+    slot.h_sum_t2 += t_f * t_f
+    slot.h_sum_y += y_f
+    slot.h_sum_ty += t_f * y_f
+
+
+def _entropy_stats(slot: _ActiveSlot) -> tuple[float, float]:
+    """Compute `(h_mean, h_slope)` in O(1) from online OLS accumulators."""
+    n = int(slot.h_n)
+    if n <= 0:
+        return 0.0, 0.0
+    h_mean = slot.h_sum_y / float(n)
+    if n < 2:
+        return float(h_mean), 0.0
+    denom = float(n) * slot.h_sum_t2 - slot.h_sum_t * slot.h_sum_t
+    if abs(denom) <= 1e-9:
+        return float(h_mean), 0.0
+    h_slope = (float(n) * slot.h_sum_ty - slot.h_sum_t * slot.h_sum_y) / denom
+    return float(h_mean), float(h_slope)
+
+
+def _check_live_pathology_stop(slot: _ActiveSlot) -> str | None:
+    """Opt-in live online pathology early-stop check during decoding."""
+    max_tok = max(1, int(slot.request.max_tokens))
+    if (
+        slot.think_tokens_total >= max(24, int(0.65 * max_tok))
+        and "</think>" not in slot.raw_gen_text
+    ):
+        return "overthink"
+    if slot.is_tool_call and slot.raw_gen_text.count("<function=") >= 3:
+        return "loop"
+    if len(slot.gen_ids) >= 24:
+        tail = slot.gen_ids[-24:]
+        ngrams = [tuple(tail[i : i + 4]) for i in range(len(tail) - 3)]
+        if ngrams and (1.0 - float(len(set(ngrams))) / float(len(ngrams))) >= 0.50:
+            return "loop"
+    return None
 
 
 _EMPTY_THINK_PREFIX_RE = re.compile(r"^\s*<think>\s*</think>\s*")
@@ -192,11 +274,23 @@ class ContinuousBatchScheduler:
         *,
         trie_max_draft: int = 6,
         banach_tau: float = 0.70,
+        idle_hibernate_sec: float = 0.0,
+        vram_pressure_mb: int = 0,
+        enable_session_cache: bool = True,
+        session_cache_min_tokens: int = 24,
+        session_cache_max_entries: int = 8,
+        enable_live_pathology_stop: bool = False,
     ):
         self.runtime = runtime
         self.metrics = metrics or PrometheusMetrics()
         self.trie_max_draft = int(trie_max_draft)
         self.banach_tau = float(banach_tau)
+        self.idle_hibernate_sec = max(0.0, float(idle_hibernate_sec))
+        self.vram_pressure_mb = max(0, int(vram_pressure_mb))
+        self.enable_session_cache = bool(enable_session_cache)
+        self.session_cache_min_tokens = max(4, int(session_cache_min_tokens))
+        self.session_cache_max_entries = max(1, min(32, int(session_cache_max_entries)))
+        self.enable_live_pathology_stop = bool(enable_live_pathology_stop)
 
         self.metrics.set_model_memory(
             weights_bytes=int(runtime.info.vram_weights_bytes),
@@ -214,6 +308,171 @@ class ContinuousBatchScheduler:
         self._telemetry_lock = threading.Lock()
         self._telemetry_ring: deque[StepTelemetryEvent] = deque(maxlen=200)
         self.experience_store = ExperienceStore()
+
+        # Power / Hibernate management
+        self._active_count: int = 0
+        self._last_activity_at: float = time.monotonic()
+        self._hibernate_count: int = 0
+        self._hibernated_since: float = 0.0
+        self._last_hibernate_reason: str = ""
+        self._last_wake_ms: float = 0.0
+
+        # Session Prefix Snapshot LRU Cache: (restore_prefix, tuple(token_ids)) -> native state_id
+        self._prefix_cache: OrderedDict[tuple[bool, tuple[int, ...]], int] = OrderedDict()
+        self._prefix_cache_hits: int = 0
+        self._prefix_cache_misses: int = 0
+        self._prefix_cache_saved_tokens: int = 0
+
+    def power_status(self) -> dict[str, Any]:
+        return {
+            "hibernated": self.runtime.is_hibernated(),
+            "idle_hibernate_sec": round(self.idle_hibernate_sec, 2),
+            "vram_pressure_mb": int(self.vram_pressure_mb),
+            "hibernate_count": int(self._hibernate_count),
+            "hibernated_since": round(self._hibernated_since, 3) if self._hibernated_since else 0.0,
+            "last_hibernate_reason": self._last_hibernate_reason,
+            "last_wake_ms": round(self._last_wake_ms, 2),
+            "active_slots": int(self._active_count),
+        }
+
+    def session_cache_stats(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enable_session_cache),
+            "entries": len(self._prefix_cache),
+            "max_entries": int(self.session_cache_max_entries),
+            "hits": int(self._prefix_cache_hits),
+            "misses": int(self._prefix_cache_misses),
+            "saved_tokens": int(self._prefix_cache_saved_tokens),
+        }
+
+    def clear_session_cache(self) -> None:
+        with self._cond:
+            self._prefix_cache.clear()
+            try:
+                self.runtime.clear_slot_states()
+            except Exception:
+                pass
+
+    def _do_hibernate_locked(self, reason: str) -> bool:
+        if self.runtime.is_hibernated():
+            return True
+        ok = self.runtime.hibernate()
+        if ok:
+            self._hibernate_count += 1
+            self._hibernated_since = time.time()
+            self._last_hibernate_reason = str(reason)
+        return ok
+
+    def _do_wake_locked(self) -> bool:
+        if not self.runtime.is_hibernated():
+            return True
+        t0 = time.perf_counter()
+        ok = self.runtime.wake()
+        self._last_wake_ms = (time.perf_counter() - t0) * 1000.0
+        if ok:
+            self._hibernated_since = 0.0
+            self._last_activity_at = time.monotonic()
+            self.metrics.set_model_memory(
+                weights_bytes=int(self.runtime.info.vram_weights_bytes),
+                state_bytes=int(self.runtime.info.vram_state_bytes),
+                slots_max=self.runtime.max_slots,
+            )
+        return ok
+
+    def hibernate_now(self, reason: str = "manual") -> dict[str, Any]:
+        with self._cond:
+            if self._active_count > 0 or self._waiting:
+                return {"busy": True, **self.power_status()}
+            self._do_hibernate_locked(reason)
+            return {"busy": False, **self.power_status()}
+
+    def wake_now(self) -> dict[str, Any]:
+        with self._cond:
+            self._do_wake_locked()
+            return self.power_status()
+
+    def _save_prefix_snapshot(self, slot_id: int, restore_prefix: bool, token_ids: list[int]) -> None:
+        if not self.enable_session_cache or len(token_ids) < self.session_cache_min_tokens:
+            return
+        key = (bool(restore_prefix), tuple(int(t) for t in token_ids))
+        if key in self._prefix_cache:
+            self._prefix_cache.move_to_end(key)
+            return
+        state_id = self.runtime.save_slot_state(slot_id)
+        if state_id is None or state_id <= 0:
+            return
+        while len(self._prefix_cache) >= self.session_cache_max_entries:
+            _, old_sid = self._prefix_cache.popitem(last=False)
+            try:
+                self.runtime.drop_slot_state(old_sid)
+            except Exception:
+                pass
+        self._prefix_cache[key] = int(state_id)
+
+    def _prefill_with_session_cache(
+        self,
+        sid: int,
+        prompt_ids: list[int],
+        restore_prefix: bool,
+        hint: str,
+        prompt_text: str | None = None,
+    ) -> tuple[bool, int]:
+        """Prefill `slot_id`, restoring the longest matching Host-RAM prefix snapshot when available."""
+        if self.enable_session_cache and len(prompt_ids) >= self.session_cache_min_tokens and self._prefix_cache:
+            best_key: tuple[bool, tuple[int, ...]] | None = None
+            best_len = 0
+            for key in list(self._prefix_cache.keys()):
+                k_rp, k_toks = key
+                if k_rp != bool(restore_prefix):
+                    continue
+                kl = len(k_toks)
+                if kl > len(prompt_ids) or kl <= best_len:
+                    continue
+                if tuple(prompt_ids[:kl]) == k_toks:
+                    best_key = key
+                    best_len = kl
+            if best_key is not None:
+                state_id = self._prefix_cache.get(best_key)
+                if state_id is not None and self.runtime.restore_slot_state(sid, state_id):
+                    self._prefix_cache.move_to_end(best_key)
+                    self._prefix_cache_hits += 1
+                    self._prefix_cache_saved_tokens += best_len
+                    delta = prompt_ids[best_len:]
+                    if delta:
+                        self.runtime.prefill_slot(sid, delta)
+                        self._save_prefix_snapshot(sid, restore_prefix, prompt_ids)
+                    return True, best_len
+                else:
+                    self._prefix_cache.pop(best_key, None)
+
+        if self.enable_session_cache and len(prompt_ids) >= self.session_cache_min_tokens:
+            self._prefix_cache_misses += 1
+        self.runtime.reset_slot(sid, restore_prefix=restore_prefix)
+
+        # If prompt includes a leading JSON State/Estado block followed by intent, split & cache the state prefix
+        did_split = False
+        if self.enable_session_cache and prompt_text and hint:
+            st_obj, raw_state_pfx, clean_intent = split_state_and_intent(hint)
+            if st_obj is not None and raw_state_pfx and clean_intent:
+                pos = prompt_text.find(raw_state_pfx)
+                if pos >= 0:
+                    cut = pos + len(raw_state_pfx)
+                    pfx_ids = self.runtime.encode(prompt_text[:cut])
+                    tail_ids = self.runtime.encode(prompt_text[cut:])
+                    if (
+                        len(pfx_ids) >= self.session_cache_min_tokens
+                        and len(tail_ids) > 0
+                        and (pfx_ids + tail_ids) == prompt_ids
+                    ):
+                        self.runtime.prefill_slot(sid, pfx_ids)
+                        self._save_prefix_snapshot(sid, restore_prefix, pfx_ids)
+                        self.runtime.prefill_slot(sid, tail_ids)
+                        did_split = True
+
+        if not did_split:
+            self.runtime.prefill_slot(sid, prompt_ids)
+        self._save_prefix_snapshot(sid, restore_prefix, prompt_ids)
+        return False, 0
 
     def get_recent_telemetry(self, limit: int = 100) -> list[dict[str, Any]]:
         n = max(1, min(200, int(limit)))
@@ -356,7 +615,23 @@ class ContinuousBatchScheduler:
         try:
             raw_piece = self.runtime.decode([tok_id], skip_special_tokens=False)
             slot.last_raw_tok = raw_piece
+            prev_len = len(slot.raw_gen_text)
             slot.raw_gen_text += raw_piece
+            tail_window = slot.raw_gen_text[max(0, prev_len - 16) :]
+            has_open_think = "<think>" in raw_piece or (not slot._think_active and "<think>" in tail_window and "</think>" not in tail_window.split("<think>")[-1])
+            has_close_think = "</think>" in raw_piece or (slot._think_active and "</think>" in tail_window)
+            if has_open_think:
+                slot._think_active = True
+                slot.in_think_block = True
+            if slot._think_active and not has_close_think:
+                inner = raw_piece.replace("<think>", "") if "<think>" in raw_piece else raw_piece
+                if slot.think_tokens_total > 0 or (inner.strip() and not has_open_think):
+                    slot.think_tokens_total += 1
+                elif has_open_think and "<think>" in raw_piece and inner.strip():
+                    slot.think_tokens_total += 1
+            if has_close_think:
+                slot._think_active = False
+                slot.in_think_block = False
         except Exception:
             slot.last_raw_tok = ""
 
@@ -432,6 +707,39 @@ class ContinuousBatchScheduler:
         else:
             batch_mode = "single"
 
+        state_val_dict: dict[str, Any] | None = None
+        if slot.is_tool_call and slot.user_prompt_hint:
+            hint_low = slot.user_prompt_hint.lower()
+            if "state:" in hint_low or "estado:" in hint_low:
+                try:
+                    sv = validate_tool_call_against_state(
+                        slot.user_prompt_hint,
+                        final_text.strip(),
+                        auto_rewrite=False,
+                    )
+                    if not sv.get("valid", True):
+                        state_val_dict = {
+                            "valid": False,
+                            "violations": sv.get("violations", []),
+                        }
+                except Exception:
+                    pass
+
+        grounding_violations = len(state_val_dict["violations"]) if state_val_dict else 0
+        h_mean_val, h_slope_val = _entropy_stats(slot)
+        beh_metrics = compute_behavioral_metrics(
+            slot.gen_ids,
+            slot.raw_gen_text or final_text,
+            max_tokens=slot.request.max_tokens,
+            finish_reason=finish_reason,
+            schema_interventions=slot.schema_interventions,
+            schema_interventions_structural=slot.schema_interventions_structural,
+            think_tokens_total=slot.think_tokens_total,
+            h_mean=h_mean_val,
+            h_slope=h_slope_val,
+            grounding_violations=grounding_violations,
+        )
+
         epistemic_dict: dict[str, Any] | None = None
         ep_id_out = ""
         if slot.request.include_epistemic:
@@ -463,6 +771,8 @@ class ContinuousBatchScheduler:
                         h_payload_token="" if slot.routed_packs else "CODI",
                         js_readout=None,
                         episode_id=slot.request.episode_id or generate_episode_id(),
+                        is_tool_call=slot.is_tool_call,
+                        **beh_metrics,
                     )
                 else:
                     router_table = getattr(self.runtime, "_main_router_table", None) or getattr(
@@ -498,6 +808,8 @@ class ContinuousBatchScheduler:
                         output_modality=slot.output_modality,
                         h_value=slot.h_value,
                         h_value_token=slot.h_value_token,
+                        is_tool_call=slot.is_tool_call,
+                        **beh_metrics,
                     )
                 epistemic_dict = tel.to_dict()
                 ep_id_out = tel.episode_id
@@ -513,25 +825,26 @@ class ContinuousBatchScheduler:
                     epistemic=tel,
                     routed_packs=list(slot.routed_packs),
                     z_traj=slot.z_traj,
+                    schema_interventions=slot.schema_interventions,
+                    schema_intervention_log=slot.schema_intervention_log,
                 )
-
-        state_val_dict: dict[str, Any] | None = None
-        if slot.is_tool_call and slot.user_prompt_hint:
-            hint_low = slot.user_prompt_hint.lower()
-            if "state:" in hint_low or "estado:" in hint_low:
-                try:
-                    sv = validate_tool_call_against_state(
-                        slot.user_prompt_hint,
-                        final_text.strip(),
-                        auto_rewrite=False,
-                    )
-                    if not sv.get("valid", True):
-                        state_val_dict = {
-                            "valid": False,
-                            "violations": sv.get("violations", []),
-                        }
-                except Exception:
-                    pass
+        if epistemic_dict is None and slot.schema_interventions > 0:
+            ep_id_out = slot.request.episode_id or generate_episode_id()
+            rec_msgs = (
+                slot.request.messages
+                if slot.request.messages is not None
+                else ([{"role": "user", "content": slot.request.prompt or ""}] if slot.request.prompt else [])
+            )
+            rpack_name = str(slot.routed_packs[0]["name"]) if slot.routed_packs else "prose"
+            self.experience_store.record(
+                ep_id_out,
+                messages=rec_msgs,
+                output_text=final_text.strip(),
+                epistemic={"episode_id": ep_id_out, "regime": "C", "routed_pack": rpack_name},
+                routed_packs=list(slot.routed_packs),
+                schema_interventions=slot.schema_interventions,
+                schema_intervention_log=slot.schema_intervention_log,
+            )
 
         res = GenerationResult(
             request_id=slot.request.request_id,
@@ -553,8 +866,17 @@ class ContinuousBatchScheduler:
             epistemic=epistemic_dict,
             episode_id=ep_id_out,
             state_validation=state_val_dict,
+            used_trie=bool(slot.used_trie),
+            trie_tokens_accepted=int(slot.trie_tokens_accepted),
+            prefix_cache_hit=bool(slot.prefix_cache_hit),
+            prefix_cached_tokens=int(slot.prefix_cached_tokens),
+            schema_interventions=int(slot.schema_interventions),
+            schema_interventions_structural=int(slot.schema_interventions_structural),
+            schema_intervention_log=list(slot.schema_intervention_log),
+            early_stop_pathology=str(slot.early_stop_pathology),
         )
         slot.request.result = res
+        self._last_activity_at = time.monotonic()
         self.metrics.observe_e2e(total_s)
         self.metrics.inc_request("ok")
         slot.request.token_queue.put(StreamChunk(done=True, result=res))
@@ -573,9 +895,10 @@ class ContinuousBatchScheduler:
         eos_ids = self.runtime.eos_ids
 
         while True:
-            # 1. Wait for work if idle
+            # 1. Wait for work if idle (with auto-hibernate / VRAM pressure watcher)
             with self._cond:
                 while not active and not self._waiting and not self._stop_flag:
+                    self._active_count = 0
                     self.metrics.set_queue_state(
                         running=0,
                         waiting=0,
@@ -583,7 +906,27 @@ class ContinuousBatchScheduler:
                         slots_used=0,
                         slots_max=max_slots,
                     )
-                    self._cond.wait(timeout=0.5)
+                    if not self.runtime.is_hibernated():
+                        idle_for = time.monotonic() - self._last_activity_at
+                        if self.idle_hibernate_sec > 0.0 and idle_for >= self.idle_hibernate_sec:
+                            try:
+                                self._do_hibernate_locked("idle_timeout")
+                            except Exception:
+                                pass
+                        elif self.vram_pressure_mb > 0:
+                            try:
+                                mem = self.runtime.get_system_memory_info()
+                                free_mb = int(mem.get("vram_free_mb") or 0)
+                                if 0 < free_mb < self.vram_pressure_mb:
+                                    self._do_hibernate_locked("vram_pressure")
+                            except Exception:
+                                pass
+                    wait_to = (
+                        min(0.5, max(0.05, self.idle_hibernate_sec / 4.0))
+                        if self.idle_hibernate_sec > 0.0
+                        else 0.5
+                    )
+                    self._cond.wait(timeout=wait_to)
                 if self._stop_flag and not active and not self._waiting:
                     break
 
@@ -594,6 +937,19 @@ class ContinuousBatchScheduler:
                     sid = free_slots.pop(0)
                     to_admit.append((sid, req))
                 waiting_count = len(self._waiting)
+                if to_admit:
+                    self._active_count = len(active) + len(to_admit)
+                    self._last_activity_at = time.monotonic()
+                    if self.runtime.is_hibernated():
+                        try:
+                            self._do_wake_locked()
+                        except Exception as wake_exc:
+                            for sid_w, req_w in to_admit:
+                                free_slots.append(sid_w)
+                                self._fail_request(req_w, wake_exc)
+                            free_slots.sort()
+                            to_admit = []
+                            self._active_count = len(active)
 
             # 2. Prefill newly admitted slots + batched CODI step
             admitted_slots: list[_ActiveSlot] = []
@@ -601,10 +957,22 @@ class ContinuousBatchScheduler:
             for sid, req in to_admit:
                 try:
                     prompt_ids, restore_prefix, hint = self._prepare_prompt(req)
+                    prompt_text_for_split: str | None = None
+                    if req.prompt_ids is None:
+                        if req.messages is not None:
+                            prompt_text_for_split, _ = self.runtime.format_chat_prompt(
+                                req.messages, use_prefix_snapshot=req.use_prefix_snapshot
+                            )
+                        elif req.prompt is not None:
+                            prompt_text_for_split, _ = self.runtime.format_chat_prompt(
+                                [{"role": "user", "content": req.prompt}],
+                                use_prefix_snapshot=req.use_prefix_snapshot,
+                            )
                     self.metrics.add_prompt_tokens(len(prompt_ids))
                     self.runtime.set_mock_prompt_hint(sid, hint)
-                    self.runtime.reset_slot(sid, restore_prefix=restore_prefix)
-                    self.runtime.prefill_slot(sid, prompt_ids)
+                    pfx_hit, pfx_cached = self._prefill_with_session_cache(
+                        sid, prompt_ids, restore_prefix, hint, prompt_text=prompt_text_for_split
+                    )
                     z_init: list[Any] = []
                     if req.include_epistemic and not self.runtime.mock and ep_detector is not None:
                         try:
@@ -621,6 +989,8 @@ class ContinuousBatchScheduler:
                             z_traj=z_init,
                             input_modality=classify_input_modality(hint),
                             user_prompt_hint=hint,
+                            prefix_cache_hit=pfx_hit,
+                            prefix_cached_tokens=pfx_cached,
                         )
                     )
                 except Exception as exc:
@@ -851,6 +1221,7 @@ class ContinuousBatchScheduler:
                             s0 = admitted_slots[0]
                             h0 = float(h0_val)
                             s0.h_tok_0 = h0
+                            _push_entropy(s0, 0, h0)
                             ft0 = first_tokens[0]
                             if (not s0.routed_packs) and ft0 not in eos_ids:
                                 raw_t0 = self.runtime.decode([ft0], skip_special_tokens=False)
@@ -1007,6 +1378,7 @@ class ContinuousBatchScheduler:
                         now = time.perf_counter()
                         if draft_kind == "trie":
                             slot.used_trie = True
+                            slot.trie_tokens_accepted += len(accepted)
                         elif draft_kind == "mtp":
                             slot.used_mtp = True
                         self.metrics.add_trie_step(len(accepted))
@@ -1026,13 +1398,32 @@ class ContinuousBatchScheduler:
                                 and slot.is_tool_call
                                 and slot.schema_constrainer is not None
                             ):
-                                allowed_last = slot.schema_constrainer.get_allowed_orig_tokens(slot.raw_gen_text)
+                                allowed_last, sc_stage = slot.schema_constrainer.get_allowed_with_stage(slot.raw_gen_text)
                                 if allowed_last is not None and tok not in allowed_last:
                                     try:
                                         logits_act = self.runtime.copy_last_logits()
                                         fixed_tok = slot.schema_constrainer.pick_constrained_token(logits_act, allowed_last)
-                                        if fixed_tok is not None:
+                                        if fixed_tok is not None and int(fixed_tok) != int(tok):
+                                            orig_t = int(tok)
                                             tok = int(fixed_tok)
+                                            orig_txt = self.runtime.decode([orig_t], skip_special_tokens=False)
+                                            fixed_txt = self.runtime.decode([tok], skip_special_tokens=False)
+                                            is_struct = is_structural_intervention(sc_stage, orig_txt, fixed_txt)
+                                            slot.schema_interventions += 1
+                                            if is_struct:
+                                                slot.schema_interventions_structural += 1
+                                            if len(slot.schema_intervention_log) < 16:
+                                                slot.schema_intervention_log.append(
+                                                    {
+                                                        "step": len(slot.gen_ids),
+                                                        "stage": sc_stage,
+                                                        "structural": bool(is_struct),
+                                                        "orig_tok": orig_t,
+                                                        "fixed_tok": tok,
+                                                        "orig_text": orig_txt,
+                                                        "fixed_text": fixed_txt,
+                                                    }
+                                                )
                                     except Exception:
                                         pass
                             if tok in eos_ids:
@@ -1041,30 +1432,44 @@ class ContinuousBatchScheduler:
                             prev_raw = slot.raw_gen_text
                             slot.cur_tok = tok
                             self._emit_token(slot, tok)
+                            step_idx_a = len(slot.gen_ids) - 1
+                            is_val_tok_a = (
+                                slot.is_tool_call
+                                and len(slot.gen_ids) <= 48
+                                and is_payload_token_for_modality(slot.last_raw_tok, "tool_xml", prev_raw)
+                            )
                             if (
                                 idx_a == last_idx
                                 and slot.request.include_epistemic
                                 and (not self.runtime.mock)
                                 and self.runtime.get_epistemic_detector() is not None
-                                and slot.is_tool_call
-                                and len(slot.gen_ids) <= 48
-                                and is_payload_token_for_modality(slot.last_raw_tok, "tool_xml", prev_raw)
+                                and len(slot.gen_ids) <= 96
+                                and (is_val_tok_a or (step_idx_a % 4 == 0))
                             ):
                                 ht_val = self.runtime.compute_last_logit_entropy()
-                                if ht_val is not None and float(ht_val) > slot.h_value:
-                                    slot.h_value = float(ht_val)
-                                    slot.h_value_token = slot.last_raw_tok.strip()
+                                if ht_val is not None:
+                                    ht_f = float(ht_val)
+                                    _push_entropy(slot, step_idx_a, ht_f)
+                                    if is_val_tok_a and ht_f > slot.h_value:
+                                        slot.h_value = ht_f
+                                        slot.h_value_token = slot.last_raw_tok.strip()
                             if slot.request.include_telemetry or self.runtime.has_telemetry_callbacks():
                                 tok_txt = self.runtime.decode([tok], skip_special_tokens=True)
                                 ev = self.runtime.sample_step_telemetry(
                                     request_id=slot.request.request_id,
                                     slot_id=slot.slot_id,
                                     stage="decode",
-                                    step_index=len(slot.gen_ids) - 1,
+                                    step_index=step_idx_a,
                                     token_id=tok,
                                     token_text=tok_txt,
                                 )
                                 self._record_telemetry(slot, ev)
+                            if self.enable_live_pathology_stop:
+                                stop_path = _check_live_pathology_stop(slot)
+                                if stop_path is not None:
+                                    slot.early_stop_pathology = stop_path
+                                    done_reason = f"early_stop_{stop_path}"
+                                    break
                             if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
                                 done_reason = "length"
                                 break
@@ -1100,13 +1505,32 @@ class ContinuousBatchScheduler:
                         and slot.is_tool_call
                         and slot.schema_constrainer is not None
                     ):
-                        allowed_orig = slot.schema_constrainer.get_allowed_orig_tokens(slot.raw_gen_text)
+                        allowed_orig, sc_stage = slot.schema_constrainer.get_allowed_with_stage(slot.raw_gen_text)
                         if allowed_orig is not None and nxt not in allowed_orig:
                             try:
                                 logits_act = self.runtime.copy_last_logits()
                                 fixed_tok = slot.schema_constrainer.pick_constrained_token(logits_act, allowed_orig)
-                                if fixed_tok is not None:
+                                if fixed_tok is not None and int(fixed_tok) != int(nxt):
+                                    orig_t = int(nxt)
                                     nxt = int(fixed_tok)
+                                    orig_txt = self.runtime.decode([orig_t], skip_special_tokens=False)
+                                    fixed_txt = self.runtime.decode([nxt], skip_special_tokens=False)
+                                    is_struct = is_structural_intervention(sc_stage, orig_txt, fixed_txt)
+                                    slot.schema_interventions += 1
+                                    if is_struct:
+                                        slot.schema_interventions_structural += 1
+                                    if len(slot.schema_intervention_log) < 16:
+                                        slot.schema_intervention_log.append(
+                                            {
+                                                "step": len(slot.gen_ids),
+                                                "stage": sc_stage,
+                                                "structural": bool(is_struct),
+                                                "orig_tok": orig_t,
+                                                "fixed_tok": nxt,
+                                                "orig_text": orig_txt,
+                                                "fixed_text": fixed_txt,
+                                            }
+                                        )
                             except Exception:
                                 pass
                     if nxt in eos_ids:
@@ -1122,6 +1546,7 @@ class ContinuousBatchScheduler:
                                 slot.output_modality = "code"
                             elif slot.input_modality == "json" and "{" in slot.raw_gen_text:
                                 slot.output_modality = "json"
+                        step_idx_g = len(slot.gen_ids) - 1
                         if (
                             len(ordered_slots) == 1
                             and slot.request.include_epistemic
@@ -1129,23 +1554,27 @@ class ContinuousBatchScheduler:
                             and self.runtime.get_epistemic_detector() is not None
                         ):
                             raw_tok_txt = slot.last_raw_tok
-                            if (not slot.routed_packs) and slot.gen_tokens_window < 24:
+                            ht_step: float | None = None
+                            if (not slot.routed_packs) and slot.gen_tokens_window < 12:
                                 if "<think>" in raw_tok_txt:
                                     slot.in_think_block = True
                                 if "</think>" in raw_tok_txt:
                                     slot.in_think_block = False
                                 elif slot.in_think_block:
-                                    if slot.think_tokens_window < 32 and is_payload_token(raw_tok_txt):
+                                    if slot.think_tokens_window < 16 and is_payload_token(raw_tok_txt):
                                         slot.think_tokens_window += 1
                                         ht_f = self.runtime.compute_last_logit_entropy()
-                                        if ht_f is not None and float(ht_f) > slot.h_think_fallback:
-                                            slot.h_think_fallback = float(ht_f)
-                                            slot.h_think_token = raw_tok_txt.strip()
+                                        if ht_f is not None:
+                                            ht_step = float(ht_f)
+                                            if ht_step > slot.h_think_fallback:
+                                                slot.h_think_fallback = ht_step
+                                                slot.h_think_token = raw_tok_txt.strip()
                                 else:
                                     slot.gen_tokens_window += 1
                                     ht_v = self.runtime.compute_last_logit_entropy()
                                     if ht_v is not None:
                                         ht = float(ht_v)
+                                        ht_step = ht
                                         if ht > slot.h_non_think_max:
                                             slot.h_non_think_max = ht
                                             slot.h_non_think_token = raw_tok_txt.strip()
@@ -1160,20 +1589,36 @@ class ContinuousBatchScheduler:
                                 and is_payload_token_for_modality(raw_tok_txt, "tool_xml", prev_raw)
                             ):
                                 ht_val = self.runtime.compute_last_logit_entropy()
-                                if ht_val is not None and float(ht_val) > slot.h_value:
-                                    slot.h_value = float(ht_val)
-                                    slot.h_value_token = raw_tok_txt.strip()
+                                if ht_val is not None:
+                                    ht_step = float(ht_val)
+                                    if ht_step > slot.h_value:
+                                        slot.h_value = ht_step
+                                        slot.h_value_token = raw_tok_txt.strip()
+                            if ht_step is None and len(slot.gen_ids) <= 96 and (step_idx_g % 4 == 0):
+                                ht_extra = self.runtime.compute_last_logit_entropy()
+                                if ht_extra is not None:
+                                    ht_step = float(ht_extra)
+                            if ht_step is not None:
+                                _push_entropy(slot, step_idx_g, ht_step)
                         if slot.request.include_telemetry or self.runtime.has_telemetry_callbacks():
                             tok_txt = self.runtime.decode([nxt], skip_special_tokens=True)
                             ev = self.runtime.sample_step_telemetry(
                                 request_id=slot.request.request_id,
                                 slot_id=slot.slot_id,
                                 stage="decode",
-                                step_index=len(slot.gen_ids) - 1,
+                                step_index=step_idx_g,
                                 token_id=nxt,
                                 token_text=tok_txt,
                             )
                             self._record_telemetry(slot, ev)
+                        if self.enable_live_pathology_stop:
+                            stop_path = _check_live_pathology_stop(slot)
+                            if stop_path is not None:
+                                slot.early_stop_pathology = stop_path
+                                del active[slot.slot_id]
+                                self._finish_slot(slot, f"early_stop_{stop_path}")
+                                free_slots.append(slot.slot_id)
+                                continue
                         if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
                             del active[slot.slot_id]
                             self._finish_slot(slot, "length")

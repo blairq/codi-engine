@@ -53,6 +53,7 @@ GEN_CORPUS_SCRIPT = REPO_ROOT / "tools" / "train" / "gen_corpus.py"
 EVAL_SCRIPT = REPO_ROOT / "tools" / "eval_tooltree_detailed.py"
 CODI_SERVER_SCRIPT = REPO_ROOT / "examples" / "codi_server" / "server.py"
 SLEEP_SCRIPT = REPO_ROOT / "tools" / "train" / "sleep_consolidator.py"
+BEATS_BENCHMARK = REPO_ROOT / "benchmarks" / "beats" / "beats_4b_standard.json"
 
 for _p in (str(REPO_ROOT / "python"), str(REPO_ROOT)):
     if _p not in sys.path:
@@ -450,6 +451,8 @@ class ManagedTestServer:
         max_slots = int(cfg.get("max_slots") or 4)
         max_context = int(cfg.get("max_context") or 4096)
         vram_reserve_mb = int(cfg.get("vram_reserve_mb") or 1536)
+        idle_hibernate_sec = float(cfg.get("idle_hibernate_sec") or 0.0)
+        vram_pressure_mb = int(cfg.get("vram_pressure_mb") or 0)
         no_prose = bool(cfg.get("no_prose", False))
         use_mock = bool(cfg.get("mock", False)) or not (model_path and Path(model_path).is_file())
 
@@ -470,6 +473,10 @@ class ManagedTestServer:
             "--vram-reserve-mb",
             str(vram_reserve_mb),
         ]
+        if idle_hibernate_sec > 0.0:
+            cmd.extend(["--idle-hibernate-sec", str(idle_hibernate_sec)])
+        if vram_pressure_mb > 0:
+            cmd.extend(["--vram-pressure-mb", str(vram_pressure_mb)])
         if use_mock:
             cmd.append("--mock")
         else:
@@ -1321,6 +1328,7 @@ class StudioApp:
             "mini_encoder": "Train Model-Coupled Mini-Encoder",
             "train-tree": "Train .toolpacks & Router",
             "eval": "Hold-Out Evaluation",
+            "beats": "BEATS — Behavioral & Epistemic Analysis Test Suite",
             "manifest": "Generate Manifest & Model Card",
             "publish-hf": "Publish to Hugging Face Hub",
             "epistemic-cal": "Calibrate Epistemic Detector (Mondrian 3D Dual k=0/k=4)",
@@ -1387,6 +1395,8 @@ class StudioApp:
                 self._job_train_tree(job, params)
             elif kind == "eval":
                 self._job_eval(job, params)
+            elif kind == "beats":
+                self._job_beats(job, params)
             elif kind == "manifest":
                 self._job_manifest(job, params)
             elif kind == "publish-hf":
@@ -2172,6 +2182,143 @@ class StudioApp:
         report = self._read_json(out_json) or {}
         job.finish(rc, {"eval_report": report})
 
+    def _beats_dirs(self) -> tuple[Path, Path]:
+        proj_dir = self.workdir / "beats"
+        global_dir = REPO_ROOT / "reports" / "beats"
+        return proj_dir, global_dir
+
+    def get_beats_state(self) -> dict[str, Any]:
+        proj_dir, global_dir = self._beats_dirs()
+        scope = "project"
+        use_dir = proj_dir
+        if not (proj_dir / "beats_summary.json").is_file() and (global_dir / "beats_summary.json").is_file():
+            scope = "workspace_global"
+            use_dir = global_dir
+        summary = self._read_json(use_dir / "beats_summary.json")
+        diff = self._read_json(use_dir / "beats_diff.json")
+        has_dash = (use_dir / "beats_dashboard.html").is_file()
+        has_cal = (use_dir / "epistemic_cal_beats_v4.npz").is_file()
+        return {
+            "scope": scope,
+            "dir": str(use_dir),
+            "has_summary": summary is not None,
+            "has_dashboard": has_dash,
+            "has_v4_cal": has_cal,
+            "dashboard_url": "/api/beats/dashboard" if has_dash else "",
+            "summary": summary,
+            "diff": diff,
+            "project": self.active_project,
+        }
+
+    def apply_beats_calibration(self) -> dict[str, Any]:
+        proj_dir, global_dir = self._beats_dirs()
+        src = proj_dir / "epistemic_cal_beats_v4.npz"
+        if not src.is_file():
+            src = global_dir / "epistemic_cal_beats_v4.npz"
+        if not src.is_file():
+            raise FileNotFoundError("No epistemic_cal_beats_v4.npz found. Run BEATS first.")
+        routers_dir = self.workdir / "routers"
+        routers_dir.mkdir(parents=True, exist_ok=True)
+        dst = routers_dir / "epistemic_cal.npz"
+        backup = routers_dir / "epistemic_cal.prev.npz"
+        if dst.is_file():
+            shutil.copy2(dst, backup)
+        shutil.copy2(src, dst)
+        reloaded = False
+        srv_url, srv_key = self._live_server_endpoint()
+        if srv_url:
+            try:
+                req = urllib.request.Request(
+                    f"{srv_url}/v1/router/reload",
+                    data=json.dumps({"epistemic_cal": str(dst.resolve())}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {srv_key}", "X-API-Key": srv_key},
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=10).read()
+                reloaded = True
+            except Exception:
+                reloaded = False
+        return {
+            "ok": True,
+            "source": str(src),
+            "target": str(dst),
+            "backup": str(backup) if backup.is_file() else "",
+            "server_reloaded": reloaded,
+        }
+
+    def _job_beats(self, job: Job, params: dict[str, Any]) -> None:
+        backend = str(params.get("backend") or "cpu").strip().lower()
+        profile = str(params.get("profile") or "quick").strip().lower()
+        threads = max(1, int(params.get("threads") or 16))
+        live_early_stop = bool(params.get("live_early_stop", False))
+        out_dir = self.workdir / "beats"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Preserve previous summary for automatic regression diffing
+        prev_summary = out_dir / "beats_summary.prev.json"
+        cur_summary = out_dir / "beats_summary.json"
+        if cur_summary.is_file():
+            shutil.copy2(cur_summary, prev_summary)
+
+        cmd = [
+            self.python_exe,
+            "-u",
+            "-m",
+            "tools.beats",
+            "run",
+            "--profile",
+            profile,
+            "--backend",
+            backend,
+            "--threads",
+            str(threads),
+            "--benchmark",
+            str(params.get("benchmark") or BEATS_BENCHMARK),
+            "--out-dir",
+            str(out_dir),
+        ]
+
+        if backend == "http":
+            srv_url, srv_key = self._live_server_endpoint()
+            http_url = str(params.get("http_url") or srv_url).strip()
+            api_key = str(params.get("api_key") or srv_key or "codi-dev-key").strip()
+            if not http_url:
+                job.emit({"type": "log", "line": "[studio] BEATS HTTP mode requires a running codi-server."})
+                job.finish(1, {"error": "No running codi-server for BEATS HTTP mode"})
+                return
+            cmd.extend(["--http-url", http_url, "--api-key", api_key])
+        else:
+            bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+            if not bacodi or not Path(bacodi).is_file():
+                job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found. Complete Step 1 first."})
+                job.finish(1, {"error": "No valid .bacodi base model found"})
+                return
+            tok_dir = self.workdir / "base" / "base_merged"
+            if not tok_dir.is_dir():
+                tok_dir = Path(bacodi).parent / "base_merged"
+            tokenizer_arg = str(tok_dir) if tok_dir.is_dir() else str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B")
+            cmd.extend(["--model", bacodi, "--tokenizer", tokenizer_arg])
+            if (self.workdir / "toolpacks").is_dir():
+                cmd.extend(["--toolpacks-dir", str(self.workdir / "toolpacks")])
+            if (self.workdir / "routers").is_dir():
+                cmd.extend(["--router", str(self.workdir / "routers")])
+            cal_p = self.workdir / "routers" / "epistemic_cal.npz"
+            if cal_p.is_file():
+                cmd.extend(["--epistemic-cal", str(cal_p)])
+
+        if live_early_stop:
+            cmd.append("--live-early-stop")
+
+        compare_base = str(params.get("compare") or (str(prev_summary) if prev_summary.is_file() else "")).strip()
+        if compare_base and Path(compare_base).is_file():
+            cmd.extend(["--compare", compare_base])
+
+        env_extra = {"CUDA_VISIBLE_DEVICES": ""} if backend in ("cpu", "http") else None
+        rc = self._run_subprocess(job, cmd, env_extra=env_extra, redact_flags={"--api-key"})
+        summary = self._read_json(cur_summary) or {}
+        diff = self._read_json(out_dir / "beats_diff.json")
+        job.finish(rc, {"beats_summary": summary, "beats_diff": diff})
+
     def _resolve_next_version(self, requested: str, repo_id: str, token: str = "") -> str:
         return _resolve_next_version_shared(requested, self.workdir / "release", repo_id=repo_id, token=token)
 
@@ -2503,6 +2650,47 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 self._send_json(app.get_sleep_state())
                 return
 
+            if path == "/api/beats/state":
+                self._send_json(app.get_beats_state())
+                return
+
+            if path == "/api/beats/dashboard":
+                proj_dir, global_dir = app._beats_dirs()
+                dash = proj_dir / "beats_dashboard.html"
+                if not dash.is_file():
+                    dash = global_dir / "beats_dashboard.html"
+                if not dash.is_file():
+                    self._send_text("BEATS dashboard not generated yet. Run BEATS from Step 6 first.", status=404)
+                    return
+                body = dash.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path.startswith("/api/beats/asset/"):
+                fname = Path(path.split("/api/beats/asset/", 1)[1]).name
+                if not fname or not fname.endswith((".svg", ".json")):
+                    self._send_json({"error": "Invalid BEATS asset"}, status=400)
+                    return
+                proj_dir, global_dir = app._beats_dirs()
+                cand = proj_dir / fname
+                if not cand.is_file():
+                    cand = global_dir / fname
+                if not cand.is_file():
+                    self._send_json({"error": "Asset not found"}, status=404)
+                    return
+                ctype = "image/svg+xml; charset=utf-8" if fname.endswith(".svg") else "application/json; charset=utf-8"
+                body = cand.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if path == "/api/tools/sample-prompts":
                 from codi_runtime.state_filter import split_state_and_intent
 
@@ -2698,6 +2886,11 @@ def make_handler(app: StudioApp, api_token: str = ""):
                     body = self._read_json_body()
                     ok = SleepStore(app.workdir).remove_buffer_item(str(body.get("id") or ""))
                     self._send_json({"ok": ok, "sleep_state": app.get_sleep_state()})
+                    return
+
+                if path == "/api/beats/apply-calibration":
+                    res = app.apply_beats_calibration()
+                    self._send_json(res)
                     return
 
                 if path == "/api/tools/assist-tree":

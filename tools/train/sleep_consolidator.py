@@ -280,6 +280,8 @@ class SleepStore:
                 "output_text": str(obj.get("output_text") or ""),
                 "routed_packs": list(obj.get("routed_packs") or []),
                 "epistemic": dict(obj.get("epistemic") or {}),
+                "schema_interventions": int(obj.get("schema_interventions") or 0),
+                "schema_intervention_log": list(obj.get("schema_intervention_log") or []),
                 "feedback": list(obj.get("feedback") or []),
             }
 
@@ -307,6 +309,8 @@ class SleepStore:
                         "output_text": str(ep.get("output_text") or prev.get("output_text") or ""),
                         "routed_packs": list(ep.get("routed_packs") or prev.get("routed_packs") or []),
                         "epistemic": dict(ep.get("epistemic") or prev.get("epistemic") or {}),
+                        "schema_interventions": int(ep.get("schema_interventions") or prev.get("schema_interventions") or 0),
+                        "schema_intervention_log": list(ep.get("schema_intervention_log") or prev.get("schema_intervention_log") or []),
                         "feedback": merged_fb,
                     }
             except Exception:
@@ -421,13 +425,17 @@ class SleepStore:
             fbs = ep.get("feedback") or []
             has_neg = any(str(f.get("verdict") or "").lower() in NEGATIVE_VERDICTS for f in fbs)
             has_pos = any(str(f.get("verdict") or "").lower() in POSITIVE_VERDICTS for f in fbs)
+            si = int(ep.get("schema_interventions") or 0)
             ep_view = {
                 **ep,
                 "curated": ep["episode_id"] in curated_ep_ids,
                 "has_negative_feedback": has_neg,
                 "has_positive_feedback": has_pos,
+                "schema_interventions": si,
             }
-            if (reg in ("C", "D") and not has_pos) or has_neg:
+            if (reg in ("C", "D") and not has_pos) or has_neg or (si > 0 and not has_pos):
+                if si > 0 and not has_neg and reg not in ("C", "D"):
+                    ep_view["auto_flagged_reason"] = "schema_intervention"
                 doubts.append(ep_view)
             elif reg == "B" and float(t.get("rho_max") or 0.0) < 0.75 and float(t.get("kappa_max") or 0.0) < 0.50:
                 l1_candidates.append(ep_view)
@@ -1075,6 +1083,8 @@ def _passes_deterministic_live_admission(ep: dict[str, Any], valid_tools: set[st
         return False
     fbs = ep.get("feedback") or []
     if any(str(f.get("verdict") or "").lower() in NEGATIVE_VERDICTS for f in fbs):
+        return False
+    if int(ep.get("schema_interventions") or 0) > 0:
         return False
     prompt = str(ep.get("user_prompt") or "").strip()
     out_txt = str(ep.get("output_text") or "").strip()

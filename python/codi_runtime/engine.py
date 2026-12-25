@@ -387,6 +387,25 @@ class ToolSpecTrie:
                         add_special_tokens=False,
                     ) + end_tok
                     trie.add_sequence(seq_close, weight=10)
+                    if "missing" in params and "question" in params:
+                        seq_cl1 = tok.encode(
+                            f"<tool_call>\n<function={fn}>\n<parameter=missing>",
+                            add_special_tokens=False,
+                        )
+                        trie.add_sequence(seq_cl1, weight=15)
+                        seq_cl2 = tok.encode(
+                            "</parameter>\n<parameter=question>",
+                            add_special_tokens=False,
+                        )
+                        trie.add_sequence(seq_cl2, weight=15)
+
+        for tmpl in data.get("clarification_templates") or []:
+            if isinstance(tmpl, str) and tmpl.strip():
+                t_ids = tok.encode(tmpl, add_special_tokens=False)
+                if tmpl.rstrip().endswith("</tool_call>"):
+                    t_ids = t_ids + end_tok
+                if len(t_ids) >= 2:
+                    trie.add_sequence(t_ids, weight=12)
 
         return trie
 
@@ -710,6 +729,9 @@ class CodiRuntime:
         self._mock_slot_packs: dict[int, list[RoutedPack]] = {}
         self._mock_slot_route_meta: dict[int, tuple[float, float]] = {}
         self._mock_router_config = RouterConfig()
+        self._mock_hibernated: bool = False
+        self._mock_snapshots: dict[int, dict[str, Any]] = {}
+        self._mock_next_snap_id: int = 1
 
         if self.mock:
             self._init_mock()
@@ -946,6 +968,42 @@ class CodiRuntime:
                 ctypes.POINTER(ctypes.c_uint64),
             ]
             L.codi_engine_get_vram_info.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_hibernate"):
+            L.codi_engine_hibernate.argtypes = [ctypes.c_void_p]
+            L.codi_engine_hibernate.restype = None
+
+        if hasattr(L, "codi_engine_wake"):
+            L.codi_engine_wake.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+            L.codi_engine_wake.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_is_hibernated"):
+            L.codi_engine_is_hibernated.argtypes = [ctypes.c_void_p]
+            L.codi_engine_is_hibernated.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_save_slot_state"):
+            L.codi_engine_save_slot_state.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            L.codi_engine_save_slot_state.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_restore_slot_state"):
+            L.codi_engine_restore_slot_state.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+            ]
+            L.codi_engine_restore_slot_state.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_drop_slot_state"):
+            L.codi_engine_drop_slot_state.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            L.codi_engine_drop_slot_state.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_clear_slot_states"):
+            L.codi_engine_clear_slot_states.argtypes = [ctypes.c_void_p]
+            L.codi_engine_clear_slot_states.restype = None
 
         if hasattr(L, "codi_engine_reset_slot"):
             L.codi_engine_reset_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
@@ -1225,6 +1283,95 @@ class CodiRuntime:
             return (0, 0)
         return (int(free_b.value), int(total_b.value))
 
+    def is_hibernated(self) -> bool:
+        if self.mock:
+            return bool(self._mock_hibernated)
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_is_hibernated"):
+            return False
+        return bool(self._lib.codi_engine_is_hibernated(self._handle))
+
+    def hibernate(self) -> bool:
+        if self.mock:
+            self._mock_hibernated = True
+            return True
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_hibernate"):
+            return False
+        self._lib.codi_engine_hibernate(self._handle)
+        return self.is_hibernated()
+
+    def wake(self) -> bool:
+        if self.mock:
+            self._mock_hibernated = False
+            return True
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_wake"):
+            return False
+        err_buf = ctypes.create_string_buffer(512)
+        rc = self._lib.codi_engine_wake(self._handle, err_buf, ctypes.c_size_t(len(err_buf)))
+        if rc != 0:
+            msg = err_buf.value.decode("utf-8", errors="replace")
+            raise RuntimeError(f"codi_engine_wake failed: {msg}")
+        if hasattr(self._lib, "codi_engine_get_max_slots"):
+            self.max_slots = max(1, int(self._lib.codi_engine_get_max_slots(self._handle)))
+        self._lib.codi_engine_get_info(self._handle, ctypes.byref(self.info))
+        return True
+
+    def save_slot_state(self, slot_id: int = 0) -> int | None:
+        if self.mock:
+            sid = self._mock_next_snap_id
+            self._mock_next_snap_id += 1
+            st = self._mock_slots.get(int(slot_id))
+            self._mock_snapshots[sid] = {
+                "prompt": self._mock_last_prompt.get(int(slot_id), ""),
+                "slot_copy": (list(st.tokens), int(st.cursor)) if st is not None else None,
+            }
+            if len(self._mock_snapshots) > 8:
+                oldest = next(iter(self._mock_snapshots))
+                self._mock_snapshots.pop(oldest, None)
+            return sid
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_save_slot_state"):
+            return None
+        out_id = ctypes.c_uint64(0)
+        rc = self._lib.codi_engine_save_slot_state(
+            self._handle, ctypes.c_uint32(int(slot_id)), ctypes.byref(out_id)
+        )
+        return int(out_id.value) if (rc == 0 and int(out_id.value) > 0) else None
+
+    def restore_slot_state(self, slot_id: int, state_id: int) -> bool:
+        if int(state_id) <= 0:
+            return False
+        if self.mock:
+            snap = self._mock_snapshots.get(int(state_id))
+            if snap is None:
+                return False
+            self._mock_last_prompt[int(slot_id)] = str(snap.get("prompt") or "")
+            sc = snap.get("slot_copy")
+            if sc is not None:
+                self._mock_slots[int(slot_id)] = _MockSlotState(tokens=list(sc[0]), cursor=int(sc[1]))
+            self._mock_slot_packs[int(slot_id)] = []
+            return True
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_restore_slot_state"):
+            return False
+        rc = self._lib.codi_engine_restore_slot_state(
+            self._handle, ctypes.c_uint32(int(slot_id)), ctypes.c_uint64(int(state_id))
+        )
+        return rc == 0
+
+    def drop_slot_state(self, state_id: int) -> bool:
+        if int(state_id) <= 0:
+            return False
+        if self.mock:
+            return self._mock_snapshots.pop(int(state_id), None) is not None
+        if not self._lib or not self._handle or not hasattr(self._lib, "codi_engine_drop_slot_state"):
+            return False
+        return self._lib.codi_engine_drop_slot_state(self._handle, ctypes.c_uint64(int(state_id))) == 0
+
+    def clear_slot_states(self) -> None:
+        if self.mock:
+            self._mock_snapshots.clear()
+            return
+        if self._lib and self._handle and hasattr(self._lib, "codi_engine_clear_slot_states"):
+            self._lib.codi_engine_clear_slot_states(self._handle)
+
     def get_system_memory_info(self) -> dict[str, int]:
         free_b, total_b = self.get_vram_info()
         ram = get_host_ram_info()
@@ -1264,6 +1411,7 @@ class CodiRuntime:
             "vram_used_mb": mem["vram_used_mb"],
             "ram_available_mb": mem["ram_available_mb"],
             "ram_total_mb": mem["ram_total_mb"],
+            "hibernated": self.is_hibernated(),
             "toolpacks_supported": self.has_toolpacks,
             "loaded_toolpacks": len(self.list_toolpacks()) if self.has_toolpacks else 0,
             "mock": self.mock,

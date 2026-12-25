@@ -134,7 +134,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "studio_run_job",
         "description": (
-            "Launch a codi-studio pipeline job: prepare-base, gen-corpus, cdnv, train-tree, eval, manifest, publish-hf, "
+            "Launch a codi-studio pipeline job: prepare-base, gen-corpus, cdnv, train-tree, eval, beats "
+            "(BEATS Behavioral & Epistemic Analysis Test Suite), manifest, publish-hf, "
             "epistemic-cal (Pure Mondrian Dual k=0/k=4 calibration), or sleep-cycle (Dream-Consolidate-Swap L1/L2/L3C/L3D). "
             "For kind='gen-corpus', params supports mode ('llm' | 'offline' | 'repair'), language, per_tool, missing_per_tool, "
             "escalate_count, prose_count, api_base, model, api_key, teacher_extra_body, use_prompt_pack (default true: auto-uses "
@@ -145,7 +146,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "kind": {
                     "type": "string",
-                    "enum": ["prepare-base", "gen-corpus", "cdnv", "train-tree", "eval", "manifest", "publish-hf", "epistemic-cal", "sleep-cycle"],
+                    "enum": ["prepare-base", "gen-corpus", "cdnv", "train-tree", "eval", "beats", "manifest", "publish-hf", "epistemic-cal", "sleep-cycle"],
                 },
                 "params": {
                     "type": "object",

@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -296,6 +297,19 @@ struct Engine::Impl {
     cudaGraphExec_t codi_step_graph_lora_exec = nullptr;
     uint32_t codi_step_graph_lora_k = 0;
 
+    // Split CUDA Graphs para step_codi_mid_route en slot 0 (0 lanzamientos eager!)
+    cudaGraph_t mid_route_pre_graph = nullptr;
+    cudaGraphExec_t mid_route_pre_graph_exec = nullptr;
+    uint32_t mid_route_pre_rl = 0;
+
+    cudaGraph_t mid_route_post_graph = nullptr;
+    cudaGraphExec_t mid_route_post_graph_exec = nullptr;
+    uint32_t mid_route_post_rl = 0;
+
+    cudaGraph_t mid_route_post_graph_lora = nullptr;
+    cudaGraphExec_t mid_route_post_graph_lora_exec = nullptr;
+    uint32_t mid_route_post_lora_rl = 0;
+
     cudaGraph_t decode_graph_lora = nullptr;
     cudaGraphExec_t decode_graph_lora_exec = nullptr;
 
@@ -330,6 +344,34 @@ struct Engine::Impl {
     codi::tp::RouterConfigInternal router_cfg{};
     codi::tp::MlpRouterTree mlp_router{};
     std::vector<HibernatedToolpack> hibernated_toolpacks;
+    std::string hibernated_mtp_path;
+
+    // Session Prefix Snapshot Cache (Host RAM LRU, 0 VRAM extra)
+    struct HostSlotSnapshot {
+        uint64_t state_id = 0;
+        int32_t cur_pos = 0;
+        int32_t prefix_len = 0;
+        int32_t kv_tokens = 0;
+        std::vector<float> x_res;
+        struct GdnSnap {
+            std::vector<float> conv;
+            std::vector<float> rec;
+        };
+        struct KvSnap {
+            std::vector<uint8_t> k_raw;
+            std::vector<uint8_t> v_raw;
+            std::vector<uint16_t> k_sc;
+            std::vector<uint16_t> v_sc;
+        };
+        std::vector<GdnSnap> gdn_layers;
+        std::vector<KvSnap> attn_layers;
+        size_t total_bytes = 0;
+    };
+    std::deque<HostSlotSnapshot> slot_snapshots;
+    uint64_t next_snapshot_id = 1;
+    size_t snapshot_total_bytes = 0;
+    static constexpr size_t kMaxSnapshots = 8;
+    size_t max_snapshot_bytes = 512ull * 1024ull * 1024ull;
 
     ~Impl() {
         release_gpu_resources();
@@ -467,6 +509,9 @@ struct Engine::Impl {
         if (codi_step_graph_lora_exec) { cudaGraphExecDestroy(codi_step_graph_lora_exec); codi_step_graph_lora_exec = nullptr; }
         if (codi_step_graph_lora) { cudaGraphDestroy(codi_step_graph_lora); codi_step_graph_lora = nullptr; }
         codi_step_graph_lora_k = 0;
+        if (mid_route_post_graph_lora_exec) { cudaGraphExecDestroy(mid_route_post_graph_lora_exec); mid_route_post_graph_lora_exec = nullptr; }
+        if (mid_route_post_graph_lora) { cudaGraphDestroy(mid_route_post_graph_lora); mid_route_post_graph_lora = nullptr; }
+        mid_route_post_lora_rl = 0;
         if (decode_graph_lora_exec) { cudaGraphExecDestroy(decode_graph_lora_exec); decode_graph_lora_exec = nullptr; }
         if (decode_graph_lora) { cudaGraphDestroy(decode_graph_lora); decode_graph_lora = nullptr; }
         for (int m = 0; m <= cuda_kernels::kPrefillTile; ++m) {
@@ -484,6 +529,12 @@ struct Engine::Impl {
         if (codi_step_graph_exec) { cudaGraphExecDestroy(codi_step_graph_exec); codi_step_graph_exec = nullptr; }
         if (codi_step_graph) { cudaGraphDestroy(codi_step_graph); codi_step_graph = nullptr; }
         codi_step_graph_k = 0;
+        if (mid_route_pre_graph_exec) { cudaGraphExecDestroy(mid_route_pre_graph_exec); mid_route_pre_graph_exec = nullptr; }
+        if (mid_route_pre_graph) { cudaGraphDestroy(mid_route_pre_graph); mid_route_pre_graph = nullptr; }
+        mid_route_pre_rl = 0;
+        if (mid_route_post_graph_exec) { cudaGraphExecDestroy(mid_route_post_graph_exec); mid_route_post_graph_exec = nullptr; }
+        if (mid_route_post_graph) { cudaGraphDestroy(mid_route_post_graph); mid_route_post_graph = nullptr; }
+        mid_route_post_rl = 0;
         if (decode_graph_exec) { cudaGraphExecDestroy(decode_graph_exec); decode_graph_exec = nullptr; }
         if (decode_graph) { cudaGraphDestroy(decode_graph); decode_graph = nullptr; }
         if (prefill_1_graph_exec) { cudaGraphExecDestroy(prefill_1_graph_exec); prefill_1_graph_exec = nullptr; }
@@ -555,7 +606,9 @@ struct Engine::Impl {
 
         uint32_t req_ctx = parse_env_u32("CODI_MAX_CONTEXT", cfg.max_context, 512u, 32768u);
         uint32_t reserve_mb = parse_env_u32("CODI_VRAM_RESERVE_MB", 1536u, 128u, 8192u);
+        uint32_t sess_mb = parse_env_u32("CODI_SESSION_CACHE_MB", 512u, 64u, 4096u);
         vram_reserve_bytes = static_cast<uint64_t>(reserve_mb) * 1024ull * 1024ull;
+        max_snapshot_bytes = static_cast<size_t>(sess_mb) * 1024ull * 1024ull;
         max_ctx = std::max<uint32_t>(req_ctx, m.prefix_num_tokens + 1024u);
         if (max_ctx > 32768u) max_ctx = 32768u;
         // Prefix KV Zero-Copy: si existe snapshot de prefijo, cada slot solo aloja un sufijo privado!
@@ -922,6 +975,178 @@ struct Engine::Impl {
         if (out_free_bytes) *out_free_bytes = static_cast<uint64_t>(free_b);
         if (out_total_bytes) *out_total_bytes = static_cast<uint64_t>(total_b);
         return true;
+    }
+
+    bool save_slot_state(uint32_t slot_id, uint64_t* out_state_id) {
+        if (hibernated || slot_id >= max_slots || !out_state_id) return false;
+        if (cudaSetDevice(device_index) != cudaSuccess) return false;
+        const auto& m = file.manifest();
+        const int D = static_cast<int>(m.hidden_size);
+
+        int32_t cur_pos = 0, pfx_len = 0;
+        if (cudaMemcpyAsync(&cur_pos, ws.d_cur_pos + slot_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaMemcpyAsync(&pfx_len, ws.d_slot_prefix_len + slot_id, sizeof(int32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            return false;
+        }
+        if (cur_pos < pfx_len) return false;
+        const int32_t kv_tokens = cur_pos - pfx_len;
+        if (static_cast<uint32_t>(kv_tokens) > slot_kv_cap) return false;
+
+        HostSlotSnapshot snap;
+        snap.cur_pos = cur_pos;
+        snap.prefix_len = pfx_len;
+        snap.kv_tokens = kv_tokens;
+        snap.x_res.resize(static_cast<size_t>(D));
+        size_t bytes = snap.x_res.size() * sizeof(float);
+
+        if (cudaMemcpyAsync(snap.x_res.data(), ws.x_res + static_cast<size_t>(slot_id) * D,
+                            static_cast<size_t>(D) * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            return false;
+        }
+
+        const size_t elem_sz = m.kv_int8_hadamard ? sizeof(int8_t) : sizeof(float);
+        const size_t kv_slice_bytes = static_cast<size_t>(kv_tokens) * m.num_key_value_heads * m.head_dim * elem_sz;
+        const size_t sc_slice_elems = m.kv_int8_hadamard ? (static_cast<size_t>(kv_tokens) * m.num_key_value_heads) : 0u;
+
+        for (const auto& lg : layers) {
+            if (!lg.is_full_attn) {
+                HostSlotSnapshot::GdnSnap gs;
+                gs.conv.resize(lg.gdn.conv_state_elems);
+                gs.rec.resize(lg.gdn.recurrent_state_elems);
+                bytes += lg.gdn.conv_state_bytes + lg.gdn.recurrent_state_bytes;
+                if (cudaMemcpyAsync(gs.conv.data(),
+                                    lg.gdn.conv_state + static_cast<size_t>(slot_id) * lg.gdn.conv_state_elems,
+                                    lg.gdn.conv_state_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                    cudaMemcpyAsync(gs.rec.data(),
+                                    lg.gdn.recurrent_state + static_cast<size_t>(slot_id) * lg.gdn.recurrent_state_elems,
+                                    lg.gdn.recurrent_state_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                    return false;
+                }
+                snap.gdn_layers.push_back(std::move(gs));
+            } else {
+                HostSlotSnapshot::KvSnap ks;
+                if (kv_slice_bytes > 0) {
+                    ks.k_raw.resize(kv_slice_bytes);
+                    ks.v_raw.resize(kv_slice_bytes);
+                    bytes += 2u * kv_slice_bytes;
+                    const uint8_t* kc_s = static_cast<const uint8_t*>(lg.attn.k_cache) +
+                                          static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                    const uint8_t* vc_s = static_cast<const uint8_t*>(lg.attn.v_cache) +
+                                          static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                    if (cudaMemcpyAsync(ks.k_raw.data(), kc_s, kv_slice_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                        cudaMemcpyAsync(ks.v_raw.data(), vc_s, kv_slice_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                        return false;
+                    }
+                    if (sc_slice_elems > 0 && lg.attn.k_scales && lg.attn.v_scales) {
+                        ks.k_sc.resize(sc_slice_elems);
+                        ks.v_sc.resize(sc_slice_elems);
+                        bytes += 2u * sc_slice_elems * sizeof(uint16_t);
+                        const __half* ksc_s = lg.attn.k_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems;
+                        const __half* vsc_s = lg.attn.v_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems;
+                        if (cudaMemcpyAsync(ks.k_sc.data(), ksc_s, sc_slice_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                            cudaMemcpyAsync(ks.v_sc.data(), vsc_s, sc_slice_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+                            return false;
+                        }
+                    }
+                }
+                snap.attn_layers.push_back(std::move(ks));
+            }
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+
+        while (!slot_snapshots.empty() &&
+               (slot_snapshots.size() >= kMaxSnapshots || snapshot_total_bytes + bytes > max_snapshot_bytes)) {
+            snapshot_total_bytes -= slot_snapshots.front().total_bytes;
+            slot_snapshots.pop_front();
+        }
+        snap.state_id = next_snapshot_id++;
+        if (snap.state_id == 0) snap.state_id = next_snapshot_id++;
+        snap.total_bytes = bytes;
+        snapshot_total_bytes += bytes;
+        uint64_t sid_out = snap.state_id;
+        slot_snapshots.push_back(std::move(snap));
+        *out_state_id = sid_out;
+        return true;
+    }
+
+    bool restore_slot_state(uint32_t slot_id, uint64_t state_id) {
+        if (hibernated || slot_id >= max_slots || state_id == 0) return false;
+        auto it = std::find_if(slot_snapshots.begin(), slot_snapshots.end(),
+                               [state_id](const HostSlotSnapshot& s) { return s.state_id == state_id; });
+        if (it == slot_snapshots.end()) return false;
+        if (static_cast<uint32_t>(it->kv_tokens) > slot_kv_cap) return false;
+        if (cudaSetDevice(device_index) != cudaSuccess) return false;
+
+        // Touch LRU: move snapshot to back
+        HostSlotSnapshot snap = std::move(*it);
+        slot_snapshots.erase(it);
+        slot_snapshots.push_back(std::move(snap));
+        const auto& s = slot_snapshots.back();
+
+        const auto& m = file.manifest();
+        const int D = static_cast<int>(m.hidden_size);
+        if (cudaMemcpyAsync(ws.d_cur_pos + slot_id, &s.cur_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(ws.d_slot_prefix_len + slot_id, &s.prefix_len, sizeof(int32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(ws.x_res + static_cast<size_t>(slot_id) * D, s.x_res.data(),
+                            static_cast<size_t>(D) * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            return false;
+        }
+
+        size_t g_idx = 0, a_idx = 0;
+        for (auto& lg : layers) {
+            if (!lg.is_full_attn) {
+                if (g_idx >= s.gdn_layers.size()) return false;
+                const auto& gs = s.gdn_layers[g_idx++];
+                if (cudaMemcpyAsync(lg.gdn.conv_state + static_cast<size_t>(slot_id) * lg.gdn.conv_state_elems,
+                                    gs.conv.data(), lg.gdn.conv_state_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                    cudaMemcpyAsync(lg.gdn.recurrent_state + static_cast<size_t>(slot_id) * lg.gdn.recurrent_state_elems,
+                                    gs.rec.data(), lg.gdn.recurrent_state_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    return false;
+                }
+            } else {
+                if (a_idx >= s.attn_layers.size()) return false;
+                const auto& ks = s.attn_layers[a_idx++];
+                if (!ks.k_raw.empty()) {
+                    uint8_t* kc_s = static_cast<uint8_t*>(lg.attn.k_cache) +
+                                    static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                    uint8_t* vc_s = static_cast<uint8_t*>(lg.attn.v_cache) +
+                                    static_cast<size_t>(slot_id) * lg.attn.kv_slot_bytes;
+                    if (cudaMemcpyAsync(kc_s, ks.k_raw.data(), ks.k_raw.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                        cudaMemcpyAsync(vc_s, ks.v_raw.data(), ks.v_raw.size(), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                        return false;
+                    }
+                    if (!ks.k_sc.empty() && lg.attn.k_scales && lg.attn.v_scales) {
+                        __half* ksc_s = lg.attn.k_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems;
+                        __half* vsc_s = lg.attn.v_scales + static_cast<size_t>(slot_id) * lg.attn.scale_slot_elems;
+                        if (cudaMemcpyAsync(ksc_s, ks.k_sc.data(), ks.k_sc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                            cudaMemcpyAsync(vsc_s, ks.v_sc.data(), ks.v_sc.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if (slot_id < host_slot_lora.size()) {
+            host_slot_lora[slot_id] = cuda_kernels::SlotLoraDescGpu{};
+            cudaMemcpyAsync(ws.d_slot_lora + slot_id, &host_slot_lora[slot_id],
+                            sizeof(cuda_kernels::SlotLoraDescGpu), cudaMemcpyHostToDevice, stream);
+        }
+        return cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    bool drop_slot_state(uint64_t state_id) {
+        auto it = std::find_if(slot_snapshots.begin(), slot_snapshots.end(),
+                               [state_id](const HostSlotSnapshot& s) { return s.state_id == state_id; });
+        if (it == slot_snapshots.end()) return false;
+        snapshot_total_bytes -= it->total_bytes;
+        slot_snapshots.erase(it);
+        return true;
+    }
+
+    void clear_slot_states() {
+        slot_snapshots.clear();
+        snapshot_total_bytes = 0;
     }
 
     bool reset_slot(uint32_t slot_id, bool restore_prefix, std::string* err_out = nullptr) {
@@ -2517,6 +2742,43 @@ struct Engine::Impl {
         return n;
     }
 
+    bool ensure_mid_route_pre_graph(uint32_t rl, std::string* err_out = nullptr) {
+        if (mid_route_pre_graph_exec && mid_route_pre_rl == rl) return true;
+        if (mid_route_pre_graph_exec) { cudaGraphExecDestroy(mid_route_pre_graph_exec); mid_route_pre_graph_exec = nullptr; }
+        if (mid_route_pre_graph) { cudaGraphDestroy(mid_route_pre_graph); mid_route_pre_graph = nullptr; }
+        const auto& m = file.manifest();
+        const int D = static_cast<int>(m.hidden_size);
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        cuda_kernels::launch_codi_bridge(
+            ws.x_res, d_h_outer, is_rotated ? d_gamma_final : d_norm_w, ws.d_cur_pos,
+            D, static_cast<int>(h_outer_dim), m.rms_norm_eps, is_rotated, stream);
+        enqueue_all_layers_slot(0, false, 0, rl + 1);
+        if (ws.d_x_mid) {
+            cudaMemcpyAsync(ws.d_x_mid, ws.x_res, static_cast<size_t>(D) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream);
+        }
+        CUDA_CHECK(cudaStreamEndCapture(stream, &mid_route_pre_graph));
+        CUDA_CHECK(cudaGraphInstantiate(&mid_route_pre_graph_exec, mid_route_pre_graph, nullptr, nullptr, 0));
+        mid_route_pre_rl = rl;
+        return true;
+    }
+
+    bool ensure_mid_route_post_graph(uint32_t rl, bool apply_lora, std::string* err_out = nullptr) {
+        cudaGraph_t& g = apply_lora ? mid_route_post_graph_lora : mid_route_post_graph;
+        cudaGraphExec_t& ge = apply_lora ? mid_route_post_graph_lora_exec : mid_route_post_graph_exec;
+        uint32_t& grl = apply_lora ? mid_route_post_lora_rl : mid_route_post_rl;
+        if (ge && grl == rl) return true;
+        if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
+        if (g) { cudaGraphDestroy(g); g = nullptr; }
+        const auto& m = file.manifest();
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        enqueue_all_layers_slot(0, apply_lora, rl + 1, m.num_layers);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+        grl = rl;
+        return true;
+    }
+
     bool step_codi_mid_route(uint32_t slot_id, uint32_t num_steps,
                              uint32_t* out_pack_ids, float* out_weights,
                              size_t max_k, size_t* out_n_selected) {
@@ -2535,6 +2797,26 @@ struct Engine::Impl {
         if (num_steps > 1 && !step_codi_batch(&slot_id, 1, num_steps - 1)) return false;
         cudaSetDevice(device_index);
         const int D = static_cast<int>(m.hidden_size);
+
+        // Fast-path slot 0: Split CUDA Graphs (x_h2 + hw2 + 0 launch overhead)
+        if (slot_id == 0 && ws.d_x_mid && ensure_mid_route_pre_graph(rl)) {
+            if (cudaGraphLaunch(mid_route_pre_graph_exec, stream) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(slot_x_mid[0].data(), ws.d_x_mid, static_cast<size_t>(D) * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            slot0_x_mid_on_gpu = false;
+            if (!route_slot(0, out_pack_ids, out_weights, max_k, out_n_selected)) return false;
+            const bool use_lora = (*out_n_selected > 0);
+            if (use_lora) {
+                if (!set_slot_toolpacks(0, out_pack_ids, out_weights, *out_n_selected)) return false;
+            }
+            if (ensure_mid_route_post_graph(rl, use_lora)) {
+                cudaGraphExec_t post_exec = use_lora ? mid_route_post_graph_lora_exec : mid_route_post_graph_exec;
+                if (cudaGraphLaunch(post_exec, stream) != cudaSuccess) return false;
+                return cudaStreamSynchronize(stream) == cudaSuccess;
+            }
+        }
+
         if (cudaMemcpyAsync(ws.d_slot_ids_b, &slot_id, sizeof(uint32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
         cuda_kernels::launch_gather_x_res_slots(ws.x_res, ws.d_slot_ids_b, ws.x_res_b, D, 1, stream);
         cuda_kernels::launch_codi_bridge_batch(
@@ -2769,6 +3051,7 @@ void Engine::hibernate() {
                 impl_->hibernated_toolpacks.push_back({tp.pack_id, tp.file.path()});
             }
         }
+        impl_->hibernated_mtp_path = impl_->mtp_path_loaded;
         impl_->release_gpu_resources();
         impl_->hibernated = true;
     }
@@ -2784,6 +3067,11 @@ bool Engine::wake(std::string* err_out) {
         if (!impl_->load_toolpack_internal(hp.path.c_str(), hp.pack_id, &pid, err_out)) {
             return false;
         }
+    }
+    auto saved_mtp = std::move(impl_->hibernated_mtp_path);
+    impl_->hibernated_mtp_path.clear();
+    if (!saved_mtp.empty()) {
+        impl_->load_mtp(saved_mtp.c_str(), err_out);
     }
     return true;
 }
@@ -2856,6 +3144,10 @@ struct CapiBridge {
     static bool set_max_context(Engine& e, uint32_t max_context);
     static uint32_t get_max_context(Engine& e);
     static bool get_vram_info(Engine& e, uint64_t* out_free_bytes, uint64_t* out_total_bytes);
+    static bool save_slot_state(Engine& e, uint32_t slot_id, uint64_t* out_state_id);
+    static bool restore_slot_state(Engine& e, uint32_t slot_id, uint64_t state_id);
+    static bool drop_slot_state(Engine& e, uint64_t state_id);
+    static void clear_slot_states(Engine& e);
     static bool reset_slot(Engine& e, uint32_t slot_id, int restore_prefix_snapshot);
     static bool prefill_slot(Engine& e, uint32_t slot_id, const uint32_t* token_ids, size_t num_tokens);
     static bool run_codi_batch(Engine& e, const uint32_t* slot_ids, size_t batch_size,
@@ -2947,6 +3239,18 @@ uint32_t CapiBridge::get_max_context(Engine& e) {
 }
 bool CapiBridge::get_vram_info(Engine& e, uint64_t* out_free_bytes, uint64_t* out_total_bytes) {
     return e.impl_->get_vram_info(out_free_bytes, out_total_bytes);
+}
+bool CapiBridge::save_slot_state(Engine& e, uint32_t slot_id, uint64_t* out_state_id) {
+    return e.impl_->save_slot_state(slot_id, out_state_id);
+}
+bool CapiBridge::restore_slot_state(Engine& e, uint32_t slot_id, uint64_t state_id) {
+    return e.impl_->restore_slot_state(slot_id, state_id);
+}
+bool CapiBridge::drop_slot_state(Engine& e, uint64_t state_id) {
+    return e.impl_->drop_slot_state(state_id);
+}
+void CapiBridge::clear_slot_states(Engine& e) {
+    e.impl_->clear_slot_states();
 }
 bool CapiBridge::reset_slot(Engine& e, uint32_t slot_id, int restore_prefix_snapshot) {
     return e.impl_->reset_slot(slot_id, restore_prefix_snapshot != 0);

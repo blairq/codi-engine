@@ -1,6 +1,7 @@
 # Makefile — codi-engine (CUDA multi-arch PTX + Vulkan 1.2/1.3 + CPU multi-ISA AVX-512/AVX2/Scalar)
 .PHONY: help all cuda vulkan cpu metal test test-phase1 test-vulkan test-cpu test-metal release bench clean \
-        studio studio-colab http-server http-server-mock cli example1 example2
+        studio studio-colab http-server http-server-mock cli example1 example2 \
+        beats beats-cpu beats-quick beats-compare
 
 PYTHON        ?= python3
 BUILD_DIR     ?= build
@@ -28,6 +29,9 @@ MAX_SLOTS     ?= 8
 NO_PROSE      ?= 0
 URL           ?= http://127.0.0.1:$(PORT)
 PROMPT        ?=
+BEATS_PROFILE ?= full
+BEATS_OUT     ?= reports/beats
+BEATS_BASELINE?=
 
 help:
 	@echo "codi-engine — Available targets:"
@@ -51,6 +55,12 @@ help:
 	@echo "    make cli              Query codi-server (PROMPT='...' or interactive REPL)"
 	@echo "    make example1         Run zero-GPU corpus + Jaccard dedup + split-tree + CDNV demo (train_minimal)"
 	@echo "    make example2         Run instant CLI demo with route inspection & stats (--mock)"
+	@echo ""
+	@echo "  BEATS — Behavioral & Epistemic Analysis Test Suite:"
+	@echo "    make beats-quick      Run fast 18-case BEATS diagnostic suite on CPU (ZERO GPU, <45s)"
+	@echo "    make beats-cpu        Run full 60-case BEATS suite on CPU AVX-512 (ZERO GPU, SVGs + HTML)"
+	@echo "    make beats            Run BEATS suite on BACKEND=$(BACKEND) (BEATS_PROFILE=quick|full|stress)"
+	@echo "    make beats-compare    Compare $(BEATS_OUT)/beats_summary.json vs BEATS_BASELINE=..."
 	@echo ""
 	@echo "  Variables: PYTHON=... MODEL=... TOOLPACKS_DIR=... ROUTER=... PORT=8080 STUDIO_PORT=8090 NO_PROSE=0|1"
 
@@ -133,6 +143,26 @@ example2:
 	$(PYTHON) examples/codi_cli.py \
 		--mock --show-route --stats \
 		"Schedule a team sync tomorrow at 10 AM"
+
+beats-quick:
+	CUDA_VISIBLE_DEVICES="" $(PYTHON) -u -m tools.beats run \
+		--profile quick --backend cpu --threads $(CPU_THREADS) --out-dir $(BEATS_OUT) \
+		$(if $(BEATS_BASELINE),--compare $(BEATS_BASELINE),)
+
+beats-cpu:
+	CUDA_VISIBLE_DEVICES="" $(PYTHON) -u -m tools.beats run \
+		--profile $(BEATS_PROFILE) --backend cpu --threads $(CPU_THREADS) --out-dir $(BEATS_OUT) \
+		$(if $(BEATS_BASELINE),--compare $(BEATS_BASELINE),)
+
+beats:
+	$(PYTHON) -u -m tools.beats run \
+		--profile $(BEATS_PROFILE) --backend $(if $(filter auto,$(BACKEND)),cpu,$(BACKEND)) \
+		--device $(CUDA_DEV) --threads $(CPU_THREADS) --out-dir $(BEATS_OUT) \
+		$(if $(BEATS_BASELINE),--compare $(BEATS_BASELINE),)
+
+beats-compare:
+	@if [ -z "$(BEATS_BASELINE)" ]; then echo "Usage: make beats-compare BEATS_BASELINE=path/to/baseline.json"; exit 1; fi
+	CUDA_VISIBLE_DEVICES="" $(PYTHON) -u -m tools.beats compare $(BEATS_OUT)/beats_summary.json $(BEATS_BASELINE)
 
 clean:
 	rm -rf $(BUILD_DIR) build-vulkan build-cpu build-metal

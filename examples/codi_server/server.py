@@ -676,6 +676,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
 
         if route == "/health":
             hw = self.server.runtime.hardware_info()
+            pwr = self.server.scheduler.power_status()
+            scache = self.server.scheduler.session_cache_stats()
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -688,6 +690,12 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     "vram_free_mb": hw.get("vram_free_mb", 0),
                     "vram_total_mb": hw.get("vram_total_mb", 0),
                     "ram_available_mb": hw.get("ram_available_mb", 0),
+                    "hibernated": pwr["hibernated"],
+                    "idle_hibernate_sec": pwr["idle_hibernate_sec"],
+                    "vram_pressure_mb": pwr["vram_pressure_mb"],
+                    "hibernate_count": pwr["hibernate_count"],
+                    "last_wake_ms": pwr["last_wake_ms"],
+                    "session_cache": scache,
                     "level2_batching": hw["level2_batching"],
                     "auth_enabled": bool(self.server.api_key),
                     "mock": hw["mock"],
@@ -713,6 +721,8 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "hardware": self.server.runtime.hardware_info(),
+                    "power": self.server.scheduler.power_status(),
+                    "session_cache": self.server.scheduler.session_cache_stats(),
                     "metrics": self.server.metrics.snapshot_dict(),
                 },
             )
@@ -968,6 +978,24 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             if not self._check_auth():
                 return
             self._handle_epistemic_feedback()
+            return
+
+        if route == "/v1/epistemic/calibrate-pack":
+            if not self._check_auth():
+                return
+            self._handle_epistemic_calibrate_pack()
+            return
+
+        if route == "/v1/engine/hibernate":
+            if not self._check_auth():
+                return
+            self._handle_engine_hibernate()
+            return
+
+        if route == "/v1/engine/wake":
+            if not self._check_auth():
+                return
+            self._handle_engine_wake()
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown endpoint: {route}"}})
@@ -1490,6 +1518,127 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, {"status": "ok", "feedback": fb})
 
+    def _handle_engine_hibernate(self) -> None:
+        st = self.server.scheduler.hibernate_now(reason="api")
+        if st.get("busy"):
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"status": "busy", "error": {"message": "Engine has active or waiting requests"}, **st},
+            )
+            return
+        self._send_json(HTTPStatus.OK, {"status": "ok", **st})
+
+    def _handle_engine_wake(self) -> None:
+        try:
+            st = self.server.scheduler.wake_now()
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc)}})
+            return
+        self._send_json(HTTPStatus.OK, {"status": "ok", **st})
+
+    def _handle_epistemic_calibrate_pack(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        branch = str(body.get("branch") or body.get("branch_name") or "").strip()
+        if not branch:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "'branch' is required"}})
+            return
+        raw_prompts = body.get("prompts")
+        prompts: list[str] = []
+        if isinstance(raw_prompts, list):
+            for item in raw_prompts:
+                if isinstance(item, str) and item.strip():
+                    prompts.append(item.strip())
+                elif isinstance(item, dict) and str(item.get("prompt") or "").strip():
+                    prompts.append(str(item["prompt"]).strip())
+        if not prompts:
+            for meta in self.server.known_toolpacks.values():
+                if str(meta.get("name") or "") == branch:
+                    for sp in meta.get("sample_prompts") or []:
+                        if isinstance(sp, str) and sp.strip():
+                            prompts.append(sp.strip())
+                        elif isinstance(sp, dict) and str(sp.get("prompt") or "").strip():
+                            prompts.append(str(sp["prompt"]).strip())
+                    break
+        if not prompts:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": {"message": f"No prompts provided and no sample_prompts found for branch {branch!r}"}},
+            )
+            return
+
+        import hashlib
+        import numpy as np  # type: ignore
+        from codi_runtime.epistemic import EpistemicCalibration, EpistemicDetector  # type: ignore
+
+        save_flag = bool(body.get("save", False))
+        with self.server._compare_lock:
+            self.server.scheduler.wake_now()
+            rt = self.server.runtime
+            det = rt.get_epistemic_detector()
+            d_dim = (
+                int(det.calibration.U_r_raw.shape[0])
+                if det is not None
+                else max(16, int(getattr(rt.info, "hidden_size", 64) or 64))
+            )
+            z_list: list[np.ndarray] = []
+            if rt.mock:
+                b_seed = int.from_bytes(hashlib.sha256(branch.encode("utf-8")).digest()[:4], "little")
+                base_rng = np.random.default_rng(b_seed)
+                center = base_rng.standard_normal(d_dim).astype(np.float32)
+                center /= float(np.linalg.norm(center)) + 1e-8
+                for idx_p, pr in enumerate(prompts):
+                    p_seed = int.from_bytes(hashlib.sha256(f"{branch}:{idx_p}:{pr}".encode("utf-8")).digest()[:4], "little")
+                    rng = np.random.default_rng(p_seed)
+                    v = center + 0.05 * rng.standard_normal(d_dim).astype(np.float32)
+                    v /= float(np.linalg.norm(v)) + 1e-8
+                    z_list.append(v)
+            else:
+                for pr in prompts:
+                    txt, restore = rt.format_chat_prompt([{"role": "user", "content": pr}], use_prefix_snapshot=True)
+                    ids = rt.encode(txt)
+                    rt.reset_slot(0, restore_prefix=restore)
+                    rt.prefill_slot(0, ids)
+                    rt.step_codi_batch([0])
+                    z_vec = np.asarray(rt.copy_slot_x_res(0), dtype=np.float32)
+                    z_list.append(z_vec)
+            Z = np.stack(z_list, axis=0).astype(np.float32)
+            if det is not None:
+                cal = det.calibration
+                summary = cal.update_pack_centroid(branch, Z)
+                rt._epistemic_detector = EpistemicDetector(cal)
+            else:
+                norms = np.linalg.norm(Z, axis=1, keepdims=True)
+                Z_u = Z / np.maximum(norms, 1e-8)
+                mu = np.mean(Z_u.astype(np.float64), axis=0)
+                mu /= max(float(np.linalg.norm(mu)), 1e-8)
+                U = mu[:, None].astype(np.float32)
+                cal = EpistemicCalibration(
+                    classes=[branch],
+                    U_r_raw=U,
+                    mu_proj=(mu[None, :] @ U.astype(np.float64)).astype(np.float32),
+                    inv_eigs=np.ones((1,), dtype=np.float32),
+                    d_eff=1.0,
+                    calibrated=True,
+                )
+                summary = cal.update_pack_centroid(branch, Z)
+                rt._epistemic_detector = EpistemicDetector(cal)
+            saved_path = ""
+            if save_flag and self.server.epistemic_cal_path is not None:
+                cal.save(self.server.epistemic_cal_path)
+                saved_path = str(self.server.epistemic_cal_path)
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "status": "ok",
+                "calibration": summary,
+                "saved": bool(saved_path),
+                "saved_path": saved_path,
+            },
+        )
+
     def _handle_toolpack_hotswap(self) -> None:
         """Atomically replace a loaded .toolpack (unload old -> load new with rollback on failure)."""
         body = self._read_json_body()
@@ -1906,6 +2055,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-slots", type=int, default=4, help="Max concurrent slots for Continuous Batching (default: 4)")
     ap.add_argument("--max-context", type=int, default=4096, help="Max KV context tokens per slot (default: 4096)")
     ap.add_argument("--vram-reserve-mb", type=int, default=1536, help="GPU VRAM headroom reserved for other processes in MiB (default: 1536)")
+    ap.add_argument("--idle-hibernate-sec", type=float, default=0.0, help="Auto-hibernate GPU VRAM after N idle seconds (0 disables; wakes transparently on next request)")
+    ap.add_argument("--vram-pressure-mb", type=int, default=0, help="Auto-hibernate when idle if free GPU VRAM drops below N MiB (0 disables)")
+    ap.add_argument("--no-session-cache", action="store_true", help="Disable host-RAM Session Prefix Snapshot Cache")
     ap.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument(
@@ -2054,6 +2206,9 @@ def main(argv: list[str] | None = None) -> int:
         runtime,
         metrics,
         banach_tau=float(getattr(args, "banach_tau", 0.70)),
+        idle_hibernate_sec=float(getattr(args, "idle_hibernate_sec", 0.0) or 0.0),
+        vram_pressure_mb=int(getattr(args, "vram_pressure_mb", 0) or 0),
+        enable_session_cache=not bool(getattr(args, "no_session_cache", False)),
     )
     if getattr(args, "episodes_jsonl", None):
         ep_jsonl = Path(args.episodes_jsonl).expanduser().resolve()

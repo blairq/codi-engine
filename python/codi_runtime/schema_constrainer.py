@@ -15,6 +15,29 @@ _FN_DONE_RE = re.compile(r"<function=([^>\s]+)>")
 _PARAM_DONE_RE = re.compile(r"<parameter=([^>\s]+)>")
 
 
+def is_structural_intervention(stage: str, orig_text: str, fixed_text: str) -> bool:
+    """Return True if a schema override prevented a real structural/loop deviation.
+
+    During the `"close"` stage, a token that is purely whitespace or already begins
+    closing `</function>` / `</tool_call>` (a benign BPE boundary split) is classified
+    as non-structural (`False`). All function/parameter overrides or non-closing
+    attempts during `"close"` are structural (`True`).
+    """
+    st = str(stage or "").strip().lower()
+    if st != "close":
+        return True
+    ot = str(orig_text or "")
+    ot_low = ot.lower()
+    if "<parameter" in ot_low or "<function" in ot_low:
+        return True
+    stripped = ot.lstrip()
+    if not stripped:
+        return False
+    if stripped.startswith(("</function", "</tool_call", "</")):
+        return False
+    return True
+
+
 class ToolSchemaConstrainer:
     """Restringe `<function=...>` y `<parameter=...>` al esquema exacto del/los pack(s) activos."""
 
@@ -156,14 +179,14 @@ class ToolSchemaConstrainer:
         reachable = {tid for tid in allowed if tid in self.orig_to_act}
         return reachable if reachable else None
 
-    def get_allowed_orig_tokens(self, generated_text: str) -> set[int] | None:
+    def get_allowed_with_stage(self, generated_text: str) -> tuple[set[int] | None, str]:
         """Si estamos dentro de `<tool_call>...<function=...>` o `<parameter=...>`, o tras cerrar
-        todos los parámetros válidos de la función actual, retorna el set de orig_ids permitidos;
-        si no, retorna None (0 overhead, usar argmax libre en GPU)."""
+        todos los parámetros válidos de la función actual, retorna `(orig_ids_permitidos, stage)`
+        donde `stage` ∈ `{"function", "parameter", "close", ""}`; si no, retorna `(None, "")`."""
         if not self.fn_params:
-            return None
+            return None, ""
         if "<tool_call>" not in generated_text and "<function" not in generated_text:
-            return None
+            return None, ""
 
         # 1) Desde `<tool_call>` hasta el cierre `>` de `<function=...>`, usando targets completos
         #    (`"\n<function=<fn>>"` y `"<function=<fn>>"`) para permitir tokens BPE fusionados (`=f`, `=s`, ...).
@@ -173,7 +196,7 @@ class ToolSchemaConstrainer:
             if "</tool_call>" not in after_tc and ">" not in after_tc:
                 allowed = self._allowed_for_prefix(after_tc, self._tc_fn_map, self._tc_fn_targets)
                 if allowed:
-                    return allowed
+                    return allowed, "function"
 
         # 2) Fallback: tag abierto `<function...` sin `>` (p.ej. sin `<tool_call>` previo o con whitespace extra)
         idx_fn = generated_text.rfind("<function")
@@ -181,26 +204,26 @@ class ToolSchemaConstrainer:
             after_fn = generated_text[idx_fn:]
             allowed = self._allowed_for_prefix(after_fn, self._bare_fn_map, self._bare_fn_targets)
             if allowed:
-                return allowed
+                return allowed, "function"
 
         # 3) Tag abierto `<parameter...` sin `>`: excluir parámetros ya emitidos en la llamada actual
         idx_pr = generated_text.rfind("<parameter")
         if idx_pr >= 0 and ">" not in generated_text[idx_pr:]:
             fn_matches = list(_FN_DONE_RE.finditer(generated_text[:idx_pr]))
             if not fn_matches:
-                return None
+                return None, ""
             m_fn = fn_matches[-1]
             cur_fn = m_fn.group(1).strip()
             fn_body = generated_text[m_fn.end():idx_pr]
             if "</function>" in fn_body:
-                return None
+                return None, ""
             all_params = self.fn_params.get(cur_fn)
             if not all_params:
-                return None
+                return None, ""
             used_params = {p.strip() for p in _PARAM_DONE_RE.findall(fn_body)}
             remaining = sorted(all_params - used_params)
             if not remaining:
-                return None
+                return None, ""
             after_pr = generated_text[idx_pr:]
             per_p = self._per_param_map.get(cur_fn, {})
             canon_for_prefix: set[int] = set()
@@ -209,11 +232,12 @@ class ToolSchemaConstrainer:
                 if canon_ids:
                     canon_for_prefix.update(canon_ids)
             targets = [f"<parameter={p}>" for p in remaining]
-            return self._allowed_for_prefix(
+            allowed = self._allowed_for_prefix(
                 after_pr,
                 {after_pr: canon_for_prefix} if canon_for_prefix else {},
                 targets,
             )
+            return (allowed, "parameter") if allowed else (None, "")
 
         # 4) Cierre obligatorio de función cuando TODOS los parámetros válidos ya fueron emitidos
         #    y cerrados (evita bucles infinitos repitiendo parámetros como service/environment).
@@ -239,13 +263,18 @@ class ToolSchemaConstrainer:
                             t.startswith(tail) and len(t) > len(tail)
                             for t in self._close_fn_targets
                         ):
-                            return self._allowed_for_prefix(
+                            allowed = self._allowed_for_prefix(
                                 tail,
                                 self._close_fn_map,
                                 self._close_fn_targets,
                             )
+                            return (allowed, "close") if allowed else (None, "")
 
-        return None
+        return None, ""
+
+    def get_allowed_orig_tokens(self, generated_text: str) -> set[int] | None:
+        """Compatibilidad: retorna solo `allowed_orig` (o None) sin el nombre de etapa."""
+        return self.get_allowed_with_stage(generated_text)[0]
 
     def pick_constrained_token(self, logits_act: np.ndarray, allowed_orig: set[int]) -> int | None:
         """Elige el orig_token_id de mayor logit dentro de `allowed_orig`."""

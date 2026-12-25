@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -2695,6 +2696,35 @@ struct CpuEngine {
     codi::tp::RouterConfigInternal router_cfg{};
     codi::tp::MlpRouterTree mlp_router{};
 
+    // Session Prefix Snapshot Cache (Host RAM LRU)
+    struct HostSlotSnapshotCpu {
+        uint64_t state_id = 0;
+        int32_t cur_pos = 0;
+        int32_t prefix_len = 0;
+        int32_t kv_tokens = 0;
+        std::vector<float> x_res;
+        struct GdnSnap {
+            std::vector<float> conv;
+            std::vector<float> rec;
+        };
+        struct KvSnap {
+            std::vector<int8_t> k_i8;
+            std::vector<int8_t> v_i8;
+            std::vector<uint16_t> k_sc;
+            std::vector<uint16_t> v_sc;
+            std::vector<float> k_f32;
+            std::vector<float> v_f32;
+        };
+        std::vector<GdnSnap> gdn_layers;
+        std::vector<KvSnap> attn_layers;
+        size_t total_bytes = 0;
+    };
+    std::deque<HostSlotSnapshotCpu> slot_snapshots;
+    uint64_t next_snapshot_id = 1;
+    size_t snapshot_total_bytes = 0;
+    static constexpr size_t kMaxSnapshots = 8;
+    size_t max_snapshot_bytes = 512ull * 1024ull * 1024ull;
+
     bool bind_tensor(const std::string& name, CpuTensor& out, std::string* err_out) {
         const auto* te = file.find_tensor(name);
         if (!te) {
@@ -3068,6 +3098,163 @@ struct CpuEngine {
 
     bool reset_session(bool restore_prefix) {
         return reset_slot(0, restore_prefix);
+    }
+
+    bool save_slot_state(uint32_t slot_id, uint64_t* out_state_id) {
+        if (hibernated || slot_id >= max_slots || !out_state_id) return false;
+        const auto& m = file.manifest();
+        const int32_t cur_pos = slot_cur_pos[slot_id];
+        const int32_t pfx_len = slot_prefix_len[slot_id];
+        if (cur_pos < pfx_len) return false;
+        const int32_t kv_tokens = cur_pos - pfx_len;
+        if (static_cast<uint32_t>(kv_tokens) > slot_kv_cap) return false;
+
+        HostSlotSnapshotCpu snap;
+        snap.cur_pos = cur_pos;
+        snap.prefix_len = pfx_len;
+        snap.kv_tokens = kv_tokens;
+        snap.x_res = slot_x_res[slot_id];
+        size_t bytes = snap.x_res.size() * sizeof(float);
+
+        const uint32_t Hkv = m.num_key_value_heads;
+        const uint32_t Dh  = m.head_dim;
+
+        for (const auto& lg : layers) {
+            if (!lg.is_full_attn) {
+                const auto& st = lg.gdn.slots[slot_id];
+                HostSlotSnapshotCpu::GdnSnap gs;
+                gs.conv = st.conv_state;
+                gs.rec  = st.recurrent_state;
+                bytes += (gs.conv.size() + gs.rec.size()) * sizeof(float);
+                snap.gdn_layers.push_back(std::move(gs));
+            } else {
+                const auto& st = lg.attn.slots[slot_id];
+                HostSlotSnapshotCpu::KvSnap ks;
+                if (kv_tokens > 0) {
+                    const size_t per_head_kv = static_cast<size_t>(kv_tokens) * Dh;
+                    if (m.kv_int8_hadamard) {
+                        ks.k_i8.resize(static_cast<size_t>(Hkv) * per_head_kv);
+                        ks.v_i8.resize(static_cast<size_t>(Hkv) * per_head_kv);
+                        ks.k_sc.resize(static_cast<size_t>(Hkv) * kv_tokens);
+                        ks.v_sc.resize(static_cast<size_t>(Hkv) * kv_tokens);
+                        for (uint32_t h = 0; h < Hkv; ++h) {
+                            const size_t src_off = static_cast<size_t>(h) * slot_kv_cap * Dh;
+                            const size_t dst_off = static_cast<size_t>(h) * per_head_kv;
+                            std::memcpy(ks.k_i8.data() + dst_off, st.k_cache_i8.data() + src_off, per_head_kv * sizeof(int8_t));
+                            std::memcpy(ks.v_i8.data() + dst_off, st.v_cache_i8.data() + src_off, per_head_kv * sizeof(int8_t));
+                            const size_t src_sc = static_cast<size_t>(h) * slot_kv_cap;
+                            const size_t dst_sc = static_cast<size_t>(h) * kv_tokens;
+                            std::memcpy(ks.k_sc.data() + dst_sc, st.k_scales.data() + src_sc, static_cast<size_t>(kv_tokens) * sizeof(uint16_t));
+                            std::memcpy(ks.v_sc.data() + dst_sc, st.v_scales.data() + src_sc, static_cast<size_t>(kv_tokens) * sizeof(uint16_t));
+                        }
+                        bytes += 2u * ks.k_i8.size() * sizeof(int8_t) + 2u * ks.k_sc.size() * sizeof(uint16_t);
+                    } else {
+                        ks.k_f32.resize(static_cast<size_t>(Hkv) * per_head_kv);
+                        ks.v_f32.resize(static_cast<size_t>(Hkv) * per_head_kv);
+                        for (uint32_t h = 0; h < Hkv; ++h) {
+                            const size_t src_off = static_cast<size_t>(h) * slot_kv_cap * Dh;
+                            const size_t dst_off = static_cast<size_t>(h) * per_head_kv;
+                            std::memcpy(ks.k_f32.data() + dst_off, st.k_cache_f32.data() + src_off, per_head_kv * sizeof(float));
+                            std::memcpy(ks.v_f32.data() + dst_off, st.v_cache_f32.data() + src_off, per_head_kv * sizeof(float));
+                        }
+                        bytes += 2u * ks.k_f32.size() * sizeof(float);
+                    }
+                }
+                snap.attn_layers.push_back(std::move(ks));
+            }
+        }
+
+        while (!slot_snapshots.empty() &&
+               (slot_snapshots.size() >= kMaxSnapshots || snapshot_total_bytes + bytes > max_snapshot_bytes)) {
+            snapshot_total_bytes -= slot_snapshots.front().total_bytes;
+            slot_snapshots.pop_front();
+        }
+        snap.state_id = next_snapshot_id++;
+        if (snap.state_id == 0) snap.state_id = next_snapshot_id++;
+        snap.total_bytes = bytes;
+        snapshot_total_bytes += bytes;
+        const uint64_t sid_out = snap.state_id;
+        slot_snapshots.push_back(std::move(snap));
+        *out_state_id = sid_out;
+        return true;
+    }
+
+    bool restore_slot_state(uint32_t slot_id, uint64_t state_id) {
+        if (hibernated || slot_id >= max_slots || state_id == 0) return false;
+        auto it = std::find_if(slot_snapshots.begin(), slot_snapshots.end(),
+                               [state_id](const HostSlotSnapshotCpu& s) { return s.state_id == state_id; });
+        if (it == slot_snapshots.end()) return false;
+        if (static_cast<uint32_t>(it->kv_tokens) > slot_kv_cap) return false;
+
+        HostSlotSnapshotCpu snap = std::move(*it);
+        slot_snapshots.erase(it);
+        slot_snapshots.push_back(std::move(snap));
+        const auto& s = slot_snapshots.back();
+
+        const auto& m = file.manifest();
+        const uint32_t Hkv = m.num_key_value_heads;
+        const uint32_t Dh  = m.head_dim;
+
+        slot_cur_pos[slot_id] = s.cur_pos;
+        slot_prefix_len[slot_id] = s.prefix_len;
+        slot_x_res[slot_id] = s.x_res;
+
+        size_t g_idx = 0, a_idx = 0;
+        for (auto& lg : layers) {
+            if (!lg.is_full_attn) {
+                if (g_idx >= s.gdn_layers.size()) return false;
+                const auto& gs = s.gdn_layers[g_idx++];
+                auto& st = lg.gdn.slots[slot_id];
+                std::memcpy(st.conv_state.data(), gs.conv.data(), st.conv_state.size() * sizeof(float));
+                std::memcpy(st.recurrent_state.data(), gs.rec.data(), st.recurrent_state.size() * sizeof(float));
+            } else {
+                if (a_idx >= s.attn_layers.size()) return false;
+                const auto& ks = s.attn_layers[a_idx++];
+                auto& st = lg.attn.slots[slot_id];
+                if (s.kv_tokens > 0) {
+                    const size_t per_head_kv = static_cast<size_t>(s.kv_tokens) * Dh;
+                    if (m.kv_int8_hadamard) {
+                        for (uint32_t h = 0; h < Hkv; ++h) {
+                            const size_t dst_off = static_cast<size_t>(h) * slot_kv_cap * Dh;
+                            const size_t src_off = static_cast<size_t>(h) * per_head_kv;
+                            std::memcpy(st.k_cache_i8.data() + dst_off, ks.k_i8.data() + src_off, per_head_kv * sizeof(int8_t));
+                            std::memcpy(st.v_cache_i8.data() + dst_off, ks.v_i8.data() + src_off, per_head_kv * sizeof(int8_t));
+                            const size_t dst_sc = static_cast<size_t>(h) * slot_kv_cap;
+                            const size_t src_sc = static_cast<size_t>(h) * s.kv_tokens;
+                            std::memcpy(st.k_scales.data() + dst_sc, ks.k_sc.data() + src_sc, static_cast<size_t>(s.kv_tokens) * sizeof(uint16_t));
+                            std::memcpy(st.v_scales.data() + dst_sc, ks.v_sc.data() + src_sc, static_cast<size_t>(s.kv_tokens) * sizeof(uint16_t));
+                        }
+                    } else {
+                        for (uint32_t h = 0; h < Hkv; ++h) {
+                            const size_t dst_off = static_cast<size_t>(h) * slot_kv_cap * Dh;
+                            const size_t src_off = static_cast<size_t>(h) * per_head_kv;
+                            std::memcpy(st.k_cache_f32.data() + dst_off, ks.k_f32.data() + src_off, per_head_kv * sizeof(float));
+                            std::memcpy(st.v_cache_f32.data() + dst_off, ks.v_f32.data() + src_off, per_head_kv * sizeof(float));
+                        }
+                    }
+                }
+            }
+        }
+        if (slot_id < slot_lora.size()) {
+            slot_lora[slot_id] = SlotLoraDescCpu{};
+            slot_last_top_conf[slot_id] = 0.0f;
+            slot_last_prose_score[slot_id] = 1.0f;
+        }
+        return true;
+    }
+
+    bool drop_slot_state(uint64_t state_id) {
+        auto it = std::find_if(slot_snapshots.begin(), slot_snapshots.end(),
+                               [state_id](const HostSlotSnapshotCpu& s) { return s.state_id == state_id; });
+        if (it == slot_snapshots.end()) return false;
+        snapshot_total_bytes -= it->total_bytes;
+        slot_snapshots.erase(it);
+        return true;
+    }
+
+    void clear_slot_states() {
+        slot_snapshots.clear();
+        snapshot_total_bytes = 0;
     }
 
     // -----------------------------------------------------------------------
@@ -6168,6 +6355,25 @@ int codi_engine_get_vram_info(codi_engine_t* eng, uint64_t* out_free_bytes, uint
     if (out_free_bytes) *out_free_bytes = 0;
     if (out_total_bytes) *out_total_bytes = 0;
     return 0;
+}
+
+int codi_engine_save_slot_state(codi_engine_t* eng, uint32_t slot_id, uint64_t* out_state_id) {
+    if (!eng || !out_state_id) return -1;
+    return eng->eng->save_slot_state(slot_id, out_state_id) ? 0 : -1;
+}
+
+int codi_engine_restore_slot_state(codi_engine_t* eng, uint32_t slot_id, uint64_t state_id) {
+    if (!eng || state_id == 0) return -1;
+    return eng->eng->restore_slot_state(slot_id, state_id) ? 0 : -1;
+}
+
+int codi_engine_drop_slot_state(codi_engine_t* eng, uint64_t state_id) {
+    if (!eng || state_id == 0) return -1;
+    return eng->eng->drop_slot_state(state_id) ? 0 : -1;
+}
+
+void codi_engine_clear_slot_states(codi_engine_t* eng) {
+    if (eng) eng->eng->clear_slot_states();
 }
 
 int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot) {

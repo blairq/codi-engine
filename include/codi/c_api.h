@@ -103,6 +103,15 @@ uint32_t codi_engine_get_max_context(codi_engine_t* eng);
 // Consulta la memoria VRAM libre y total del dispositivo GPU activo (via cudaMemGetInfo).
 int codi_engine_get_vram_info(codi_engine_t* eng, uint64_t* out_free_bytes, uint64_t* out_total_bytes);
 
+// Session Prefix Snapshot Cache (Host RAM LRU, 0 VRAM extra):
+// Guarda (cur_pos, prefix_len, x_res, 24x GDN, 8x KV[0..wpos)) de slot_id y retorna state_id > 0.
+int  codi_engine_save_slot_state(codi_engine_t* eng, uint32_t slot_id, uint64_t* out_state_id);
+// Restaura un snapshot guardado en slot_id (sin afectar toolpacks cargados; limpia slot_lora).
+int  codi_engine_restore_slot_state(codi_engine_t* eng, uint32_t slot_id, uint64_t state_id);
+// Libera un snapshot específico o todos los snapshots de sesión.
+int  codi_engine_drop_slot_state(codi_engine_t* eng, uint64_t state_id);
+void codi_engine_clear_slot_states(codi_engine_t* eng);
+
 // Resetea un slot específico (0..max_slots-1), restaurando opcionalmente el snapshot de prefijo.
 int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot);
 

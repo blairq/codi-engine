@@ -498,6 +498,70 @@ __global__ void k_gemv_w2_e8(const float* __restrict__ x,
     }
 }
 
+// Zero-smem half-warp 2-row W8 GEMV (B=1): 4 warps = 8 half-warps = 16 rows/block.
+// Reads x (float4 __ldg) ONCE for 2 consecutive rows -> 2x ILP & half x L1 traffic on 147k lm_head!
+__global__ void __launch_bounds__(128)
+k_gemv_w8_hw2(const float* __restrict__ x,
+              const int8_t* __restrict__ w,
+              const __half* __restrict__ scales,
+              const float* __restrict__ bias,
+              float* __restrict__ y,
+              int out_f, int in_f, bool add_residual) {
+    int hw_id = threadIdx.x >> 4;   // 0..7
+    int hlane = threadIdx.x & 15;   // 0..15
+    int row0 = blockIdx.x * 16 + hw_id * 2;
+    if (row0 >= out_f) return;
+    int row1 = row0 + 1;
+    bool has1 = (row1 < out_f);
+
+    const int4* w0_16 = reinterpret_cast<const int4*>(w + static_cast<size_t>(row0) * in_f);
+    const int4* w1_16 = has1 ? reinterpret_cast<const int4*>(w + static_cast<size_t>(row1) * in_f) : nullptr;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    int k16 = in_f >> 4;
+    for (int i = hlane; i < k16; i += 16) {
+        int4 b0 = __ldcs(w0_16 + i);
+        int4 b1 = has1 ? __ldcs(w1_16 + i) : make_int4(0, 0, 0, 0);
+        const int32_t w0_words[4] = {b0.x, b0.y, b0.z, b0.w};
+        const int32_t w1_words[4] = {b1.x, b1.y, b1.z, b1.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 xv = __ldg(x4 + i * 4 + j);
+            char4 c0 = *reinterpret_cast<const char4*>(&w0_words[j]);
+            acc0 = fmaf(static_cast<float>(c0.x), xv.x, acc0);
+            acc0 = fmaf(static_cast<float>(c0.y), xv.y, acc0);
+            acc0 = fmaf(static_cast<float>(c0.z), xv.z, acc0);
+            acc0 = fmaf(static_cast<float>(c0.w), xv.w, acc0);
+            if (has1) {
+                char4 c1 = *reinterpret_cast<const char4*>(&w1_words[j]);
+                acc1 = fmaf(static_cast<float>(c1.x), xv.x, acc1);
+                acc1 = fmaf(static_cast<float>(c1.y), xv.y, acc1);
+                acc1 = fmaf(static_cast<float>(c1.z), xv.z, acc1);
+                acc1 = fmaf(static_cast<float>(c1.w), xv.w, acc1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        acc0 += __shfl_down_sync(0xffffffffu, acc0, off, 16);
+        acc1 += __shfl_down_sync(0xffffffffu, acc1, off, 16);
+    }
+
+    if (hlane == 0) {
+        float v0 = acc0 * __half2float(__ldg(scales + row0));
+        if (bias != nullptr) v0 += bias[row0];
+        y[row0] = add_residual ? (y[row0] + v0) : v0;
+        if (has1) {
+            float v1 = acc1 * __half2float(__ldg(scales + row1));
+            if (bias != nullptr) v1 += bias[row1];
+            y[row1] = add_residual ? (y[row1] + v1) : v1;
+        }
+    }
+}
+
 __global__ void k_gemv_w8_pc(const float* __restrict__ x,
                              const int8_t* __restrict__ w,
                              const __half* __restrict__ scales,
@@ -866,17 +930,40 @@ __global__ void k_gemv_w4_smallm(const float* __restrict__ x_batch,
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
+    uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
+}
+__device__ __forceinline__ void cp_async_ca_8(void* smem_dst, const void* gmem_src) {
+    uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+#endif
+
 template <int GROUP_SIZE>
-__global__ void k_gemm_w4_repacked(const float* __restrict__ x_batch,
-                                   const uint32_t* __restrict__ w_rep,
-                                   const __half* __restrict__ scales,
-                                   const float* __restrict__ bias,
-                                   float* __restrict__ y_batch,
-                                   int out_f, int in_f, int M, bool add_residual) {
+__global__ void __launch_bounds__(128)
+k_gemm_w4_repacked(const float* __restrict__ x_batch,
+                   const uint32_t* __restrict__ w_rep,
+                   const __half* __restrict__ scales,
+                   const float* __restrict__ bias,
+                   float* __restrict__ y_batch,
+                   int out_f, int in_f, int M, bool add_residual) {
     // Tensor Core mma.sync.aligned.m16n8k16: 4 warps/bloque (128 hilos) = 32 filas x 16 tokens -> 80 bloques en out_f=2560!
-    // Smem total = 8.25 KB (x, stride 33 -> 0 bank conflicts!) + 4 KB (w) = 12.25 KB -> 4 CTAs/SM!
+    // Ampere/Ada (sm_80+): 2-stage cp.async pipelining sobre s_w_tile[2] (16.25 KB smem -> 4-6 CTAs/SM!).
     __shared__ uint4 s_x_tile[kPrefillTile][33]; // 8.25 KB (TILE_K = 256, stride 132 uint32/row)
-    __shared__ uint2 s_w_tile[4][8][16];         // 4 KB (4 warps x 8 filas x 16 uint2 = 128 B coalesced!)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint2 s_w_tile[2][4][8][16];      // 8 KB double-buffered para cp.async
+#else
+    __shared__ uint2 s_w_tile[4][8][16];         // 4 KB (Turing sm_75)
+#endif
     int tid = threadIdx.x;
     int wid = tid >> 5;   // 0..3
     int lane = tid & 31;
@@ -897,6 +984,82 @@ __global__ void k_gemm_w4_repacked(const float* __restrict__ x_batch,
     int sub_r = lane >> 4; // 0..1
     int sub_k = lane & 15; // 0..15
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // Pre-zero OOB rows once and prefetch k0 = 0 into stage 0
+    {
+        int n_kt0 = ((in_f < 256) ? in_f : 256) >> 4;
+        #pragma unroll
+        for (int r2 = 0; r2 < 4; ++r2) {
+            int r = r2 * 2 + sub_r;
+            int rr = row_base + r;
+            if (rr < out_f && sub_k < n_kt0) {
+                const uint2* wr = reinterpret_cast<const uint2*>(w_rep + static_cast<size_t>(rr) * words_per_row);
+                cp_async_ca_8(&s_w_tile[0][wid][r][sub_k], wr + sub_k);
+            } else {
+                s_w_tile[0][wid][r][sub_k] = make_uint2(0u, 0u);
+                s_w_tile[1][wid][r][sub_k] = make_uint2(0u, 0u);
+            }
+        }
+        cp_async_commit();
+    }
+
+    int stage = 0;
+    for (int k0 = 0; k0 < in_f; k0 += 256, stage ^= 1) {
+        int tile_k = (in_f - k0 < 256) ? (in_f - k0) : 256;
+        int tile_u4 = tile_k >> 3;
+        int n_kt = tile_k >> 4;
+        load_x_batch_tile256_h2(x_batch, s_x_tile, in_f, M, k0, tile_u4, tid, blockDim.x);
+
+        int next_k0 = k0 + 256;
+        if (next_k0 < in_f) {
+            int next_nkt = ((in_f - next_k0 < 256) ? (in_f - next_k0) : 256) >> 4;
+            int nstage = stage ^ 1;
+            if (sub_k < next_nkt) {
+                #pragma unroll
+                for (int r2 = 0; r2 < 4; ++r2) {
+                    int r = r2 * 2 + sub_r;
+                    int rr = row_base + r;
+                    if (rr < out_f) {
+                        const uint2* wr = reinterpret_cast<const uint2*>(w_rep + static_cast<size_t>(rr) * words_per_row);
+                        cp_async_ca_8(&s_w_tile[nstage][wid][r][sub_k], wr + (next_k0 >> 4) + sub_k);
+                    }
+                }
+            }
+            cp_async_commit();
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        int shift = tid4 * 4;
+        __half2 sc2 = __float2half2_rn(0.0f);
+        constexpr int kt_per_g = GROUP_SIZE / 16;
+        for (int kt = 0; kt < n_kt; ++kt) {
+            int kp = kt * 8;
+            uint32_t a0 = s_x_h2[gid * 132 + kp + tid4];
+            uint32_t a1 = s_x_h2[(gid + 8) * 132 + kp + tid4];
+            uint32_t a2 = s_x_h2[gid * 132 + kp + 4 + tid4];
+            uint32_t a3 = s_x_h2[(gid + 8) * 132 + kp + 4 + tid4];
+
+            uint32_t b0 = 0u, b1 = 0u;
+            if (s_row_b != nullptr) {
+                if ((kt & (kt_per_g - 1)) == 0) {
+                    int g = (k0 + kt * 16) / GROUP_SIZE;
+                    sc2 = __half2half2(__ldg(s_row_b + g));
+                }
+                uint2 wp = s_w_tile[stage][wid][gid][kt];
+                __half2 hb0 = __hmul2(unpack_u4_to_h2(wp.x >> shift), sc2);
+                __half2 hb1 = __hmul2(unpack_u4_to_h2(wp.y >> shift), sc2);
+                b0 = *reinterpret_cast<const uint32_t*>(&hb0);
+                b1 = *reinterpret_cast<const uint32_t*>(&hb1);
+            }
+
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+#else
     for (int k0 = 0; k0 < in_f; k0 += 256) {
         int tile_k = (in_f - k0 < 256) ? (in_f - k0) : 256;
         int tile_u4 = tile_k >> 3;
@@ -945,6 +1108,7 @@ __global__ void k_gemm_w4_repacked(const float* __restrict__ x_batch,
         }
         __syncthreads();
     }
+#endif
 
     int col0 = row_base + tid4 * 2;
     int col1 = col0 + 1;
@@ -1229,14 +1393,20 @@ __global__ void k_gemm_w8_smallm(const float* __restrict__ x_batch,
 }
 
 // W8_SYM_PC Tensor Core GEMM (5 <= M <= 16): mma.sync.aligned.m16n8k16 (int8 es exacto en FP16!)
-__global__ void k_gemm_w8_tc(const float* __restrict__ x_batch,
-                             const int8_t* __restrict__ w,
-                             const __half* __restrict__ scales,
-                             const float* __restrict__ bias,
-                             float* __restrict__ y_batch,
-                             int out_f, int in_f, int M, bool add_residual) {
+// Ampere/Ada (sm_80+): 2-stage cp.async.cg 16B pipelining sobre s_w_tile[2] (24.25 KB smem -> 4 CTAs/SM!).
+__global__ void __launch_bounds__(128)
+k_gemm_w8_tc(const float* __restrict__ x_batch,
+             const int8_t* __restrict__ w,
+             const __half* __restrict__ scales,
+             const float* __restrict__ bias,
+             float* __restrict__ y_batch,
+             int out_f, int in_f, int M, bool add_residual) {
     __shared__ uint4 s_x_tile[kPrefillTile][33]; // 8.25 KB (TILE_K = 256, stride 132 uint32/row)
-    __shared__ uint4 s_w_tile[4][8][16];         // 8 KB (4 warps x 8 filas x 16 int8 por kt)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint4 s_w_tile[2][4][8][16];      // 16 KB double-buffered para cp.async.cg 16B
+#else
+    __shared__ uint4 s_w_tile[4][8][16];         // 8 KB (Turing sm_75)
+#endif
     int tid = threadIdx.x;
     int wid = tid >> 5;   // 0..3
     int lane = tid & 31;
@@ -1251,6 +1421,71 @@ __global__ void k_gemm_w8_tc(const float* __restrict__ x_batch,
     int sub_r = lane >> 4; // 0..1
     int sub_k = lane & 15; // 0..15
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    {
+        int n_kt0 = ((in_f < 256) ? in_f : 256) >> 4;
+        #pragma unroll
+        for (int r2 = 0; r2 < 4; ++r2) {
+            int r = r2 * 2 + sub_r;
+            int rr = row_base + r;
+            if (rr < out_f && sub_k < n_kt0) {
+                const uint4* wr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(rr) * in_f);
+                cp_async_cg_16(&s_w_tile[0][wid][r][sub_k], wr + sub_k);
+            } else {
+                s_w_tile[0][wid][r][sub_k] = make_uint4(0u, 0u, 0u, 0u);
+                s_w_tile[1][wid][r][sub_k] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        cp_async_commit();
+    }
+
+    int stage = 0;
+    for (int k0 = 0; k0 < in_f; k0 += 256, stage ^= 1) {
+        int tile_k = (in_f - k0 < 256) ? (in_f - k0) : 256;
+        int tile_u4 = tile_k >> 3;
+        int n_kt = tile_k >> 4;
+        load_x_batch_tile256_h2(x_batch, s_x_tile, in_f, M, k0, tile_u4, tid, blockDim.x);
+
+        int next_k0 = k0 + 256;
+        if (next_k0 < in_f) {
+            int next_nkt = ((in_f - next_k0 < 256) ? (in_f - next_k0) : 256) >> 4;
+            int nstage = stage ^ 1;
+            if (sub_k < next_nkt) {
+                #pragma unroll
+                for (int r2 = 0; r2 < 4; ++r2) {
+                    int r = r2 * 2 + sub_r;
+                    int rr = row_base + r;
+                    if (rr < out_f) {
+                        const uint4* wr = reinterpret_cast<const uint4*>(w + static_cast<size_t>(rr) * in_f);
+                        cp_async_cg_16(&s_w_tile[nstage][wid][r][sub_k], wr + (next_k0 >> 4) + sub_k);
+                    }
+                }
+            }
+            cp_async_commit();
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        for (int kt = 0; kt < n_kt; ++kt) {
+            int kp = kt * 8;
+            uint32_t a0 = s_x_h2[gid * 132 + kp + tid4];
+            uint32_t a1 = s_x_h2[(gid + 8) * 132 + kp + tid4];
+            uint32_t a2 = s_x_h2[gid * 132 + kp + 4 + tid4];
+            uint32_t a3 = s_x_h2[(gid + 8) * 132 + kp + 4 + tid4];
+
+            const int8_t* w8 = reinterpret_cast<const int8_t*>(&s_w_tile[stage][wid][gid][kt]);
+            __half2 hb0 = __floats2half2_rn(static_cast<float>(w8[tid4 * 2]),     static_cast<float>(w8[tid4 * 2 + 1]));
+            __half2 hb1 = __floats2half2_rn(static_cast<float>(w8[8 + tid4 * 2]), static_cast<float>(w8[8 + tid4 * 2 + 1]));
+            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&hb0);
+            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&hb1);
+
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+#else
     for (int k0 = 0; k0 < in_f; k0 += 256) {
         int tile_k = (in_f - k0 < 256) ? (in_f - k0) : 256;
         int tile_u4 = tile_k >> 3;
@@ -1289,6 +1524,7 @@ __global__ void k_gemm_w8_tc(const float* __restrict__ x_batch,
         }
         __syncthreads();
     }
+#endif
 
     int col0 = row_base + tid4 * 2;
     int col1 = col0 + 1;
@@ -1518,8 +1754,13 @@ void launch_gemv(const float* d_x, const __half2* d_x_h2_or_null,
             break;
         }
         case codi::fmt::Dtype::W8_SYM_PC:
-            k_gemv_w8_pc<<<blocks4, 128, 0, stream>>>(
-                d_x, static_cast<const int8_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, add_residual);
+            if ((in_f & 15) == 0 && in_f >= 256) {
+                k_gemv_w8_hw2<<<blocks16, 128, 0, stream>>>(
+                    d_x, static_cast<const int8_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, add_residual);
+            } else {
+                k_gemv_w8_pc<<<blocks4, 128, 0, stream>>>(
+                    d_x, static_cast<const int8_t*>(d_w), d_scales_or_null, d_bias_or_null, d_y, out_f, in_f, add_residual);
+            }
             break;
         case codi::fmt::Dtype::FP16:
         case codi::fmt::Dtype::W16_FP16:

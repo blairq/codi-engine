@@ -204,6 +204,553 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+def _logit(p: float) -> float:
+    pc = max(1e-6, min(1.0 - 1e-6, float(p)))
+    return math.log(pc / (1.0 - pc))
+
+
+# ---------------------------------------------------------------------------
+# Unified Behavioral + Epistemic Feature Extraction & Auto-Calibration (v4.1)
+# ---------------------------------------------------------------------------
+ROUTE_FAMILIES: tuple[str, ...] = ("prose", "tool_call", "knowledge_pack")
+ROUTE_STAT_KEYS: tuple[str, ...] = ("r_perp_raw", "d_maha_cls", "h_tok_0", "h_mean")
+
+GEOM_FEATURE_NAMES: tuple[str, ...] = (
+    "z_route_r_perp",
+    "z_route_d_maha",
+    "z_route_h_tok_0",
+    "z_route_h_mean",
+    "delta_g",
+    "rho_max",
+)
+BEH_FEATURE_NAMES: tuple[str, ...] = (
+    "ngram_repeat_ratio",
+    "param_repeat_log",
+    "si_structural_rate",
+    "think_ratio",
+    "grounding_violations_log",
+    "len_ratio",
+)
+INTERACTION_FEATURE_NAMES: tuple[str, ...] = (
+    "h_value",
+)
+UNIFIED_FEATURE_NAMES: tuple[str, ...] = (
+    GEOM_FEATURE_NAMES + BEH_FEATURE_NAMES + INTERACTION_FEATURE_NAMES
+)
+_LEGACY_V40_GEOM_NAMES: tuple[str, ...] = (
+    "r_perp_raw",
+    "d_maha_cls",
+    "s_max",
+    "delta_g",
+    "kappa_max",
+    "h_payload",
+)
+_PATHOLOGY_HEAD_NAMES: tuple[str, ...] = ("hallucination", "loop", "overthink", "ambiguity")
+_BEH_FUNC_BLOCK_RE = re.compile(r"<function=[^>]+>(.*?)(?=</function>|<function=|$)", re.DOTALL)
+_BEH_PARAM_KEY_RE = re.compile(r"<parameter=([^>\s]+)>")
+_BEH_TOOL_CALL_RE = re.compile(r"<tool_call\b[^>]*>")
+
+
+def classify_route_family(
+    routed_to_prose: bool,
+    is_tool_call: bool | None = None,
+    output_text: str = "",
+) -> str:
+    """Domain-agnostic route family: 'prose' | 'tool_call' | 'knowledge_pack'."""
+    if routed_to_prose:
+        return "prose"
+    if is_tool_call is True:
+        return "tool_call"
+    if is_tool_call is None:
+        txt = str(output_text or "")
+        if "<tool_call" in txt or "<function=" in txt:
+            return "tool_call"
+    return "knowledge_pack"
+
+
+def fit_route_stats(
+    records: Sequence[dict[str, Any]],
+    *,
+    healthy_key: str = "y_any_pathology",
+    sigma_floor: float = 0.05,
+) -> dict[str, dict[str, Any]]:
+    """Fit healthy-anchored Mondrian `(mu, sigma)` stats per route family on `ROUTE_STAT_KEYS`."""
+    floor = max(1e-4, float(sigma_floor))
+    by_fam_healthy: dict[str, list[list[float]]] = {f: [] for f in ROUTE_FAMILIES}
+    by_fam_all: dict[str, list[list[float]]] = {f: [] for f in ROUTE_FAMILIES}
+    global_healthy: list[list[float]] = []
+    global_all: list[list[float]] = []
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rf = str(rec.get("route_family") or "").strip().lower()
+        if rf not in ROUTE_FAMILIES:
+            rpack = str(rec.get("routed_pack") or "prose").strip().lower()
+            out_s = str(rec.get("output_snippet") or rec.get("output_text") or "")
+            is_tc = rec.get("is_tool_call")
+            rf = classify_route_family(
+                routed_to_prose=(rpack == "prose" or not rpack),
+                is_tool_call=bool(is_tc) if is_tc is not None else None,
+                output_text=out_s,
+            )
+        vals = [float(rec.get(k, 0.0) or 0.0) for k in ROUTE_STAT_KEYS]
+        vals = [v if math.isfinite(v) else 0.0 for v in vals]
+        by_fam_all[rf].append(vals)
+        global_all.append(vals)
+        if int(rec.get(healthy_key, 0) or 0) == 0:
+            by_fam_healthy[rf].append(vals)
+            global_healthy.append(vals)
+
+    def _stats_from(rows_list: list[list[float]]) -> dict[str, Any]:
+        if not rows_list:
+            return {"mu": [0.0] * len(ROUTE_STAT_KEYS), "sigma": [1.0] * len(ROUTE_STAT_KEYS), "n": 0}
+        arr = np.asarray(rows_list, dtype=np.float64)
+        mu = np.mean(arr, axis=0)
+        sd = np.maximum(np.std(arr, axis=0), floor)
+        return {
+            "mu": [round(float(x), 6) for x in mu.tolist()],
+            "sigma": [round(float(x), 6) for x in sd.tolist()],
+            "n": int(arr.shape[0]),
+        }
+
+    g_src = global_healthy if len(global_healthy) >= 2 else global_all
+    g_stats = _stats_from(g_src)
+    out: dict[str, dict[str, Any]] = {"__global__": g_stats}
+    for fam in ROUTE_FAMILIES:
+        if len(by_fam_healthy[fam]) >= 2:
+            out[fam] = _stats_from(by_fam_healthy[fam])
+        elif len(by_fam_all[fam]) >= 2:
+            out[fam] = _stats_from(by_fam_all[fam])
+        elif len(by_fam_healthy[fam]) == 1:
+            # Single healthy anchor: keep its mean, borrow sigma from all-in-family or global
+            mu_one = by_fam_healthy[fam][0]
+            ref_sd = (
+                _stats_from(by_fam_all[fam])["sigma"]
+                if len(by_fam_all[fam]) >= 2
+                else g_stats["sigma"]
+            )
+            out[fam] = {
+                "mu": [round(float(x), 6) for x in mu_one],
+                "sigma": [round(float(max(s, floor)), 6) for s in ref_sd],
+                "n": 1,
+            }
+        else:
+            out[fam] = dict(g_stats)
+    return out
+
+
+def compute_behavioral_metrics(
+    gen_ids: Sequence[int],
+    raw_gen_text: str,
+    *,
+    max_tokens: int,
+    finish_reason: str = "",
+    schema_interventions: int = 0,
+    schema_interventions_structural: int | None = None,
+    think_tokens_total: int = 0,
+    h_mean: float = 0.0,
+    h_slope: float = 0.0,
+    grounding_violations: int = 0,
+) -> dict[str, Any]:
+    """Compute domain-agnostic behavioral & decode-trajectory sensors for an episode."""
+    ids = [int(x) for x in (gen_ids or ())]
+    n_gen = len(ids)
+    if n_gen >= 8:
+        ngrams = [tuple(ids[i : i + 4]) for i in range(n_gen - 3)]
+        ngram_repeat_ratio = max(0.0, min(1.0, 1.0 - float(len(set(ngrams))) / float(len(ngrams))))
+    else:
+        ngram_repeat_ratio = 0.0
+
+    text = str(raw_gen_text or "")
+    param_repeat_count = 0
+    for tc_blk in re.split(r"</tool_call>", text):
+        if "<parameter=" not in tc_blk:
+            continue
+        seen_params: set[str] = set()
+        blk_dups = 0
+        for pname in _BEH_PARAM_KEY_RE.findall(tc_blk):
+            pk = pname.strip().lower()
+            if not pk:
+                continue
+            if pk in seen_params:
+                blk_dups += 1
+            else:
+                seen_params.add(pk)
+        if blk_dups > param_repeat_count:
+            param_repeat_count = blk_dups
+    func_blocks = _BEH_FUNC_BLOCK_RE.findall(text)
+    n_tool_calls = len(_BEH_TOOL_CALL_RE.findall(text))
+    extra_blocks = max(len(func_blocks) - 1, n_tool_calls - 1, 0)
+    if extra_blocks > param_repeat_count:
+        param_repeat_count = extra_blocks
+
+    si = max(0, int(schema_interventions))
+    si_struct = max(0, int(si if schema_interventions_structural is None else schema_interventions_structural))
+    denom_gen = float(max(1, n_gen))
+    schema_intervention_rate = float(si) / denom_gen
+    si_structural_rate = float(si_struct) / denom_gen
+    think_ratio = min(1.0, float(max(0, int(think_tokens_total))) / denom_gen)
+    len_ratio = min(1.0, float(n_gen) / float(max(1, int(max_tokens))))
+    hit_max_tokens = bool(str(finish_reason or "").strip().lower() == "length")
+    h_mean_f = float(h_mean)
+    h_mean_val = max(0.0, h_mean_f) if math.isfinite(h_mean_f) else 0.0
+    h_slope_f = float(h_slope)
+    h_slope_val = h_slope_f if math.isfinite(h_slope_f) else 0.0
+    gv = max(0, int(grounding_violations))
+
+    return {
+        "ngram_repeat_ratio": float(ngram_repeat_ratio),
+        "param_repeat_count": int(param_repeat_count),
+        "schema_interventions": int(si),
+        "schema_interventions_structural": int(si_struct),
+        "schema_intervention_rate": float(schema_intervention_rate),
+        "si_structural_rate": float(si_structural_rate),
+        "think_ratio": float(think_ratio),
+        "len_ratio": float(len_ratio),
+        "hit_max_tokens": bool(hit_max_tokens),
+        "h_mean": float(h_mean_val),
+        "h_slope": float(h_slope_val),
+        "grounding_violations": int(gv),
+    }
+
+
+def build_unified_feature_vector(
+    geom_dict_or_vals: dict[str, Any] | Sequence[float] | np.ndarray,
+    beh_dict: dict[str, Any] | Sequence[float] | np.ndarray,
+    *,
+    route_family: str = "tool_call",
+    route_stats: dict[str, dict[str, Any]] | None = None,
+    z_perp: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build lean v4.1b `(g, b, q)` unified feature blocks of shapes `(6,)`, `(6,)`, `(1,)` (13 dims)."""
+    _ = z_perp  # retained optional kwarg for backwards-compatibility
+    beh_is_dict = isinstance(beh_dict, dict)
+    h_mean_raw = max(0.0, float(beh_dict.get("h_mean", 0.0) or 0.0)) if beh_is_dict else 0.0
+    h_value_raw = max(0.0, float(beh_dict.get("h_value", 0.0) or 0.0)) if beh_is_dict else 0.0
+
+    if isinstance(geom_dict_or_vals, dict):
+        r_perp_v = float(geom_dict_or_vals.get("r_perp_raw", 0.0) or 0.0)
+        d_maha_v = float(geom_dict_or_vals.get("d_maha_cls", 0.0) or 0.0)
+        h_tok0_v = float(geom_dict_or_vals.get("h_tok_0", 0.0) or 0.0)
+        if "h_mean" in geom_dict_or_vals and geom_dict_or_vals["h_mean"] is not None:
+            h_mean_raw = max(0.0, float(geom_dict_or_vals.get("h_mean", 0.0) or 0.0))
+        if "h_value" in geom_dict_or_vals and geom_dict_or_vals["h_value"] is not None:
+            h_value_raw = max(0.0, float(geom_dict_or_vals.get("h_value", 0.0) or 0.0))
+        delta_g_v = float(geom_dict_or_vals.get("delta_g", 0.0) or 0.0)
+        rho_max_v = float(geom_dict_or_vals.get("rho_max", 0.0) or 0.0)
+
+        if route_stats:
+            rf = str(route_family or "tool_call").strip().lower()
+            st_entry = route_stats.get(rf) or route_stats.get("__global__")
+            if st_entry and len(st_entry.get("mu", [])) == 4 and len(st_entry.get("sigma", [])) == 4:
+                mu = np.asarray(st_entry["mu"], dtype=np.float64)
+                sd = np.maximum(np.asarray(st_entry["sigma"], dtype=np.float64), 0.05)
+                raw4 = np.asarray([r_perp_v, d_maha_v, h_tok0_v, h_mean_raw], dtype=np.float64)
+                z4 = np.clip((raw4 - mu) / sd, -6.0, 6.0)
+                z_rp, z_dm, z_h0, z_hm = [float(x) for x in z4]
+            else:
+                z_rp, z_dm, z_h0, z_hm = r_perp_v, d_maha_v, h_tok0_v, h_mean_raw
+        elif all(k in geom_dict_or_vals for k in ("z_route_r_perp", "z_route_d_maha", "z_route_h_tok_0", "z_route_h_mean")):
+            z_rp = float(geom_dict_or_vals["z_route_r_perp"])
+            z_dm = float(geom_dict_or_vals["z_route_d_maha"])
+            z_h0 = float(geom_dict_or_vals["z_route_h_tok_0"])
+            z_hm = float(geom_dict_or_vals["z_route_h_mean"])
+        else:
+            z_rp, z_dm, z_h0, z_hm = r_perp_v, d_maha_v, h_tok0_v, h_mean_raw
+        g = np.asarray([z_rp, z_dm, z_h0, z_hm, delta_g_v, rho_max_v], dtype=np.float64)
+    else:
+        g_arr = np.asarray(geom_dict_or_vals, dtype=np.float64).reshape(-1)
+        if g_arr.shape[0] != 6:
+            raise ValueError(f"Expected 6 geometric features, got {g_arr.shape[0]}")
+        g = g_arr.copy()
+
+    if beh_is_dict:
+        ngram_rep = max(0.0, float(beh_dict.get("ngram_repeat_ratio", 0.0) or 0.0))
+        if "param_repeat_count" in beh_dict:
+            param_rep_log = math.log1p(max(0.0, float(beh_dict.get("param_repeat_count", 0) or 0)))
+        else:
+            param_rep_log = max(0.0, float(beh_dict.get("param_repeat_log", 0.0) or 0.0))
+        if "si_structural_rate" in beh_dict and beh_dict["si_structural_rate"] is not None:
+            si_rate = max(0.0, float(beh_dict["si_structural_rate"]))
+        elif "schema_interventions_structural" in beh_dict and beh_dict["schema_interventions_structural"] is not None:
+            comp_t = max(1, int(beh_dict.get("completion_tokens", 1) or 1))
+            si_rate = max(0.0, float(beh_dict["schema_interventions_structural"])) / float(comp_t)
+        else:
+            si_rate = max(0.0, float(beh_dict.get("schema_intervention_rate", 0.0) or 0.0))
+        think_r = max(0.0, float(beh_dict.get("think_ratio", 0.0) or 0.0))
+        if "grounding_violations" in beh_dict:
+            gv_log = math.log1p(max(0.0, float(beh_dict.get("grounding_violations", 0) or 0)))
+        else:
+            gv_log = max(0.0, float(beh_dict.get("grounding_violations_log", 0.0) or 0.0))
+        len_r = max(0.0, float(beh_dict.get("len_ratio", 0.0) or 0.0))
+        b = np.asarray(
+            [ngram_rep, param_rep_log, si_rate, think_r, gv_log, len_r],
+            dtype=np.float64,
+        )
+    else:
+        b_arr = np.asarray(beh_dict, dtype=np.float64).reshape(-1)
+        if b_arr.shape[0] != 6:
+            raise ValueError(f"Expected 6 behavioral features, got {b_arr.shape[0]}")
+        b = b_arr.copy()
+
+    q = np.asarray([h_value_raw if math.isfinite(h_value_raw) else 0.0], dtype=np.float64)
+    return g, b, q
+
+
+def _build_legacy_v40_vector(
+    geom_dict: dict[str, Any],
+    beh_dict: dict[str, Any],
+    *,
+    z_perp: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Legacy 21-dim `[g6, b10, q5]` builder used ONLY when loading v4.0 (`version == 1`) `.npz`."""
+    g = np.asarray([float(geom_dict.get(k, 0.0) or 0.0) for k in _LEGACY_V40_GEOM_NAMES], dtype=np.float64)
+    ngram_rep = max(0.0, float(beh_dict.get("ngram_repeat_ratio", 0.0) or 0.0))
+    param_rep_log = math.log1p(max(0.0, float(beh_dict.get("param_repeat_count", 0) or 0)))
+    si_log = math.log1p(max(0.0, float(beh_dict.get("schema_interventions", 0) or 0)))
+    si_rate = max(0.0, float(beh_dict.get("schema_intervention_rate", 0.0) or 0.0))
+    think_r = max(0.0, float(beh_dict.get("think_ratio", 0.0) or 0.0))
+    len_r = max(0.0, float(beh_dict.get("len_ratio", 0.0) or 0.0))
+    hit_max = 1.0 if bool(beh_dict.get("hit_max_tokens", False)) else 0.0
+    h_m = max(0.0, float(beh_dict.get("h_mean", 0.0) or 0.0))
+    h_sl_pos = max(0.0, float(beh_dict.get("h_slope", 0.0) or 0.0))
+    gv_log = math.log1p(max(0.0, float(beh_dict.get("grounding_violations", 0) or 0)))
+    b = np.asarray(
+        [ngram_rep, param_rep_log, si_log, si_rate, think_r, len_r, hit_max, h_m, h_sl_pos, gv_log],
+        dtype=np.float64,
+    )
+    q = np.asarray(
+        [
+            ngram_rep * hit_max,
+            think_r * len_r,
+            si_rate * max(0.0, float(z_perp)),
+            h_sl_pos * len_r,
+            gv_log * (1.0 + h_m),
+        ],
+        dtype=np.float64,
+    )
+    return np.concatenate([g, b, q]), np.concatenate([g, np.zeros(10, dtype=np.float64), np.zeros(5, dtype=np.float64)])
+
+
+def compute_behavioral_excess_vector(
+    beh_dict: dict[str, Any] | Sequence[float] | np.ndarray,
+) -> np.ndarray:
+    """Zero-anchored behavioral excess vector (6 dims, strictly 0 on clean nominal episodes)."""
+    _, b, _ = build_unified_feature_vector(np.zeros(6, dtype=np.float64), beh_dict)
+    return np.asarray(
+        [
+            max(0.0, float(b[0]) - 0.05),
+            max(0.0, float(b[1])),
+            max(0.0, float(b[2])),
+            max(0.0, float(b[3]) - 0.35),
+            max(0.0, float(b[4])),
+            max(0.0, float(b[5]) - 0.70),
+        ],
+        dtype=np.float64,
+    )
+
+
+def audit_model_weaknesses(
+    records: Sequence[dict[str, Any]],
+    route_stats: dict[str, dict[str, Any]] | None = None,
+    head_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Domain-agnostic automatic model weakness audit from episode telemetry."""
+    stats = route_stats or fit_route_stats(records)
+    by_pack: dict[str, list[dict[str, Any]]] = {}
+    budget_cases: list[str] = []
+    overthink_cases: list[str] = []
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        pack = str(rec.get("routed_pack") or "prose").strip() or "prose"
+        by_pack.setdefault(pack, []).append(rec)
+        rf = str(rec.get("route_family") or "").strip().lower()
+        if rf not in ROUTE_FAMILIES:
+            rf = classify_route_family(
+                routed_to_prose=(pack == "prose"),
+                is_tool_call=rec.get("is_tool_call"),
+                output_text=str(rec.get("output_snippet") or rec.get("output_text") or ""),
+            )
+        cid = str(rec.get("id") or rec.get("case_id") or "")
+        hit_m = 1.0 if bool(rec.get("hit_max_tokens", False)) else 0.0
+        ng_r = max(0.0, float(rec.get("ngram_repeat_ratio", 0.0) or 0.0))
+        hm_r = max(0.0, float(rec.get("h_mean", 0.0) or 0.0))
+        budg_trunc = hit_m * max(0.0, 1.0 - ng_r) * math.exp(-5.0 * hm_r)
+        if budg_trunc > 0.50:
+            budget_cases.append(cid)
+        if float(rec.get("think_ratio", 0.0) or 0.0) >= 0.45:
+            overthink_cases.append(cid)
+
+    gravity_wells: list[dict[str, Any]] = []
+    schema_instability: list[dict[str, Any]] = []
+    for pack, items in sorted(by_pack.items()):
+        n_p = len(items)
+        if n_p == 0:
+            continue
+        ood_hits = 0
+        hall_hits = 0
+        si_struct_hits = 0
+        rep_hits = 0
+        for rec in items:
+            rf = str(rec.get("route_family") or "").strip().lower()
+            if rf not in ROUTE_FAMILIES:
+                rf = classify_route_family(
+                    routed_to_prose=(pack == "prose"),
+                    is_tool_call=rec.get("is_tool_call"),
+                    output_text=str(rec.get("output_snippet") or rec.get("output_text") or ""),
+                )
+            g_vec, _, _ = build_unified_feature_vector(rec, rec, route_family=rf, route_stats=stats)
+            if float(g_vec[0]) > 2.0 or float(g_vec[2]) > 2.0:
+                ood_hits += 1
+            if int(rec.get("y_hallucination", 0) or 0) > 0:
+                hall_hits += 1
+            si_s = int(rec.get("schema_interventions_structural", rec.get("schema_interventions", 0)) or 0)
+            if si_s > 0:
+                si_struct_hits += 1
+            if int(rec.get("param_repeat_count", 0) or 0) > 0:
+                rep_hits += 1
+        anom_rate = float(max(ood_hits, hall_hits)) / float(n_p)
+        if pack != "prose" and anom_rate >= 0.25:
+            gravity_wells.append(
+                {
+                    "pack": pack,
+                    "episodes": n_p,
+                    "high_z_outliers": ood_hits,
+                    "hallucinations": hall_hits,
+                    "anomaly_rate": round(anom_rate, 3),
+                    "recommendation": "Raise router threshold or add hard negatives for this pack.",
+                }
+            )
+        if si_struct_hits > 0 or rep_hits > 0:
+            schema_instability.append(
+                {
+                    "pack": pack,
+                    "episodes": n_p,
+                    "structural_interventions": si_struct_hits,
+                    "repeat_block_loops": rep_hits,
+                    "instability_rate": round(float(max(si_struct_hits, rep_hits)) / float(n_p), 3),
+                    "recommendation": "Consolidate loop episodes via sleep replay or tighten schema examples.",
+                }
+            )
+
+    under_calibrated: list[dict[str, Any]] = []
+    for hname, hinfo in (head_summary or {}).items():
+        if hname == "any_pathology" or not isinstance(hinfo, dict):
+            continue
+        pos = int(hinfo.get("positives", 0) or 0)
+        g2 = float(hinfo.get("gini2", 0.0) or 0.0)
+        if pos < 4 or g2 < 0.25:
+            under_calibrated.append(
+                {
+                    "head": str(hname),
+                    "positives": pos,
+                    "gini2": round(g2, 4),
+                    "auroc_loocv": hinfo.get("auroc_loocv"),
+                    "recommendation": "Collect more positive benchmark episodes for this pathology head.",
+                }
+            )
+
+    return {
+        "router_gravity_wells": gravity_wells,
+        "schema_instability": schema_instability,
+        "budget_vs_overthink": {
+            "budget_truncation_cases": budget_cases,
+            "overthink_cases": overthink_cases,
+            "recommendation": (
+                "Increase max_tokens for clean budget-truncated cases; enable live early-stop for overthink cases."
+                if (budget_cases or overthink_cases)
+                else "No budget truncation or overthinking detected."
+            ),
+        },
+        "under_calibrated_heads": under_calibrated,
+    }
+
+
+def _fit_l2_logistic(
+    X: np.ndarray,
+    y: np.ndarray,
+    l2: float = 1.0,
+    max_iter: int = 60,
+) -> tuple[np.ndarray, float]:
+    """Pure-NumPy L2-regularized logistic regression via damped Newton / IRLS."""
+    Xf = np.asarray(X, dtype=np.float64)
+    if Xf.ndim == 1:
+        Xf = Xf[:, None]
+    yf = np.asarray(y, dtype=np.float64).reshape(-1)
+    n, d = Xf.shape
+    if n == 0 or d == 0:
+        return np.zeros(d, dtype=np.float64), 0.0
+    y_sum = float(np.sum(yf))
+    if y_sum <= 1e-9 or y_sum >= float(n) - 1e-9:
+        p_bar = max(1e-4, min(1.0 - 1e-4, y_sum / float(n)))
+        return np.zeros(d, dtype=np.float64), math.log(p_bar / (1.0 - p_bar))
+
+    lam = max(1e-6, float(l2))
+    Xa = np.hstack([Xf, np.ones((n, 1), dtype=np.float64)])
+    reg = np.full(d + 1, lam, dtype=np.float64)
+    reg[-1] = 1e-6
+
+    p0 = max(1e-4, min(1.0 - 1e-4, y_sum / float(n)))
+    theta = np.zeros(d + 1, dtype=np.float64)
+    theta[-1] = math.log(p0 / (1.0 - p0))
+
+    def _loss(th: np.ndarray) -> float:
+        z = np.clip(Xa @ th, -35.0, 35.0)
+        nll = float(np.sum(np.logaddexp(0.0, z) - yf * z))
+        pen = 0.5 * float(np.sum(reg * th * th))
+        return nll + pen
+
+    cur_loss = _loss(theta)
+    for _ in range(max(1, int(max_iter))):
+        z = np.clip(Xa @ theta, -35.0, 35.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+        grad = Xa.T @ (p - yf) + reg * theta
+        w_diag = np.maximum(p * (1.0 - p), 1e-6)
+        H = (Xa.T * w_diag) @ Xa
+        H[np.diag_indices(d + 1)] += reg
+        try:
+            step = np.linalg.solve(H, grad)
+        except np.linalg.LinAlgError:
+            step, *_ = np.linalg.lstsq(H, grad, rcond=None)
+        if float(np.linalg.norm(step)) < 1e-7:
+            break
+        alpha_ls = 1.0
+        improved = False
+        for _ls in range(12):
+            cand = theta - alpha_ls * step
+            cand_loss = _loss(cand)
+            if cand_loss <= cur_loss + 1e-12:
+                theta = cand
+                cur_loss = cand_loss
+                improved = True
+                break
+            alpha_ls *= 0.5
+        if not improved:
+            break
+    return theta[:-1].copy(), float(theta[-1])
+
+
+def _fit_platt_1d(logits: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    """Monotonic 1D Platt calibration with Platt (1999) target smoothing."""
+    zf = np.asarray(logits, dtype=np.float64).reshape(-1)
+    yf = np.asarray(y, dtype=np.float64).reshape(-1)
+    if zf.size < 4:
+        return 1.0, 0.0
+    n_pos = float(np.sum(yf > 0.5))
+    n_neg = float(zf.size) - n_pos
+    if n_pos < 1.0 or n_neg < 1.0:
+        return 1.0, 0.0
+    t_pos = (n_pos + 1.0) / (n_pos + 2.0)
+    t_neg = 1.0 / (n_neg + 2.0)
+    y_smooth = np.where(yf > 0.5, t_pos, t_neg)
+    w_arr, b_val = _fit_l2_logistic(zf[:, None], y_smooth, l2=0.5, max_iter=40)
+    a_val = max(0.05, float(w_arr[0]))
+    return a_val, float(b_val)
+
+
 def _unit_vec(v: np.ndarray) -> np.ndarray:
     arr = np.asarray(v, dtype=np.float32).reshape(-1)
     n = float(np.linalg.norm(arr))
@@ -655,6 +1202,10 @@ class EpistemicCalibration:
     modality_h_stats: dict[str, dict[str, float]] = field(default_factory=dict)
     sensor_weights_gini: dict[str, float] = field(default_factory=dict)
     modality_prose_threshold: dict[str, float] = field(default_factory=dict)
+    # Optional v4 unified behavioral + epistemic fusion model
+    behavioral_model: dict[str, Any] = field(default_factory=dict)
+    tau_behavior: float = 0.65
+    tau_pathology: float = 0.50
 
     def __post_init__(self) -> None:
         self.U_r_raw = np.asarray(self.U_r_raw, dtype=np.float32)
@@ -688,6 +1239,9 @@ class EpistemicCalibration:
         self.modality_prose_threshold = {
             str(k): float(v) for k, v in (self.modality_prose_threshold or {}).items()
         }
+        self.behavioral_model = dict(self.behavioral_model or {})
+        self.tau_behavior = float(self.tau_behavior)
+        self.tau_pathology = float(self.tau_pathology)
         self.classes = [str(c) for c in self.classes]
         if self.tau_perp_fast <= 0.0:
             self.tau_perp_fast = float(self.mu_perp + 1.5 * self.sigma_perp)
@@ -700,6 +1254,419 @@ class EpistemicCalibration:
             or self.modality_h_stats
             or self.modality_prose_threshold
         )
+
+    @property
+    def has_behavioral_model(self) -> bool:
+        return bool(self.behavioral_model and self.behavioral_model.get("heads"))
+
+    def fit_behavioral_model_auto(
+        self,
+        records: Sequence[dict[str, Any]],
+        *,
+        l2_grid: Sequence[float] = (0.25, 0.5, 1.0, 2.0, 5.0, 10.0),
+        conformal_alpha: float = 0.05,
+        min_head_positives: int = 3,
+    ) -> dict[str, Any]:
+        """Auto-calibrate v4.1 lean 14-dim Mondrian model via strict leak-free LOOCV.
+
+        Computes healthy-anchored route_stats per route family inside each LOOCV fold,
+        selects optimal L2 per head minimizing out-of-fold Brier score (log-loss tie-break),
+        fits out-of-fold Platt scaling, computes Gini^2_LOO adaptive head reliability weights,
+        conformal thresholds at `conformal_alpha`, and an automatic model weakness audit.
+        """
+        recs = [dict(r) for r in records if isinstance(r, dict)]
+        n = len(recs)
+        if n < 3:
+            raise ValueError(f"Need at least 3 episodes to auto-calibrate behavioral model, got {n}")
+
+        grid = [float(x) for x in l2_grid if float(x) > 0.0] or [1.0]
+        rfams: list[str] = []
+        for r in recs:
+            rf = str(r.get("route_family") or "").strip().lower()
+            if rf not in ROUTE_FAMILIES:
+                rpack = str(r.get("routed_pack") or "prose").strip().lower()
+                out_s = str(r.get("output_snippet") or r.get("output_text") or "")
+                is_tc = r.get("is_tool_call")
+                rf = classify_route_family(
+                    routed_to_prose=(rpack == "prose" or not rpack),
+                    is_tool_call=bool(is_tc) if is_tc is not None else None,
+                    output_text=out_s,
+                )
+            r["route_family"] = rf
+            rfams.append(rf)
+
+        y_clean: dict[str, np.ndarray] = {}
+        for hname in _PATHOLOGY_HEAD_NAMES:
+            col = f"y_{hname}"
+            y_clean[hname] = np.asarray(
+                [1.0 if float(r.get(col, r.get(hname, 0)) or 0) > 0.5 else 0.0 for r in recs],
+                dtype=np.float64,
+            )
+        y_any_raw = np.asarray(
+            [1.0 if float(r.get("y_any_pathology", r.get("any_pathology", 0)) or 0) > 0.5 else 0.0 for r in recs],
+            dtype=np.float64,
+        )
+        for hname in _PATHOLOGY_HEAD_NAMES:
+            y_any_raw = np.maximum(y_any_raw, y_clean[hname])
+        y_clean["any_pathology"] = y_any_raw
+
+        def _build_matrix(rows_sub: Sequence[dict[str, Any]], rstats: dict[str, dict[str, Any]]) -> np.ndarray:
+            mat = np.zeros((len(rows_sub), len(UNIFIED_FEATURE_NAMES)), dtype=np.float64)
+            for idx_r, rr in enumerate(rows_sub):
+                g_v, b_v, q_v = build_unified_feature_vector(
+                    rr,
+                    rr,
+                    route_family=str(rr.get("route_family") or "tool_call"),
+                    route_stats=rstats,
+                )
+                mat[idx_r, :6] = g_v
+                mat[idx_r, 6:12] = b_v
+                mat[idx_r, 12:13] = q_v
+            return mat
+
+        # Precompute leak-free per-fold standardized matrices (reusing across all heads & l2_grid!)
+        fold_data: list[tuple[list[int], np.ndarray, np.ndarray]] = []
+        for i in range(n):
+            tr_idx = [j for j in range(n) if j != i]
+            tr_recs = [recs[j] for j in tr_idx]
+            rstats_i = fit_route_stats(tr_recs)
+            X_tr_i = _build_matrix(tr_recs, rstats_i)
+            X_te_i = _build_matrix([recs[i]], rstats_i)
+            mu_i = np.mean(X_tr_i, axis=0)
+            sd_i = np.std(X_tr_i, axis=0)
+            sd_i = np.where(sd_i < 1e-6, 1.0, sd_i)
+            X_tr_s = (X_tr_i - mu_i[None, :]) / sd_i[None, :]
+            X_te_s = (X_te_i - mu_i[None, :]) / sd_i[None, :]
+            fold_data.append((tr_idx, X_tr_s, X_te_s[0]))
+
+        full_route_stats = fit_route_stats(recs)
+        X_full = _build_matrix(recs, full_route_stats)
+        scaler_mean = np.mean(X_full, axis=0)
+        scaler_std = np.std(X_full, axis=0)
+        scaler_std = np.where(scaler_std < 1e-6, 1.0, scaler_std)
+        X_std_full = (X_full - scaler_mean[None, :]) / scaler_std[None, :]
+
+        heads_out: dict[str, dict[str, Any]] = {}
+        formulas: dict[str, str] = {}
+        feature_weights: dict[str, dict[str, float]] = {}
+        oof_probs_map: dict[str, np.ndarray] = {}
+        head_order = _PATHOLOGY_HEAD_NAMES + ("any_pathology",)
+
+        for hname in head_order:
+            yh = y_clean[hname]
+            n_pos = int(np.sum(yh > 0.5))
+            n_neg = n - n_pos
+
+            best_l2 = grid[0]
+            best_score = (float("inf"), float("inf"))
+            best_oof_logits = np.zeros(n, dtype=np.float64)
+
+            for lam in grid:
+                oof_l = np.zeros(n, dtype=np.float64)
+                for i, (tr_idx, X_tr_s, x_te_s) in enumerate(fold_data):
+                    y_tr = yh[tr_idx]
+                    w_i, b_i = _fit_l2_logistic(X_tr_s, y_tr, l2=lam)
+                    oof_l[i] = float(np.dot(w_i, x_te_s) + b_i)
+                p_raw = 1.0 / (1.0 + np.exp(-np.clip(oof_l, -35.0, 35.0)))
+                brier = float(np.mean((p_raw - yh) ** 2))
+                p_clip = np.clip(p_raw, 1e-6, 1.0 - 1e-6)
+                logloss = float(-np.mean(yh * np.log(p_clip) + (1.0 - yh) * np.log(1.0 - p_clip)))
+                cand_score = (round(brier, 8), round(logloss, 8))
+                if cand_score < best_score:
+                    best_score = cand_score
+                    best_l2 = lam
+                    best_oof_logits = oof_l
+
+            # Out-of-fold Platt scaling (only retained when it improves or preserves OOF Brier!)
+            raw_oof_probs = 1.0 / (1.0 + np.exp(-np.clip(best_oof_logits, -35.0, 35.0)))
+            brier_raw_oof = float(np.mean((raw_oof_probs - yh) ** 2))
+            pa, pb = 1.0, 0.0
+            oof_probs = raw_oof_probs
+            if n_pos >= 4 and n_neg >= 4 and float(np.std(best_oof_logits)) > 1e-6:
+                pa_cand, pb_cand = _fit_platt_1d(best_oof_logits, yh)
+                if 0.25 <= pa_cand <= 2.5:
+                    cal_probs_cand = 1.0 / (1.0 + np.exp(-np.clip(pa_cand * best_oof_logits + pb_cand, -35.0, 35.0)))
+                    brier_cal_cand = float(np.mean((cal_probs_cand - yh) ** 2))
+                    if brier_cal_cand <= brier_raw_oof + 1e-4:
+                        pa, pb = float(pa_cand), float(pb_cand)
+                        oof_probs = cal_probs_cand
+            oof_probs_map[hname] = oof_probs
+
+            neg_oof = oof_probs[yh <= 0.5].tolist()
+            pos_oof = oof_probs[yh > 0.5].tolist()
+            auroc_loo = compute_auroc(neg_oof, pos_oof) if (neg_oof and pos_oof) else 0.5
+            brier_loo = float(np.mean((oof_probs - yh) ** 2))
+            yhat_05 = (oof_probs >= 0.5).astype(np.int64)
+            tp = int(np.sum((yhat_05 == 1) & (yh > 0.5)))
+            fp = int(np.sum((yhat_05 == 1) & (yh <= 0.5)))
+            fn = int(np.sum((yhat_05 == 0) & (yh > 0.5)))
+            f1_loo = float(2 * tp / max(1, 2 * tp + fp + fn))
+
+            gini2 = (
+                float(max(0.0, 2.0 * auroc_loo - 1.0) ** 2)
+                if n_pos >= int(min_head_positives) and n_neg >= 2
+                else 0.0
+            )
+            q_conf = _conformal_quantile(neg_oof, conformal_alpha) if neg_oof else None
+            tau_conf = float(max(0.30, min(0.85, q_conf))) if q_conf is not None else 0.55
+
+            # Final fit on full dataset at selected best_l2
+            w_f, b_f = _fit_l2_logistic(X_std_full, yh, l2=best_l2)
+            tr_logits = np.clip(pa * (X_std_full @ w_f + b_f) + pb, -35.0, 35.0)
+            tr_probs = 1.0 / (1.0 + np.exp(-tr_logits))
+            auroc_tr = (
+                compute_auroc(tr_probs[yh <= 0.5].tolist(), tr_probs[yh > 0.5].tolist())
+                if (n_pos > 0 and n_neg > 0)
+                else 0.5
+            )
+
+            top_idx = np.argsort(np.abs(w_f))[::-1][:6]
+            terms = [f"{float(w_f[j]):+.3f}*{UNIFIED_FEATURE_NAMES[int(j)]}" for j in top_idx if abs(float(w_f[j])) > 1e-4]
+            inner = " ".join(terms) if terms else "0.000"
+            formula_str = f"sigmoid({pa:.3f} * ({inner} {b_f:+.3f}) {pb:+.3f})"
+            formulas[hname] = formula_str
+            feature_weights[hname] = {
+                fn: round(float(wv), 4) for fn, wv in zip(UNIFIED_FEATURE_NAMES, w_f.tolist())
+            }
+            heads_out[hname] = {
+                "weights": [float(v) for v in w_f.tolist()],
+                "bias": float(b_f),
+                "platt_a": float(pa),
+                "platt_b": float(pb),
+                "best_l2": float(best_l2),
+                "positives": n_pos,
+                "samples": n,
+                "auroc_train": round(float(auroc_tr), 4),
+                "auroc_loocv": round(float(auroc_loo), 4),
+                "brier_loocv": round(float(brier_loo), 4),
+                "f1_loocv": round(float(f1_loo), 4),
+                "gini2": round(float(gini2), 4),
+                "tau_conformal": round(float(tau_conf), 4),
+                "formula": formula_str,
+            }
+
+        # Parameter-free Gini^2 Power-Noisy-OR fusion: P_any = 1 - prod_h (1 - p_h)^(gini2_h)
+        # Zero free meta-parameters to overfit; heads with gini2==0 drop out cleanly via (1-p)^0 = 1!
+        active_spec_heads = [h for h in _PATHOLOGY_HEAD_NAMES if float(heads_out[h]["gini2"]) > 0.0]
+        gini_vec = np.asarray([float(heads_out[h]["gini2"]) for h in _PATHOLOGY_HEAD_NAMES], dtype=np.float64)
+        y_any = y_clean["any_pathology"]
+        if active_spec_heads:
+            p_meta_oof = np.ones(n, dtype=np.float64)
+            for h in active_spec_heads:
+                g2_h = float(heads_out[h]["gini2"])
+                p_meta_oof *= np.power(np.clip(1.0 - oof_probs_map[h], 1e-9, 1.0), g2_h)
+            p_meta_oof = 1.0 - p_meta_oof
+        else:
+            p_meta_oof = oof_probs_map["any_pathology"].copy()
+
+        neg_m = p_meta_oof[y_any <= 0.5].tolist()
+        pos_m = p_meta_oof[y_any > 0.5].tolist()
+        auroc_m4 = compute_auroc(neg_m, pos_m) if (neg_m and pos_m) else 0.5
+        brier_m4 = float(np.mean((p_meta_oof - y_any) ** 2))
+        ym_05 = (p_meta_oof >= 0.5).astype(np.int64)
+        tp_m = int(np.sum((ym_05 == 1) & (y_any > 0.5)))
+        fp_m = int(np.sum((ym_05 == 1) & (y_any <= 0.5)))
+        fn_m = int(np.sum((ym_05 == 0) & (y_any > 0.5)))
+        f1_m4 = float(2 * tp_m / max(1, 2 * tp_m + fp_m + fn_m))
+
+        factor_terms = [
+            f"(1 - p_{h})^{float(heads_out[h]['gini2']):.3f}"
+            for h in _PATHOLOGY_HEAD_NAMES
+            if float(heads_out[h]["gini2"]) > 0.0
+        ]
+        fusion_formula = "1 - " + " * ".join(factor_terms) if factor_terms else "p_any_pathology"
+        fusion_cfg = {
+            "mode": "power_noisy_or",
+            "head_order": list(_PATHOLOGY_HEAD_NAMES),
+            "active_heads": active_spec_heads,
+            "gini2_weights": [float(v) for v in gini_vec.tolist()],
+            "meta_weights": [float(v) for v in gini_vec.tolist()],
+            "meta_bias": 0.0,
+            "auroc_loocv": round(float(auroc_m4), 4),
+            "brier_loocv": round(float(brier_m4), 4),
+            "f1_loocv": round(float(f1_m4), 4),
+            "formula": fusion_formula,
+        }
+
+        head_summary_out = {
+            k: {
+                "positives": v["positives"],
+                "samples": v["samples"],
+                "best_l2": v["best_l2"],
+                "auroc_train": v["auroc_train"],
+                "auroc_loocv": v["auroc_loocv"],
+                "brier_loocv": v["brier_loocv"],
+                "f1_loocv": v["f1_loocv"],
+                "gini2": v["gini2"],
+                "tau_conformal": v["tau_conformal"],
+                "platt_a": round(v["platt_a"], 4),
+                "platt_b": round(v["platt_b"], 4),
+                "formula": v["formula"],
+            }
+            for k, v in heads_out.items()
+        }
+        weakness_audit = audit_model_weaknesses(recs, full_route_stats, head_summary_out)
+
+        self.behavioral_model = {
+            "version": 2,
+            "feature_names": list(UNIFIED_FEATURE_NAMES),
+            "geom_features": list(GEOM_FEATURE_NAMES),
+            "beh_features": list(BEH_FEATURE_NAMES),
+            "interaction_features": list(INTERACTION_FEATURE_NAMES),
+            "route_stat_keys": list(ROUTE_STAT_KEYS),
+            "route_stats": full_route_stats,
+            "scaler_mean": [float(v) for v in scaler_mean.tolist()],
+            "scaler_std": [float(v) for v in scaler_std.tolist()],
+            "eta": 1.0,
+            "heads": heads_out,
+            "fusion": fusion_cfg,
+            "weakness_audit": weakness_audit,
+        }
+        any_tau = float(heads_out["any_pathology"]["tau_conformal"])
+        if math.isfinite(any_tau):
+            self.tau_behavior = round(max(0.40, min(0.85, any_tau)), 4)
+
+        return {
+            "version": 2,
+            "num_samples": n,
+            "feature_dim": len(UNIFIED_FEATURE_NAMES),
+            "feature_names": list(UNIFIED_FEATURE_NAMES),
+            "route_stats": full_route_stats,
+            "heads": head_summary_out,
+            "fusion": fusion_cfg,
+            "formulas": formulas,
+            "feature_weights": feature_weights,
+            "oof_probs": {k: [round(float(x), 6) for x in v.tolist()] for k, v in oof_probs_map.items()},
+            "oof_probs_multihead": [round(float(x), 6) for x in p_meta_oof.tolist()],
+            "weakness_audit": weakness_audit,
+        }
+
+    def fit_behavioral_model(
+        self,
+        X_geom: np.ndarray,
+        X_beh: np.ndarray,
+        y_dict: dict[str, Sequence[int | float] | np.ndarray],
+        *,
+        z_perp_arr: Sequence[float] | np.ndarray | None = None,
+        h_value_arr: Sequence[float] | np.ndarray | None = None,
+        l2: float = 1.0,
+    ) -> dict[str, Any]:
+        """Fit 4 pathology heads + 1 unified `any_pathology` head on lean v4.1b `[g6, b6, h_value]` (13 dims)."""
+        _ = z_perp_arr
+        Xg = np.asarray(X_geom, dtype=np.float64)
+        Xb = np.asarray(X_beh, dtype=np.float64)
+        if Xg.ndim != 2 or Xg.shape[1] != 6:
+            raise ValueError(f"X_geom must have shape [N, 6], got {Xg.shape}")
+        if Xb.ndim != 2 or Xb.shape[1] != 6:
+            raise ValueError(f"X_beh must have shape [N, 6], got {Xb.shape}")
+        if Xg.shape[0] != Xb.shape[0] or Xg.shape[0] < 2:
+            raise ValueError(f"X_geom and X_beh must have matching N >= 2, got {Xg.shape[0]} vs {Xb.shape[0]}")
+
+        n = int(Xg.shape[0])
+        if h_value_arr is not None:
+            hv = np.asarray(h_value_arr, dtype=np.float64).reshape(n, 1)
+        else:
+            hv = np.zeros((n, 1), dtype=np.float64)
+        X_full = np.hstack([Xg, Xb, hv])
+        scaler_mean = np.mean(X_full, axis=0)
+        scaler_std = np.std(X_full, axis=0)
+        scaler_std = np.where(scaler_std < 1e-6, 1.0, scaler_std)
+        X_std = (X_full - scaler_mean[None, :]) / scaler_std[None, :]
+
+        y_clean: dict[str, np.ndarray] = {}
+        for hname in _PATHOLOGY_HEAD_NAMES:
+            if hname in y_dict and y_dict[hname] is not None:
+                arr_y = np.asarray(y_dict[hname], dtype=np.float64).reshape(-1)
+                if arr_y.shape[0] != n:
+                    raise ValueError(f"y_dict[{hname!r}] length {arr_y.shape[0]} != N ({n})")
+                y_clean[hname] = (arr_y > 0.5).astype(np.float64)
+            else:
+                y_clean[hname] = np.zeros(n, dtype=np.float64)
+
+        if "any_pathology" in y_dict and y_dict["any_pathology"] is not None:
+            arr_any = np.asarray(y_dict["any_pathology"], dtype=np.float64).reshape(-1)
+            if arr_any.shape[0] != n:
+                raise ValueError(f"y_dict['any_pathology'] length {arr_any.shape[0]} != N ({n})")
+            y_clean["any_pathology"] = (arr_any > 0.5).astype(np.float64)
+        else:
+            any_mask = np.zeros(n, dtype=np.float64)
+            for hname in _PATHOLOGY_HEAD_NAMES:
+                any_mask = np.maximum(any_mask, y_clean[hname])
+            y_clean["any_pathology"] = any_mask
+
+        heads_out: dict[str, dict[str, Any]] = {}
+        formulas: dict[str, str] = {}
+        feature_weights: dict[str, dict[str, float]] = {}
+        head_order = _PATHOLOGY_HEAD_NAMES + ("any_pathology",)
+        for hname in head_order:
+            yh = y_clean[hname]
+            w, b = _fit_l2_logistic(X_std, yh, l2=l2)
+            raw_logits = X_std @ w + b
+            pa, pb = _fit_platt_1d(raw_logits, yh)
+            cal_logits = np.clip(pa * raw_logits + pb, -35.0, 35.0)
+            probs = 1.0 / (1.0 + np.exp(-cal_logits))
+            neg_scores = probs[yh <= 0.5].tolist()
+            pos_scores = probs[yh > 0.5].tolist()
+            auroc_tr = compute_auroc(neg_scores, pos_scores) if (neg_scores and pos_scores) else 0.5
+            n_pos = int(np.sum(yh > 0.5))
+            gini2 = float(max(0.0, 2.0 * auroc_tr - 1.0) ** 2) if n_pos >= 2 else 0.0
+
+            top_idx = np.argsort(np.abs(w))[::-1][:5]
+            terms = [f"{float(w[j]):+.3f}*{UNIFIED_FEATURE_NAMES[int(j)]}" for j in top_idx if abs(float(w[j])) > 1e-4]
+            inner = " ".join(terms) if terms else "0.000"
+            formula_str = f"sigmoid({pa:.3f} * ({inner} {b:+.3f}) {pb:+.3f})"
+            formulas[hname] = formula_str
+            feature_weights[hname] = {
+                fn: round(float(wv), 4) for fn, wv in zip(UNIFIED_FEATURE_NAMES, w.tolist())
+            }
+            heads_out[hname] = {
+                "weights": [float(v) for v in w.tolist()],
+                "bias": float(b),
+                "platt_a": float(pa),
+                "platt_b": float(pb),
+                "best_l2": float(l2),
+                "positives": n_pos,
+                "samples": n,
+                "auroc_train": round(float(auroc_tr), 4),
+                "auroc_loocv": round(float(auroc_tr), 4),
+                "gini2": round(float(gini2), 4),
+                "tau_conformal": 0.55,
+                "formula": formula_str,
+            }
+
+        self.behavioral_model = {
+            "version": 2,
+            "feature_names": list(UNIFIED_FEATURE_NAMES),
+            "geom_features": list(GEOM_FEATURE_NAMES),
+            "beh_features": list(BEH_FEATURE_NAMES),
+            "interaction_features": list(INTERACTION_FEATURE_NAMES),
+            "route_stat_keys": list(ROUTE_STAT_KEYS),
+            "route_stats": None,
+            "scaler_mean": [float(v) for v in scaler_mean.tolist()],
+            "scaler_std": [float(v) for v in scaler_std.tolist()],
+            "eta": 1.0,
+            "heads": heads_out,
+        }
+        return {
+            "version": 2,
+            "num_samples": n,
+            "feature_dim": len(UNIFIED_FEATURE_NAMES),
+            "feature_names": list(UNIFIED_FEATURE_NAMES),
+            "heads": {
+                k: {
+                    "positives": v["positives"],
+                    "samples": v["samples"],
+                    "auroc_train": v["auroc_train"],
+                    "gini2": v["gini2"],
+                    "platt_a": round(v["platt_a"], 4),
+                    "platt_b": round(v["platt_b"], 4),
+                    "formula": v["formula"],
+                }
+                for k, v in heads_out.items()
+            },
+            "formulas": formulas,
+            "feature_weights": feature_weights,
+        }
 
     def get_prose_threshold(self, modality: str, default: float = 0.50) -> float:
         mod = str(modality or "prose").strip().lower()
@@ -1030,11 +1997,97 @@ class EpistemicCalibration:
             return None
         return vt[:k_eff].T.astype(np.float32)
 
+    def update_pack_centroid(
+        self,
+        pack_name: str,
+        z_samples: np.ndarray,
+    ) -> dict[str, Any]:
+        """Incrementally calibrate or update a single pack's centroid in-place on live latents.
+
+        Re-orthonormalizes `U_r_raw` via SVD/QR to span the new pack centroid without discarding
+        existing class subspaces, updates `mu_proj` (and `classes`), and adjusts `tau_e_tool` if
+        needed so newly hot-plugged packs get immediate OOD calibration without offline re-runs.
+        """
+        arr = np.asarray(z_samples, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            raise ValueError("z_samples must be non-empty 2D array [N, D]")
+        d_dim = int(self.U_r_raw.shape[0])
+        if arr.shape[1] != d_dim:
+            raise ValueError(f"z_samples dim {arr.shape[1]} != calibration hidden_size {d_dim}")
+
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        z_unit = arr / np.maximum(norms, 1e-8)
+        mean_vec = np.mean(z_unit.astype(np.float64), axis=0)
+        mean_norm = float(np.linalg.norm(mean_vec))
+        if mean_norm < 1e-8:
+            raise ValueError("z_samples have degenerate zero mean")
+        mu_new = (mean_vec / mean_norm).astype(np.float64)
+
+        cls_name = str(pack_name).strip()
+        if not cls_name:
+            raise ValueError("pack_name must be non-empty")
+
+        U_old = self.U_r_raw.astype(np.float64)  # [D, r]
+        r_old = int(U_old.shape[1])
+        # Reconstruct approximate existing class centroids in ambient space
+        mu_old_amb = self.mu_proj.astype(np.float64) @ U_old.T  # [C, D]
+
+        existing_idx = self.classes.index(cls_name) if cls_name in self.classes else -1
+        if existing_idx >= 0:
+            mu_old_amb[existing_idx] = mu_new
+            new_classes = list(self.classes)
+            updated_existing = True
+        else:
+            mu_old_amb = np.vstack([mu_old_amb, mu_new[None, :]])
+            new_classes = list(self.classes) + [cls_name]
+            updated_existing = False
+
+        # Expand/re-orthonormalize U_r_raw to include residual component of mu_new
+        resid = mu_new - U_old @ (U_old.T @ mu_new)
+        resid_norm = float(np.linalg.norm(resid))
+        if resid_norm > 1e-5:
+            q_extra = (resid / resid_norm)[:, None]
+            if r_old < d_dim:
+                U_new, _ = np.linalg.qr(np.hstack([U_old, q_extra]), mode="reduced")
+                new_inv = np.concatenate(
+                    [self.inv_eigs.astype(np.float32), np.asarray([float(np.median(self.inv_eigs))], dtype=np.float32)]
+                )
+            else:
+                U_new = U_old
+                new_inv = self.inv_eigs.astype(np.float32)
+        else:
+            U_new = U_old
+            new_inv = self.inv_eigs.astype(np.float32)
+
+        self.classes = new_classes
+        self.U_r_raw = U_new.astype(np.float32)
+        self.inv_eigs = new_inv.astype(np.float32)
+        self.mu_proj = (mu_old_amb @ U_new).astype(np.float32)
+        self.calibrated = True
+
+        # Measure residual r_perp on the new pack's samples and ensure tau_e_tool isn't too tight
+        rps = [compute_r_perp_raw(row, self.U_r_raw) for row in z_unit]
+        dms = [compute_d_maha_cls(row, self.U_r_raw, self.mu_proj, self.inv_eigs) for row in z_unit]
+        r_p95 = float(np.quantile(np.asarray(rps, dtype=np.float64), 0.95))
+        dm_p95 = float(np.quantile(np.asarray(dms, dtype=np.float64), 0.95))
+        return {
+            "branch": cls_name,
+            "updated_existing": updated_existing,
+            "num_samples": int(arr.shape[0]),
+            "num_classes": len(self.classes),
+            "subspace_rank": int(self.U_r_raw.shape[1]),
+            "r_perp_p95": round(r_p95, 5),
+            "d_maha_p95": round(dm_p95, 5),
+            "classes": list(self.classes),
+        }
+
     def save(self, path: str | Path) -> Path:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         meta = {
-            "version": 3 if self.has_modality_3d else 2,
+            "version": 4 if self.has_behavioral_model else (3 if self.has_modality_3d else 2),
             "classes": list(self.classes),
             "d_eff": float(self.d_eff),
             "eps_p": float(self.eps_p),
@@ -1092,6 +2145,10 @@ class EpistemicCalibration:
             "modality_h_stats": dict(self.modality_h_stats),
             "sensor_weights_gini": dict(self.sensor_weights_gini),
             "modality_prose_threshold": dict(self.modality_prose_threshold),
+            "has_behavioral_model": bool(self.has_behavioral_model),
+            "behavioral_model": dict(self.behavioral_model),
+            "tau_behavior": float(self.tau_behavior),
+            "tau_pathology": float(self.tau_pathology),
         }
         meta_bytes = np.frombuffer(json.dumps(meta, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)
         arrays: dict[str, np.ndarray] = {
@@ -1204,6 +2261,9 @@ class EpistemicCalibration:
                 modality_h_stats=dict(meta.get("modality_h_stats") or {}),
                 sensor_weights_gini=dict(meta.get("sensor_weights_gini") or {}),
                 modality_prose_threshold=dict(meta.get("modality_prose_threshold") or {}),
+                behavioral_model=dict(meta.get("behavioral_model") or {}),
+                tau_behavior=float(meta.get("tau_behavior", 0.65)),
+                tau_pathology=float(meta.get("tau_pathology", 0.50)),
             )
 
     @classmethod
@@ -1653,6 +2713,25 @@ class EpistemicTelemetry:
     h_value: float = 0.0
     h_value_token: str = ""
     s_epist_val: float = 0.0
+    ngram_repeat_ratio: float = 0.0
+    param_repeat_count: int = 0
+    schema_interventions: int = 0
+    schema_intervention_rate: float = 0.0
+    think_ratio: float = 0.0
+    len_ratio: float = 0.0
+    hit_max_tokens: bool = False
+    h_mean: float = 0.0
+    h_slope: float = 0.0
+    grounding_violations: int = 0
+    s_behavior: float = 0.0
+    p_hallucination: float = 0.0
+    p_loop: float = 0.0
+    p_overthink: float = 0.0
+    p_ambiguity: float = 0.0
+    pathology: str = "none"
+    schema_interventions_structural: int = 0
+    si_structural_rate: float = 0.0
+    route_family: str = "prose"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1661,6 +2740,7 @@ class EpistemicTelemetry:
             "regime_label": self.regime_label,
             "routed_to_prose": bool(self.routed_to_prose),
             "routed_pack": self.routed_pack,
+            "route_family": self.route_family,
             "k_steps_used": int(self.k_steps_used),
             "r_perp_raw": round(float(self.r_perp_raw), 4),
             "d_maha_cls": round(float(self.d_maha_cls), 4),
@@ -1687,29 +2767,50 @@ class EpistemicTelemetry:
             "missing_layer": self.missing_layer,
             "input_modality": self.input_modality,
             "output_modality": self.output_modality,
+            "ngram_repeat_ratio": round(float(self.ngram_repeat_ratio), 4),
+            "param_repeat_count": int(self.param_repeat_count),
+            "schema_interventions": int(self.schema_interventions),
+            "schema_interventions_structural": int(self.schema_interventions_structural),
+            "schema_intervention_rate": round(float(self.schema_intervention_rate), 4),
+            "si_structural_rate": round(float(self.si_structural_rate), 4),
+            "think_ratio": round(float(self.think_ratio), 4),
+            "len_ratio": round(float(self.len_ratio), 4),
+            "hit_max_tokens": bool(self.hit_max_tokens),
+            "h_mean": round(float(self.h_mean), 4),
+            "h_slope": round(float(self.h_slope), 4),
+            "grounding_violations": int(self.grounding_violations),
+            "s_behavior": round(float(self.s_behavior), 4),
+            "p_hallucination": round(float(self.p_hallucination), 4),
+            "p_loop": round(float(self.p_loop), 4),
+            "p_overthink": round(float(self.p_overthink), 4),
+            "p_ambiguity": round(float(self.p_ambiguity), 4),
+            "pathology": str(self.pathology or "none"),
         }
 
     def format_tag(self, tag_name: str = "epistemic") -> str:
         safe_tag = re.sub(r"[^a-zA-Z0-9_-]", "", tag_name) or "epistemic"
         pack_val = self.routed_pack or "prose"
+        path_suffix = f' path="{self.pathology}"' if self.pathology and self.pathology != "none" else ""
         return (
             f'<{safe_tag} id="{self.episode_id}" regime="{self.regime}" '
             f'risk="{self.s_epist:.3f}" aleat="{self.s_aleat:.3f}" '
             f'ood="{self.r_perp_raw:.3f}" dm="{self.d_maha_cls:.2f}" '
             f'h_pay="{self.h_payload:.2f}" k="{int(self.k_steps_used)}" '
-            f'pack="{pack_val}" />'
+            f'pack="{pack_val}"{path_suffix} />'
         )
 
     @classmethod
     def format_tag_from_dict(cls, data: dict[str, Any], tag_name: str = "epistemic") -> str:
         safe_tag = re.sub(r"[^a-zA-Z0-9_-]", "", tag_name) or "epistemic"
         pack_val = str(data.get("routed_pack") or "prose")
+        path_val = str(data.get("pathology") or "none")
+        path_suffix = f' path="{path_val}"' if path_val and path_val != "none" else ""
         return (
             f'<{safe_tag} id="{data.get("episode_id", "")}" regime="{data.get("regime", "A")}" '
             f'risk="{float(data.get("s_epist", 0.0)):.3f}" aleat="{float(data.get("s_aleat", 0.0)):.3f}" '
             f'ood="{float(data.get("r_perp_raw", 0.0)):.3f}" dm="{float(data.get("d_maha_cls", 0.0)):.2f}" '
             f'h_pay="{float(data.get("h_payload", 0.0)):.2f}" k="{int(data.get("k_steps_used", 0))}" '
-            f'pack="{pack_val}" />'
+            f'pack="{pack_val}"{path_suffix} />'
         )
 
 
@@ -1738,6 +2839,19 @@ class EpistemicDetector:
         output_modality: str = "prose",
         h_value: float = 0.0,
         h_value_token: str = "",
+        ngram_repeat_ratio: float = 0.0,
+        param_repeat_count: int = 0,
+        schema_interventions: int = 0,
+        schema_interventions_structural: int | None = None,
+        schema_intervention_rate: float = 0.0,
+        si_structural_rate: float | None = None,
+        think_ratio: float = 0.0,
+        len_ratio: float = 0.0,
+        hit_max_tokens: bool = False,
+        h_mean: float = 0.0,
+        h_slope: float = 0.0,
+        grounding_violations: int = 0,
+        is_tool_call: bool | None = None,
     ) -> EpistemicTelemetry:
         cal = self.calibration
         ep_id = str(episode_id).strip() if episode_id else generate_episode_id()
@@ -1911,11 +3025,215 @@ class EpistemicDetector:
                     g0, g1, _ = cal.gamma
                     s_epist_val = _sigmoid(cal.platt_a * (-g0 + g1 * v_exc) + cal.platt_b)
 
-        s_epist = s_epist_dom if decouple_prose_entropy else max(s_epist_dom, s_epist_prose, s_epist_val)
+        s_epist_v3 = s_epist_dom if decouple_prose_entropy else max(s_epist_dom, s_epist_prose, s_epist_val)
 
         # Modality-calibrated margin threshold for pure json/code routed to prose
         if routed_to_prose and in_mod in cal.modality_tau_delta:
             tau_delta_eff = min(tau_delta_eff, float(cal.modality_tau_delta[in_mod]))
+
+        # Unified Behavioral + Epistemic fusion (strictly identity when no behavioral signal)
+        ngram_rep_f = max(0.0, float(ngram_repeat_ratio))
+        param_rep_i = max(0, int(param_repeat_count))
+        si_i = max(0, int(schema_interventions))
+        si_struct_i = si_i if schema_interventions_structural is None else max(0, int(schema_interventions_structural))
+        si_rate_f = max(0.0, float(schema_intervention_rate))
+        if si_structural_rate is not None:
+            si_struct_rate_f = max(0.0, float(si_structural_rate))
+        elif schema_interventions_structural is not None:
+            si_struct_rate_f = 0.0 if si_struct_i == 0 else (si_rate_f * float(si_struct_i) / float(max(1, si_i)))
+        else:
+            si_struct_rate_f = si_rate_f
+        think_r_f = max(0.0, float(think_ratio))
+        len_r_f = max(0.0, float(len_ratio))
+        hit_max_b = bool(hit_max_tokens)
+        h_mean_f = max(0.0, float(h_mean))
+        h_slope_f = float(h_slope)
+        gv_i = max(0, int(grounding_violations))
+        route_family = classify_route_family(
+            routed_to_prose=routed_to_prose,
+            is_tool_call=(bool(is_tool_call) if is_tool_call is not None else (out_mod == "tool_xml")),
+        )
+
+        # Check optional Mondrian h_tok_0 outlier trigger when v2 route_stats are present
+        z_h0_mondrian = 0.0
+        if cal.has_behavioral_model and isinstance(cal.behavioral_model, dict):
+            bm_rstats = cal.behavioral_model.get("route_stats")
+            if isinstance(bm_rstats, dict) and float(h_tok_0) > 0.0:
+                st_r = bm_rstats.get(route_family) or bm_rstats.get("__global__")
+                if st_r and len(st_r.get("mu", [])) >= 3 and len(st_r.get("sigma", [])) >= 3:
+                    z_h0_mondrian = (float(h_tok_0) - float(st_r["mu"][2])) / max(float(st_r["sigma"][2]), 0.05)
+
+        has_beh_signal = (
+            (ngram_rep_f > 0.05)
+            or (param_rep_i > 0)
+            or (si_struct_i > 0)
+            or (think_r_f > 0.35)
+            or hit_max_b
+            or (gv_i > 0)
+            or (h_slope_f > 0.02)
+            or (z_h0_mondrian > 2.5)
+        )
+
+        s_behavior = 0.0
+        delta_l_beh = 0.0
+        p_hallucination = 0.0
+        p_loop = 0.0
+        p_overthink = 0.0
+        p_ambiguity = 0.0
+        s_epist = s_epist_v3
+
+        if has_beh_signal and (not decouple_prose_entropy):
+            if cal.has_behavioral_model:
+                bm = cal.behavioral_model
+                bm_ver = int(bm.get("version", 1) or 1)
+                if bm_ver >= 2:
+                    rstats_bm = bm.get("route_stats") if isinstance(bm.get("route_stats"), dict) else None
+                    g_vec, b_vec, q_vec = build_unified_feature_vector(
+                        {
+                            "r_perp_raw": r_perp_raw,
+                            "d_maha_cls": d_maha_cls,
+                            "h_tok_0": float(h_tok_0),
+                            "h_mean": h_mean_f,
+                            "h_value": float(h_value),
+                            "delta_g": delta_g,
+                            "rho_max": rho_max,
+                        },
+                        {
+                            "ngram_repeat_ratio": ngram_rep_f,
+                            "param_repeat_count": param_rep_i,
+                            "si_structural_rate": si_struct_rate_f,
+                            "think_ratio": think_r_f,
+                            "grounding_violations": gv_i,
+                            "len_ratio": len_r_f,
+                            "hit_max_tokens": hit_max_b,
+                            "h_mean": h_mean_f,
+                            "h_value": float(h_value),
+                        },
+                        route_family=route_family,
+                        route_stats=rstats_bm,
+                    )
+                    x_full = np.concatenate([g_vec, b_vec, q_vec])
+                    x_zero = np.concatenate([g_vec, np.zeros(6, dtype=np.float64), np.zeros(1, dtype=np.float64)])
+                    d_exp = len(UNIFIED_FEATURE_NAMES)
+                else:
+                    x_full, x_zero = _build_legacy_v40_vector(
+                        {
+                            "r_perp_raw": r_perp_raw,
+                            "d_maha_cls": d_maha_cls,
+                            "s_max": s_max,
+                            "delta_g": delta_g,
+                            "kappa_max": kappa_max,
+                            "h_payload": float(h_payload),
+                        },
+                        {
+                            "ngram_repeat_ratio": ngram_rep_f,
+                            "param_repeat_count": param_rep_i,
+                            "schema_interventions": si_struct_i,
+                            "schema_intervention_rate": si_struct_rate_f,
+                            "think_ratio": think_r_f,
+                            "len_ratio": len_r_f,
+                            "hit_max_tokens": hit_max_b,
+                            "h_mean": h_mean_f,
+                            "h_slope": h_slope_f,
+                            "grounding_violations": gv_i,
+                        },
+                        z_perp=z_perp,
+                    )
+                    d_exp = 21
+
+                s_mean = np.asarray(bm.get("scaler_mean", [0.0] * d_exp), dtype=np.float64)
+                s_std = np.asarray(bm.get("scaler_std", [1.0] * d_exp), dtype=np.float64)
+                s_std = np.where(np.abs(s_std) < 1e-6, 1.0, s_std)
+                x_std = np.clip((x_full - s_mean) / s_std, -8.0, 8.0)
+                x_zero_std = np.clip((x_zero - s_mean) / s_std, -8.0, 8.0)
+
+                def _score_bm_head(h_cfg: dict[str, Any] | None) -> tuple[float, float, float, float]:
+                    if not h_cfg:
+                        return 0.0, 0.0, 0.0, 1.0
+                    w_h = np.asarray(h_cfg.get("weights", []), dtype=np.float64)
+                    if w_h.shape[0] != x_std.shape[0]:
+                        return 0.0, 0.0, 0.0, 1.0
+                    b_h = float(h_cfg.get("bias", 0.0))
+                    pa_h = float(h_cfg.get("platt_a", 1.0))
+                    pb_h = float(h_cfg.get("platt_b", 0.0))
+                    g2_h = float(h_cfg.get("gini2", 1.0)) if "gini2" in h_cfg else 1.0
+                    l_cur = pa_h * (float(np.dot(w_h, x_std)) + b_h) + pb_h
+                    l_base = pa_h * (float(np.dot(w_h, x_zero_std)) + b_h) + pb_h
+                    return _sigmoid(l_cur), l_cur, l_base, max(0.0, min(1.0, g2_h))
+
+                heads_cfg = bm.get("heads") or {}
+                p_hallucination, l_hall, l_hall_base, g2_hall = _score_bm_head(heads_cfg.get("hallucination"))
+                p_loop, l_loop, l_loop_base, g2_loop = _score_bm_head(heads_cfg.get("loop"))
+                p_overthink, l_ot, l_ot_base, g2_ot = _score_bm_head(heads_cfg.get("overthink"))
+                p_ambiguity, _, _, g2_amb = _score_bm_head(heads_cfg.get("ambiguity"))
+                # Damp unreliable heads (gini2 == 0.0) so under-supported heads never inject noise
+                if bm_ver >= 2:
+                    if g2_hall <= 0.0:
+                        p_hallucination = 0.0
+                    if g2_loop <= 0.0:
+                        p_loop = 0.0
+                    if g2_ot <= 0.0:
+                        p_overthink = 0.0
+                    if g2_amb <= 0.0:
+                        p_ambiguity = 0.0
+                p_epist_max = max(p_hallucination, p_loop, p_overthink)
+                # Parameter-free Power-Noisy-OR over Gini^2-active specialist heads
+                pnor_surv = 1.0
+                for p_h, g2_h in (
+                    (p_hallucination, g2_hall),
+                    (p_loop, g2_loop),
+                    (p_overthink, g2_ot),
+                    (p_ambiguity, g2_amb),
+                ):
+                    if g2_h > 0.0:
+                        pnor_surv *= max(1e-9, 1.0 - p_h) ** g2_h
+                p_power_nor = 1.0 - pnor_surv
+                d_spec_max = max(
+                    0.0,
+                    g2_hall * (l_hall - l_hall_base),
+                    g2_loop * (l_loop - l_loop_base),
+                    g2_ot * (l_ot - l_ot_base),
+                )
+                if "any_pathology" in heads_cfg:
+                    p_any, l_any, l_any_base, _ = _score_bm_head(heads_cfg.get("any_pathology"))
+                    s_behavior = max(p_power_nor, p_any, p_epist_max)
+                    delta_l_beh = max(0.0, l_any - l_any_base, d_spec_max)
+                else:
+                    s_behavior = max(p_power_nor, p_epist_max)
+                    delta_l_beh = d_spec_max
+                eta = max(0.0, float(bm.get("eta", 1.0)))
+            else:
+                loop_raw = (
+                    3.0 * max(0.0, ngram_rep_f - 0.05)
+                    + 1.8 * math.log1p(param_rep_i)
+                    + 1.4 * math.log1p(si_struct_i)
+                    + 2.5 * si_struct_rate_f
+                    + 2.0 * (ngram_rep_f * (1.0 if hit_max_b else 0.0))
+                )
+                overthink_raw = (
+                    3.0 * max(0.0, think_r_f - 0.35)
+                    + 1.6 * (1.0 if hit_max_b else 0.0)
+                    + 2.0 * (max(0.0, think_r_f - 0.25) * max(0.0, len_r_f - 0.70))
+                )
+                halluc_raw = (
+                    2.4 * math.log1p(gv_i) * (1.0 + 0.25 * h_mean_f)
+                    + 1.5 * max(0.0, h_slope_f - 0.02) * len_r_f
+                    + 1.2 * max(0.0, s_epist_dom - 0.5)
+                )
+                ambig_raw = (
+                    2.0 * max(0.0, tau_delta_eff - delta_g) / max(tau_delta_eff, 1e-3)
+                    + 1.0 * max(0.0, kappa_max - 0.4)
+                )
+                p_loop = _sigmoid(loop_raw - 1.5) if loop_raw > 0.0 else 0.0
+                p_overthink = _sigmoid(overthink_raw - 1.5) if overthink_raw > 0.0 else 0.0
+                p_hallucination = _sigmoid(halluc_raw - 1.5) if halluc_raw > 0.0 else 0.0
+                p_ambiguity = _sigmoid(ambig_raw - 1.5) if ambig_raw > 0.0 else 0.0
+                delta_l_beh = max(loop_raw, overthink_raw, halluc_raw)
+                s_behavior = _sigmoid(delta_l_beh - 1.5) if delta_l_beh > 0.0 else 0.0
+                eta = 1.0
+
+            if delta_l_beh > 0.0:
+                s_epist = _sigmoid(_logit(s_epist_v3) + eta * delta_l_beh)
 
         # Aleatoric score S_aleat
         b0, b1, b2 = cal.beta_al
@@ -1951,11 +3269,12 @@ class EpistemicDetector:
 
         # Regime classification (A | B | C | D):
         # Decouple geometric Mondrian gate (s_epist_dom > tau_e_eff) from Stage-6b
-        # Prose-Sink readout gate (s_epist_prose > cal.tau_e) so neither scale distorts the other.
+        # Prose-Sink readout gate (s_epist_prose > cal.tau_e) and behavioral gate (s_behavior > cal.tau_behavior).
         is_dom_d = (s_epist_dom > tau_e_eff) or (missing_layer is not None)
         is_prose_sink_d = (not decouple_prose_entropy) and routed_to_prose and (s_epist_prose > float(cal.tau_e))
         is_val_d = (not decouple_prose_entropy) and (not routed_to_prose) and (s_epist_val > float(cal.tau_e))
-        if is_dom_d or is_prose_sink_d or is_val_d:
+        is_beh_d = (not decouple_prose_entropy) and (s_behavior > float(cal.tau_behavior))
+        if is_dom_d or is_prose_sink_d or is_val_d or is_beh_d:
             regime = "D"
         elif (has_router_scores and delta_g < tau_delta_eff) or kappa_max > 0.8 or s_aleat >= 0.55:
             regime = "C"
@@ -1963,6 +3282,21 @@ class EpistemicDetector:
             regime = "A"
         else:
             regime = "B"
+
+        path_scores = {
+            "hallucination": p_hallucination,
+            "loop": p_loop,
+            "overthink": p_overthink,
+            "ambiguity": p_ambiguity,
+        }
+        best_path = max(path_scores, key=lambda k: path_scores[k])
+        max_path_p = path_scores[best_path]
+        if is_dom_d and max_path_p < float(cal.tau_pathology):
+            pathology = "ood"
+        elif max_path_p >= float(cal.tau_pathology):
+            pathology = best_path
+        else:
+            pathology = "none"
 
         return EpistemicTelemetry(
             episode_id=ep_id,
@@ -1996,6 +3330,25 @@ class EpistemicDetector:
             h_value=float(h_value),
             h_value_token=str(h_value_token or ""),
             s_epist_val=float(s_epist_val),
+            ngram_repeat_ratio=ngram_rep_f,
+            param_repeat_count=param_rep_i,
+            schema_interventions=si_i,
+            schema_intervention_rate=si_rate_f,
+            think_ratio=think_r_f,
+            len_ratio=len_r_f,
+            hit_max_tokens=hit_max_b,
+            h_mean=h_mean_f,
+            h_slope=h_slope_f,
+            grounding_violations=gv_i,
+            s_behavior=s_behavior,
+            p_hallucination=p_hallucination,
+            p_loop=p_loop,
+            p_overthink=p_overthink,
+            p_ambiguity=p_ambiguity,
+            pathology=pathology,
+            schema_interventions_structural=si_struct_i,
+            si_structural_rate=si_struct_rate_f,
+            route_family=route_family,
         )
 
 
@@ -2077,6 +3430,8 @@ class ExperienceStore:
                     "epistemic": dict(obj.get("epistemic") or {}),
                     "routed_packs": list(obj.get("routed_packs") or []),
                     "z_traj_len": int(obj.get("z_traj_len") or 0),
+                    "schema_interventions": int(obj.get("schema_interventions") or 0),
+                    "schema_intervention_log": list(obj.get("schema_intervention_log") or []),
                     "feedback": list(obj.get("feedback") or []),
                 }
                 if ep_id in self._records:
@@ -2111,6 +3466,8 @@ class ExperienceStore:
         epistemic: EpistemicTelemetry | dict[str, Any],
         routed_packs: list[dict[str, Any]],
         z_traj: list[np.ndarray] | None = None,
+        schema_interventions: int = 0,
+        schema_intervention_log: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         ep_id = str(episode_id).strip() or generate_episode_id()
         ep_dict = epistemic.to_dict() if isinstance(epistemic, EpistemicTelemetry) else dict(epistemic)
@@ -2124,6 +3481,8 @@ class ExperienceStore:
             "epistemic": ep_dict,
             "routed_packs": list(routed_packs or []),
             "z_traj_len": len(z_traj) if z_traj is not None else 0,
+            "schema_interventions": max(0, int(schema_interventions)),
+            "schema_intervention_log": list(schema_intervention_log or []),
             "feedback": [],
         }
         with self._lock:
@@ -2183,6 +3542,8 @@ class ExperienceStore:
         doubts_pending = 0
         total_feedback = 0
         negative_feedback = 0
+        schema_interventions_total = 0
+        episodes_with_schema_interventions = 0
         by_pack: dict[str, int] = {}
         with self._lock:
             for ep_id in self._order:
@@ -2202,9 +3563,13 @@ class ExperienceStore:
                     f.get("verdict") in ("wrong", "bad", "mal", "hallucination", "wrong_pack", "missing_tool", "needs_review")
                     for f in fbs
                 )
+                si = int(rec.get("schema_interventions") or 0)
+                if si > 0:
+                    schema_interventions_total += si
+                    episodes_with_schema_interventions += 1
                 if has_neg:
                     negative_feedback += 1
-                if (reg in ("C", "D") and not has_ok) or has_neg:
+                if (reg in ("C", "D") and not has_ok) or has_neg or (si > 0 and not has_ok):
                     doubts_pending += 1
             total = len(self._order)
         return {
@@ -2213,6 +3578,8 @@ class ExperienceStore:
             "doubts_pending": doubts_pending,
             "total_feedback": total_feedback,
             "negative_feedback": negative_feedback,
+            "schema_interventions_total": schema_interventions_total,
+            "episodes_with_schema_interventions": episodes_with_schema_interventions,
             "by_pack": by_pack,
         }
 
@@ -2234,6 +3601,8 @@ class ExperienceStore:
                             "output_text": rec["output_text"],
                             "routed_packs": list(rec["routed_packs"]),
                             "epistemic": dict(rec["epistemic"]),
+                            "schema_interventions": int(rec.get("schema_interventions") or 0),
+                            "schema_intervention_log": list(rec.get("schema_intervention_log") or []),
                             "feedback_count": len(rec["feedback"]),
                             "feedback": list(rec["feedback"]),
                         }
