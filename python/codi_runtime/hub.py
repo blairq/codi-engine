@@ -485,6 +485,8 @@ def build_codi_manifest(
     for rt_path in rt_paths:
         rt_info = inspect_codirouter(rt_path)
         parent_key = rt_info["parent_branch"] or "root"
+        if rt_path.stem.endswith("_k0") and not parent_key.endswith("_k0"):
+            parent_key = f"{parent_key}_k0"
         entry = {
             "filename": _repo_relative_filename(
                 rt_path, repo_root=root_path, default_subdir="routers", source_dir=rt_src_dir

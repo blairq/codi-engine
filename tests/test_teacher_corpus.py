@@ -79,8 +79,12 @@ class StubTeacher(BaseHTTPRequestHandler):
             StubTeacher.calls += 1
             n = StubTeacher.calls
         assert body["marker"] == 7, "extra body must reach the teacher"
-        if n == 1:
-            text = "sorry, no JSON"  # must be re-asked, not crash the run
+        if "Internal values" in prompt:
+            text = json.dumps({"kitchen": ["la cocina"], "attic": ["el altillo"]})
+        elif n <= 5:
+            text = "[\n"  # must be re-asked, not crash the run
+        elif '"bad"' in prompt:  # proofreader
+            text = json.dumps({"bad": []})
         elif "Messages:" in prompt:  # blind reading: disagrees on one message per batch
             text = json.dumps([self.judge(ln) for ln in prompt.split("Messages:\n")[1].split("\n\n")[0].splitlines()])
         elif '"known"' in prompt:
@@ -102,6 +106,8 @@ class StubTeacher(BaseHTTPRequestHandler):
         n, msg = line.split(". ", 1)
         msg = json.loads(msg)
         num = [int(w) for w in msg.split() if w.isdigit()]
+        if msg.startswith("mirá"):
+            return {"n": int(n), "action": "none", "natural": True, "clear": False}
         if msg.startswith("charla"):
             return {"n": int(n), "action": "none", "natural": True}
         if msg.startswith("subí la cocina"):
@@ -118,6 +124,27 @@ class StubTeacher(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+
+class InternalWording(unittest.TestCase):
+    def test_users_do_not_know_the_api(self):
+        tool = {"name": "audio_eq", "properties": {"gain_db": {"type": "number"}, "preset": {"enum": ["night_mode", "flat", "voice"]}}}
+        spoken = {"night_mode": ["modo noche"], "flat": ["flat", "plano"], "voice": ["la voz"]}
+        def leaks(text):
+            return gen_corpus._internal_wording([tool], text, spoken)
+        for ok in ("poné modo noche", "dejalo en flat", "subí la voz", "la voice-over quedó bien"):
+            self.assertFalse(leaks(ok), ok)
+        for bad in ("poné night_mode", "subí el canal voice", "corré audio_eq", "gain_db en 3", "poné `modo noche`"):
+            self.assertTrue(leaks(bad), bad)
+
+    def test_extract_json_array_handles_jsonl_with_inner_arrays(self):
+        jsonl = (
+            '{"user_message": "armá reunión con ana", "parameters": {"attendees": ["a@x.com", "b@x.com"]}}\n'
+            '{"user_message": "poné daily", "parameters": {"title": "Daily"}}'
+        )
+        items = gen_corpus._extract_json_array(jsonl)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["parameters"]["attendees"], ["a@x.com", "b@x.com"])
 
 
 class LookupParams(unittest.TestCase):
@@ -154,6 +181,43 @@ class EndToEnd(unittest.TestCase):
         self.assertFalse([r for r in rows if "999" in r["completion"]])
         with_state = [r for r in rows if r["category"] == "tool" and r["state"]]
         self.assertTrue(0 < len(with_state) < 20)
+
+
+
+class Repair(unittest.TestCase):
+    def test_replaces_only_the_rows_that_fail(self):
+        StubTeacher.calls = 10
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), StubTeacher)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        def call(utt, room, level):
+            return {"prompt": gen_corpus.format_chatml_prompt(utt, None, "es_ar"), "user_text": utt, "kind": "tool",
+                    "completion": gen_corpus.format_tool_call("lamp_set", {"room": room, "level": level}),
+                    "tool": "lamp_set", "category": "tool", "language": "es_ar"}
+        def prose(utt):
+            return {"prompt": gen_corpus.format_chatml_prompt(utt, None, "es_ar"), "user_text": utt, "kind": "prose",
+                    "completion": "Dale.", "topic": "near_domain", "language": "es_ar"}
+        rows = [call("cocina 11 ya", "kitchen", 11), call("cocina 12 ya", "kitchen", 12),  # the stub disputes n=2
+                prose("charla linda"), prose("mirá si la cocina está al 20"),  # n=4 is unclear
+                {"prompt": "x", "completion": "y", "kind": "knowledge", "branch": "manual"}]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                corpus, schema = Path(td) / "train.jsonl", Path(td) / "tools.json"
+                corpus.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                schema.write_text(json.dumps([{"type": "function", "function": {
+                    "name": "lamp_set", "description": LAMP["description"],
+                    "parameters": {"type": "object", "properties": LAMP["properties"], "required": LAMP["required"]}}}]))
+                out = gen_corpus.repair_corpus(
+                    tools_schema_path=schema, corpus_paths=[corpus], languages=["es_ar"], missing_param_fn="ask",
+                    api_base=f"http://127.0.0.1:{srv.server_port}/v1", api_key="k", model="stub",
+                    teacher_extra_body={"marker": 7})
+                after = [json.loads(ln) for ln in corpus.read_text().splitlines()]
+                self.assertEqual(len((Path(td) / "train.jsonl.before-repair").read_text().splitlines()), 5)
+        finally:
+            srv.shutdown()
+        self.assertEqual(list(out["files"].values()), [{"before": 5, "dropped": 2, "added": 2, "after": 5}])
+        texts = {r.get("user_text") for r in after if not r.get("repaired")}
+        self.assertEqual(texts, {"cocina 11 ya", "charla linda", None})
+        self.assertEqual(sorted(r["kind"] for r in after if r.get("repaired")), ["prose", "tool"])
 
 
 if __name__ == "__main__":

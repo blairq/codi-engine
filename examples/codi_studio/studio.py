@@ -52,6 +52,7 @@ ROUTER_TREE_SCRIPT = REPO_ROOT / "tools" / "train" / "train_mlp_router_tree.py"
 GEN_CORPUS_SCRIPT = REPO_ROOT / "tools" / "train" / "gen_corpus.py"
 EVAL_SCRIPT = REPO_ROOT / "tools" / "eval_tooltree_detailed.py"
 CODI_SERVER_SCRIPT = REPO_ROOT / "examples" / "codi_server" / "server.py"
+SLEEP_SCRIPT = REPO_ROOT / "tools" / "train" / "sleep_consolidator.py"
 
 for _p in (str(REPO_ROOT / "python"), str(REPO_ROOT)):
     if _p not in sys.path:
@@ -63,6 +64,17 @@ from tools.train.assist_tools import (
     diagnose_eval_report,
     resplit_project_if_raw_exists,
     suggest_cdnv_fix,
+)
+from tools.train.corpus_prompt_pack import (
+    generate_prompt_pack,
+    refine_prompt_pack,
+    save_prompt_pack,
+    summarize_prompt_pack,
+    validate_and_sanitize_prompt_pack,
+)
+from tools.train.sleep_consolidator import (
+    SleepStore,
+    sleep_assist_episode,
 )
 from tools.train.spec_tools import (
     bump_patch_version,
@@ -466,6 +478,15 @@ class ManagedTestServer:
         banach_tau = float(cfg.get("banach_tau") or 0.0)
         if banach_tau > 0.0 and not use_mock:
             cmd.extend(["--banach-tau", str(banach_tau)])
+        ep_cal = str(cfg.get("epistemic_cal") or "").strip()
+        if ep_cal and Path(ep_cal).is_file() and not use_mock:
+            cmd.extend(["--epistemic-cal", ep_cal])
+        ep_jsonl = str(cfg.get("episodes_jsonl") or "").strip()
+        if ep_jsonl:
+            cmd.extend(["--episodes-jsonl", ep_jsonl])
+        dev_idx = cfg.get("device")
+        if dev_idx is not None and not use_mock:
+            cmd.extend(["--device", str(int(dev_idx))])
 
         if not use_mock:
             stop_local_vllm_teacher(log_fn=lambda m: self._logs.append(m))
@@ -918,6 +939,127 @@ class StudioApp:
         except Exception:
             return 0
 
+    @property
+    def corpus_prompts_path(self) -> Path:
+        return self.workdir / "specs" / "corpus_prompts.json"
+
+    def get_corpus_prompts(self) -> dict[str, Any]:
+        p = self.corpus_prompts_path
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
+        tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+        if not p.is_file():
+            return {
+                "exists": False,
+                "path": str(p),
+                "prompt_pack": None,
+                "summary": summarize_prompt_pack(None, tools=tools_schema),
+                "validation": None,
+            }
+        raw = self._read_json(p)
+        if not isinstance(raw, dict):
+            return {
+                "exists": False,
+                "path": str(p),
+                "prompt_pack": None,
+                "summary": summarize_prompt_pack(None, tools=tools_schema),
+                "validation": {"valid": False, "warnings": ["Invalid JSON in specs/corpus_prompts.json"]},
+            }
+        clean, validation = validate_and_sanitize_prompt_pack(
+            raw, tools=tools_schema or None, tree_spec=tree_spec or None
+        )
+        return {
+            "exists": True,
+            "path": str(p),
+            "prompt_pack": raw,
+            "summary": validation["summary"],
+            "validation": validation,
+        }
+
+    def save_corpus_prompts(self, pack: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(pack, dict):
+            raise ValueError("prompt_pack must be a JSON object.")
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
+        tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+        clean, validation = validate_and_sanitize_prompt_pack(
+            pack, tools=tools_schema or None, tree_spec=tree_spec or None
+        )
+        out_p = save_prompt_pack(clean, self.corpus_prompts_path)
+        return {
+            "ok": True,
+            "exists": True,
+            "path": str(out_p),
+            "prompt_pack": clean,
+            "summary": validation["summary"],
+            "validation": validation,
+        }
+
+    def assist_corpus_prompts(self, params: dict[str, Any]) -> dict[str, Any]:
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
+        if not tools_schema:
+            raise ValueError("Falta specs/tools_schema.json. Definí herramientas en el Paso 2 primero.")
+        tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+        mode = str(params.get("mode") or "generate").strip().lower()
+        langs_raw = params.get("languages") or params.get("language") or self.load_state().get("language") or "es_ar"
+        user_notes = str(params.get("user_notes") or "").strip()
+        feedback = str(params.get("feedback") or "").strip()
+        bad_raw = params.get("bad_examples")
+        if isinstance(bad_raw, str):
+            bad_examples = [ln.strip() for ln in bad_raw.splitlines() if ln.strip()]
+        elif isinstance(bad_raw, list):
+            bad_examples = list(bad_raw)
+        else:
+            bad_examples = []
+
+        api_base = str(params.get("api_base") or "").strip().rstrip("/")
+        model = str(params.get("model") or "").strip()
+        api_key = str(params.get("api_key") or "").strip()
+        extra_body = params.get("teacher_extra_body") if isinstance(params.get("teacher_extra_body"), dict) else None
+        should_save = bool(params.get("save", True))
+
+        existing_pack = params.get("prompt_pack") if isinstance(params.get("prompt_pack"), dict) else None
+        if mode == "refine" and existing_pack is None and self.corpus_prompts_path.is_file():
+            loaded = self._read_json(self.corpus_prompts_path)
+            if isinstance(loaded, dict):
+                existing_pack = loaded
+
+        if mode == "refine" and existing_pack is not None:
+            res = refine_prompt_pack(
+                prompt_pack=existing_pack,
+                tools_schema=tools_schema,
+                tree_spec=tree_spec,
+                languages=langs_raw,
+                feedback=feedback,
+                bad_examples=bad_examples,
+                user_notes=user_notes,
+                api_base=api_base,
+                model=model,
+                api_key=api_key,
+                extra_body=extra_body,
+            )
+        else:
+            combined_notes = user_notes
+            if feedback:
+                combined_notes = f"{combined_notes}\n{feedback}".strip()
+            res = generate_prompt_pack(
+                tools_schema=tools_schema,
+                tree_spec=tree_spec,
+                languages=langs_raw,
+                user_notes=combined_notes,
+                api_base=api_base,
+                model=model,
+                api_key=api_key,
+                extra_body=extra_body,
+            )
+
+        if should_save:
+            out_p = save_prompt_pack(res["prompt_pack"], self.corpus_prompts_path)
+            res["path"] = str(out_p)
+            res["saved"] = True
+        else:
+            res["path"] = str(self.corpus_prompts_path)
+            res["saved"] = False
+        return res
+
     def active_bacodi_path(self) -> str:
         st = self.load_state()
         p = str(st.get("bacodi_path") or "").strip()
@@ -1003,6 +1145,12 @@ class StudioApp:
         raw_train_n = self._count_jsonl(self.workdir / "raw" / "train.jsonl")
         raw_eval_n = self._count_jsonl(self.workdir / "raw" / "eval.jsonl")
         capacity_audit = self.compute_capacity_audit(active_bacodi=active_bacodi)
+        pp_raw = self._read_json(self.corpus_prompts_path) if self.corpus_prompts_path.is_file() else None
+        prompt_pack_info = {
+            "exists": isinstance(pp_raw, dict),
+            "path": str(self.corpus_prompts_path),
+            "summary": summarize_prompt_pack(pp_raw if isinstance(pp_raw, dict) else None, tools=tools_schema),
+        }
 
         # CDNV & Mini-Encoder
         cdnv_report = self._read_json(self.workdir / "cdnv_report.json")
@@ -1078,6 +1226,7 @@ class StudioApp:
                 "raw_eval_count": raw_eval_n,
                 "split_summary": split_summary,
                 "capacity_audit": capacity_audit,
+                "prompt_pack": prompt_pack_info,
             },
             "cdnv": cdnv_report,
             "has_mini_encoder": has_mini_encoder,
@@ -1165,6 +1314,8 @@ class StudioApp:
             "eval": "Hold-Out Evaluation",
             "manifest": "Generate Manifest & Model Card",
             "publish-hf": "Publish to Hugging Face Hub",
+            "epistemic-cal": "Calibrate Epistemic Detector (Mondrian Dual k=0/k=4)",
+            "sleep-cycle": "Sleep Consolidation Cycle (Dream–Consolidate–Swap)",
         }
         if kind not in titles:
             raise ValueError(f"Unsupported job kind: {kind}")
@@ -1204,6 +1355,14 @@ class StudioApp:
                     self._free_gpu_before_job(job, min_free_gb=8.0)
             elif kind == "mini_encoder":
                 self._free_gpu_before_job(job, min_free_gb=6.0)
+            elif kind in ("epistemic-cal", "sleep-cycle"):
+                # Keep codi-server alive for 0-downtime Hot-Swap when running on a separate GPU or with >= 10 GiB free
+                srv_st = self.test_server.status()
+                srv_dev = int((srv_st.get("config") or {}).get("device") or 0)
+                req_dev_raw = str(params.get("device") or "cuda:0").strip()
+                req_dev = int(req_dev_raw.split(":")[-1]) if ":" in req_dev_raw and req_dev_raw.split(":")[-1].isdigit() else int(params.get("device_index") or 0)
+                if not (srv_st.get("running") and req_dev != srv_dev):
+                    self._free_gpu_before_job(job, min_free_gb=10.0)
             elif kind in ("train-tree", "eval") or (kind == "prepare-base" and not str(params.get("local_bacodi") or "").strip()):
                 self._free_gpu_before_job(job, min_free_gb=0.0)
             if kind == "prepare-base":
@@ -1222,6 +1381,10 @@ class StudioApp:
                 self._job_manifest(job, params)
             elif kind == "publish-hf":
                 self._job_publish_hf(job, params)
+            elif kind == "epistemic-cal":
+                self._job_epistemic_cal(job, params)
+            elif kind == "sleep-cycle":
+                self._job_sleep_cycle(job, params)
         except Exception as exc:
             job.emit({"type": "log", "line": f"[studio] ERROR: {exc}"})
             job.finish(1, {"error": str(exc)})
@@ -1353,6 +1516,21 @@ class StudioApp:
             "--seed",
             str(seed),
         ]
+        if mode == "repair":
+            if not raw_train.is_file():
+                job.emit({"type": "log", "line": "[studio] Nothing to repair: raw/train.jsonl does not exist yet."})
+                job.finish(1, {"error": "Missing raw/train.jsonl"})
+                return
+            cmd_gen.append("--repair")
+            if not raw_eval.is_file():
+                at = cmd_gen.index("--eval-out")
+                del cmd_gen[at:at + 2]
+        if params.get("concurrency"):
+            cmd_gen.extend(["--concurrency", str(int(params["concurrency"]))])
+        if isinstance(params.get("teacher_extra_body"), dict):
+            cmd_gen.extend(["--teacher-extra-body", json.dumps(params["teacher_extra_body"])])
+        if params.get("temperature") is not None:
+            cmd_gen.extend(["--temperature", str(float(params["temperature"]))])
         if mode == "offline":
             cmd_gen.append("--offline-template")
         else:
@@ -1362,6 +1540,15 @@ class StudioApp:
             cmd_gen.extend(["--api-base", api_base, "--model", teacher_model])
             if api_key:
                 cmd_gen.extend(["--api-key", api_key])
+
+        use_prompt_pack = bool(params.get("use_prompt_pack", True))
+        explicit_prompt_pack = str(params.get("prompt_pack") or "").strip()
+        if explicit_prompt_pack and Path(explicit_prompt_pack).expanduser().is_file():
+            cmd_gen.extend(["--prompt-pack", str(Path(explicit_prompt_pack).expanduser())])
+            job.emit({"type": "log", "line": f"[studio] Using Corpus Prompt Pack: {explicit_prompt_pack}"})
+        elif use_prompt_pack and self.corpus_prompts_path.is_file():
+            cmd_gen.extend(["--prompt-pack", str(self.corpus_prompts_path)])
+            job.emit({"type": "log", "line": f"[studio] Using Corpus Prompt Pack: {self.corpus_prompts_path}"})
 
         use_mini_encoder = bool(params.get("use_mini_encoder", False))
         mini_enc_path = self.workdir / "mini_encoder.pt"
@@ -1395,8 +1582,6 @@ class StudioApp:
             "split-tree",
             "--train",
             str(raw_train),
-            "--eval",
-            str(raw_eval),
             "--tree-spec",
             str(tree_spec_path),
             "--output",
@@ -1412,6 +1597,8 @@ class StudioApp:
             "--seed",
             str(seed),
         ]
+        if raw_eval.is_file():
+            cmd_split.extend(["--eval", str(raw_eval)])
         rc2 = self._run_subprocess(job, cmd_split)
         summary = self._read_json(self.workdir / "split" / "split_summary.json") or {}
         if rc2 == 0:
@@ -1459,6 +1646,15 @@ class StudioApp:
         job.finish(rc, {"mini_encoder_path": str(out_pt.resolve()) if out_pt.is_file() else ""})
 
     def _job_cdnv(self, job: Job, params: dict[str, Any]) -> None:
+        use_prompt_pack = bool(params.get("use_prompt_pack", True))
+        explicit_prompt_pack = str(params.get("prompt_pack") or "").strip()
+        if explicit_prompt_pack and Path(explicit_prompt_pack).expanduser().is_file():
+            cmd_gen.extend(["--prompt-pack", str(Path(explicit_prompt_pack).expanduser())])
+            job.emit({"type": "log", "line": f"[studio] Using Corpus Prompt Pack: {explicit_prompt_pack}"})
+        elif use_prompt_pack and self.corpus_prompts_path.is_file():
+            cmd_gen.extend(["--prompt-pack", str(self.corpus_prompts_path)])
+            job.emit({"type": "log", "line": f"[studio] Using Corpus Prompt Pack: {self.corpus_prompts_path}"})
+
         use_mini_encoder = bool(params.get("use_mini_encoder", False))
         mini_enc_path = self.workdir / "mini_encoder.pt"
         mini_mode = use_mini_encoder and mini_enc_path.is_file()
@@ -1677,6 +1873,207 @@ class StudioApp:
                         return
 
         job.finish(0, {"toolpacks": [p.name for p in sorted((self.workdir / "toolpacks").glob("*.toolpack"))]})
+
+    def _live_server_endpoint(self) -> tuple[str, str]:
+        st = self.test_server.status()
+        if not st.get("running"):
+            return "", ""
+        port = int(st.get("port") or 8080)
+        api_key = str((st.get("config") or {}).get("api_key") or "codi-dev-key")
+        return f"http://127.0.0.1:{port}", api_key
+
+    def get_sleep_state(self) -> dict[str, Any]:
+        store = SleepStore(self.workdir)
+        srv_url, srv_key = self._live_server_endpoint()
+        snap = store.snapshot(live_server_url=srv_url, live_api_key=srv_key)
+        tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+        branches = []
+        for bname, bmeta in (tree_spec.get("branches") or {}).items():
+            branches.append({
+                "name": bname,
+                "mode": str((bmeta or {}).get("mode") or "tool"),
+                "description": str((bmeta or {}).get("description") or ""),
+                "tools": list((bmeta or {}).get("tools") or []),
+            })
+        snap["branches"] = branches
+        snap["test_server"] = self.test_server.status()
+        snap["project"] = self.active_project
+        return snap
+
+    def sleep_probe(self, params: dict[str, Any]) -> dict[str, Any]:
+        prompt = str(params.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("prompt is required")
+        srv_url, srv_key = self._live_server_endpoint()
+        if not srv_url:
+            raise ValueError("codi-server no está corriendo. Inicialo en el Paso 6 o desde el botón 'Iniciar servidor'.")
+        payload = {
+            "model": "codi",
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": int(params.get("max_tokens") or 160),
+            "stream": False,
+            "include_epistemic": True,
+            "include_telemetry": bool(params.get("include_telemetry", False)),
+        }
+        req = urllib.request.Request(
+            f"{srv_url}/v1/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {srv_key}",
+                "X-API-Key": srv_key,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        text = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        return {
+            "ok": True,
+            "prompt": prompt,
+            "output_text": text,
+            "codi_metrics": data.get("codi_metrics") or {},
+            "epistemic_telemetry": data.get("epistemic_telemetry") or (data.get("codi_metrics") or {}).get("epistemic_telemetry") or {},
+        }
+
+    def sleep_curate(self, params: dict[str, Any]) -> dict[str, Any]:
+        store = SleepStore(self.workdir)
+        raw_items = params.get("items")
+        if not isinstance(raw_items, list):
+            raw_items = [params]
+        saved: list[dict[str, Any]] = []
+        srv_url, srv_key = self._live_server_endpoint()
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            item = store.add_verified_item(
+                user_prompt=str(entry.get("user_prompt") or entry.get("prompt") or ""),
+                truth=str(entry.get("truth") or ""),
+                target_pack=str(entry.get("target_pack") or entry.get("branch") or "prose"),
+                pack_mode=str(entry.get("pack_mode") or "tool"),
+                recommended_level=str(entry.get("recommended_level") or "L2"),
+                episode_id=str(entry.get("episode_id") or ""),
+                verdict=str(entry.get("verdict") or "wrong"),
+                trust_tier=str(entry.get("trust_tier") or "tier_1"),
+                verifier=str(entry.get("verifier") or "operator"),
+                language=str(entry.get("language") or self.load_state().get("language") or "es_ar").split(",")[0].strip(),
+                diagnosis=str(entry.get("diagnosis") or ""),
+                source_regime=str(entry.get("source_regime") or ""),
+            )
+            saved.append(item)
+            ep_id = item.get("episode_id")
+            if ep_id and srv_url:
+                try:
+                    req = urllib.request.Request(
+                        f"{srv_url}/v1/epistemic/feedback",
+                        data=json.dumps({
+                            "episode_id": ep_id,
+                            "verdict": item["verdict"],
+                            "truth": item["truth"],
+                            "target_pack": item["target_pack"],
+                            "trust_tier": item["trust_tier"],
+                            "verifier": item["verifier"],
+                        }, ensure_ascii=False).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {srv_key}", "X-API-Key": srv_key},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req, timeout=5).read()
+                except Exception:
+                    pass
+        return {"ok": True, "saved_count": len(saved), "items": saved, "sleep_state": self.get_sleep_state()}
+
+    def sleep_assist(self, params: dict[str, Any]) -> dict[str, Any]:
+        tree_spec = self._read_json(self.workdir / "specs" / "tree_spec.json") or {}
+        tools_schema = self._read_json(self.workdir / "specs" / "tools_schema.json") or []
+        lang = str(params.get("language") or self.load_state().get("language") or "es_ar").split(",")[0].strip()
+        return sleep_assist_episode(
+            user_prompt=str(params.get("user_prompt") or params.get("prompt") or ""),
+            output_text=str(params.get("output_text") or ""),
+            epistemic=params.get("epistemic") if isinstance(params.get("epistemic"), dict) else {},
+            tree_spec=tree_spec,
+            tools_schema=tools_schema,
+            operator_note=str(params.get("operator_note") or ""),
+            language=lang,
+            api_base=str(params.get("api_base") or "").strip(),
+            api_key=str(params.get("api_key") or "").strip(),
+            model=str(params.get("model") or "").strip(),
+            extra_body=params.get("teacher_extra_body") if isinstance(params.get("teacher_extra_body"), dict) else None,
+        )
+
+    def _job_epistemic_cal(self, job: Job, params: dict[str, Any]) -> None:
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not bacodi or not Path(bacodi).is_file():
+            job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found."})
+            job.finish(1, {"error": "No valid .bacodi base model found"})
+            return
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        dev_raw = str(params.get("device") or params.get("device_index") or "0").strip()
+        dev_idx = dev_raw.split(":")[-1] if ":" in dev_raw else dev_raw
+        cmd = [
+            self.python_exe, "-u", str(SLEEP_SCRIPT), "calibrate",
+            "--project-dir", str(self.workdir),
+            "--base", base_model,
+            "--bacodi", bacodi,
+            "--device-index", str(int(dev_idx) if dev_idx.isdigit() else 0),
+            "--max-per-class", str(int(params.get("max_per_class") or 150)),
+            "--conformal-alpha", str(float(params.get("conformal_alpha") or 0.05)),
+            "--abtt-k", str(int(params.get("abtt_k") if params.get("abtt_k") is not None else 2)),
+        ]
+        rc = self._run_subprocess(job, cmd)
+        if rc == 0:
+            srv_url, srv_key = self._live_server_endpoint()
+            if srv_url:
+                try:
+                    req = urllib.request.Request(
+                        f"{srv_url}/v1/router/reload",
+                        data=json.dumps({"epistemic_cal": str((self.workdir / "routers" / "epistemic_cal.npz").resolve())}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {srv_key}", "X-API-Key": srv_key},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req, timeout=10).read()
+                    job.emit({"type": "log", "line": "[studio] Hot-reloaded epistemic_cal.npz on running codi-server."})
+                except Exception as exc:
+                    job.emit({"type": "log", "line": f"[studio] Warning: hot-reload epistemic_cal failed: {exc}"})
+        job.finish(rc, {"epistemic_calibration": self.get_sleep_state().get("epistemic_calibration")})
+
+    def _job_sleep_cycle(self, job: Job, params: dict[str, Any]) -> None:
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not bacodi or not Path(bacodi).is_file():
+            job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found."})
+            job.finish(1, {"error": "No valid .bacodi base model found"})
+            return
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        level = str(params.get("level") or "L2").strip().upper()
+        branch = str(params.get("branch") or "").strip()
+        device = str(params.get("device") or "cuda:0").strip()
+        srv_url, srv_key = self._live_server_endpoint()
+        cmd = [
+            self.python_exe, "-u", str(SLEEP_SCRIPT), "sleep",
+            "--project-dir", str(self.workdir),
+            "--base", base_model,
+            "--bacodi", bacodi,
+            "--level", level,
+            "--eta", str(float(params.get("eta") or 0.20)),
+            "--alpha-fwer", str(float(params.get("alpha_fwer") or 0.05)),
+            "--epochs", str(float(params.get("epochs") or 3.0)),
+            "--lr", str(float(params.get("lr") or 2e-4)),
+            "--device", device,
+        ]
+        if branch:
+            cmd.extend(["--branch", branch])
+        if params.get("new_branch_description"):
+            cmd.extend(["--new-branch-description", str(params["new_branch_description"])])
+        if params.get("new_branch_mode"):
+            cmd.extend(["--new-branch-mode", str(params["new_branch_mode"])])
+        if bool(params.get("strict_mcnemar", False)):
+            cmd.append("--strict-mcnemar")
+        if not bool(params.get("auto_hotswap", True)):
+            cmd.append("--no-hotswap")
+        if srv_url:
+            cmd.extend(["--live-server-url", srv_url, "--live-api-key", srv_key])
+        rc = self._run_subprocess(job, cmd, redact_flags={"--live-api-key"})
+        hist = SleepStore(self.workdir).load_history()
+        job.finish(rc, {"latest_cycle": hist[0] if hist else None})
 
     def _job_eval(self, job: Job, params: dict[str, Any]) -> None:
         bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
@@ -2049,6 +2446,14 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 self._send_json({"capacity_audit": app.compute_capacity_audit()})
                 return
 
+            if path == "/api/corpus-prompts":
+                self._send_json(app.get_corpus_prompts())
+                return
+
+            if path == "/api/sleep/state":
+                self._send_json(app.get_sleep_state())
+                return
+
             if path == "/api/tools/sample-prompts":
                 by_tool: dict[str, list[str]] = {}
                 for cand in (
@@ -2162,6 +2567,43 @@ def make_handler(app: StudioApp, api_token: str = ""):
                         api_key=str(body.get("api_key") or "").strip(),
                     )
                     self._send_json(res)
+                    return
+
+                if path == "/api/corpus-prompts/assist":
+                    body = self._read_json_body()
+                    res = app.assist_corpus_prompts(body)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/corpus-prompts/save":
+                    body = self._read_json_body()
+                    pack_obj = body.get("prompt_pack") if isinstance(body.get("prompt_pack"), dict) else body
+                    res = app.save_corpus_prompts(pack_obj)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/sleep/probe":
+                    body = self._read_json_body()
+                    res = app.sleep_probe(body)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/sleep/curate":
+                    body = self._read_json_body()
+                    res = app.sleep_curate(body)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/sleep/assist":
+                    body = self._read_json_body()
+                    res = app.sleep_assist(body)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/sleep/buffer/delete":
+                    body = self._read_json_body()
+                    ok = SleepStore(app.workdir).remove_buffer_item(str(body.get("id") or ""))
+                    self._send_json({"ok": ok, "sleep_state": app.get_sleep_state()})
                     return
 
                 if path == "/api/tools/assist-tree":
@@ -2368,6 +2810,9 @@ def make_handler(app: StudioApp, api_token: str = ""):
                         "backend": str(body.get("backend") or "auto"),
                         "toolpacks_dir": str(body.get("toolpacks_dir") or (app.workdir / "toolpacks")),
                         "router": str(body.get("router") or ""),
+                        "epistemic_cal": str(body.get("epistemic_cal") or (app.workdir / "routers" / "epistemic_cal.npz")),
+                        "episodes_jsonl": str(body.get("episodes_jsonl") or (app.workdir / "sleep" / "episodes.jsonl")),
+                        "device": int(body.get("device") or 0),
                         "no_prose": bool(body.get("no_prose", False)),
                         "filter_state": bool(body.get("filter_state", False)),
                         "banach_tau": float(body.get("banach_tau") if body.get("banach_tau") is not None else 0.70),

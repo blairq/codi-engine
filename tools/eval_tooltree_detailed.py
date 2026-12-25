@@ -70,12 +70,24 @@ def main() -> int:
             loaded.append(info)
         if args.router:
             if args.router.is_dir():
+                main_cand = args.router / "root.codirouter"
+                if main_cand.is_file():
+                    rt.load_router(main_cand)
+                    print(f"Cargado router principal: {main_cand.name}", flush=True)
                 for rf in sorted(args.router.glob("*.codirouter")):
-                    rt.load_router(rf)
-                    print(f"Cargado router MLP nodo: {rf.name}", flush=True)
+                    if rf.name.endswith("_k0.codirouter"):
+                        rt.load_anytime_k0_router(rf)
+                        print(f"Cargado router companion k=0: {rf.name}", flush=True)
+                    elif rf != main_cand:
+                        rt.load_router(rf)
+                        print(f"Cargado router nodo: {rf.name}", flush=True)
             else:
                 rt.load_router(args.router)
-                print(f"Cargado router MLP: {args.router}", flush=True)
+                print(f"Cargado router: {args.router}", flush=True)
+                k0_cand = args.router.parent / f"{args.router.stem}_k0.codirouter"
+                if k0_cand.is_file() and k0_cand != args.router:
+                    rt.load_anytime_k0_router(k0_cand)
+                    print(f"Cargado router companion k=0: {k0_cand.name}", flush=True)
         act_to_orig = None
         if args.constrained_schema:
             with BacodiFile(args.base_bacodi, verify_sha256=False) as bf:

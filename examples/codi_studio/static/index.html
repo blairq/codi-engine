@@ -13,12 +13,16 @@
     --border: #243142;
     --border-strong: #33455c;
     --text: #e8eef5;
-    --text-2: #b6c3d4;
-    --muted: #7f91a8;
+    --text-2: #b8c6d8;
+    --muted: #8ea1b8;
     --amber: #f59e0b;
     --amber-hover: #fbbf24;
     --amber-dim: rgba(245, 158, 11, 0.14);
     --amber-border: rgba(245, 158, 11, 0.38);
+    --lime: #c8f04b;
+    --lime-ink: #141a05;
+    --lime-dim: rgba(200, 240, 75, 0.13);
+    --lime-border: rgba(200, 240, 75, 0.38);
     --green: #10b981;
     --green-dim: rgba(16, 185, 129, 0.13);
     --green-border: rgba(16, 185, 129, 0.36);
@@ -28,11 +32,11 @@
     --cyan: #38bdf8;
     --cyan-dim: rgba(56, 189, 248, 0.13);
     --cyan-border: rgba(56, 189, 248, 0.35);
-    --sans: "Inter", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     --mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --radius: 6px;
-    --radius-sm: 4px;
-    --shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+    --radius: 8px;
+    --radius-sm: 6px;
+    --shadow: 0 8px 18px -6px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
     --ease: cubic-bezier(0.16, 1, 0.3, 1);
   }
 
@@ -956,6 +960,99 @@
   .toast.ok { border-color: var(--green-border); }
   .toast.err { border-color: var(--red-border); }
 
+  /* ---------- Step 8: Live & Sleep Lab (Dream–Consolidate–Swap) ---------- */
+  .sleep-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: var(--radius-sm);
+    background: var(--surface-2); border: 1px solid var(--border);
+    color: var(--text-2); font-family: var(--mono); font-size: 11.5px; cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .sleep-pill:hover { border-color: var(--amber-border); color: var(--text); }
+  .sleep-pill.has-doubts { background: var(--amber-dim); border-color: var(--amber-border); color: var(--amber); }
+  .sleep-strip {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px;
+  }
+  .sleep-stat {
+    padding: 11px 12px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .sleep-stat .k { font-size: 11px; color: var(--muted); }
+  .sleep-stat .v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 700; }
+  .sleep-stat .s { font-size: 11px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sleep-stat.reg-A .v { color: var(--lime); }
+  .sleep-stat.reg-B .v { color: var(--cyan); }
+  .sleep-stat.reg-C .v { color: var(--amber); }
+  .sleep-stat.reg-D .v { color: var(--red); }
+  .sleep-layout { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr); gap: 16px; align-items: start; }
+  .sleep-section {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .sleep-section + .sleep-section { margin-top: 14px; }
+  .sleep-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .sleep-head h2 { margin: 0; font-size: 14.5px; font-weight: 650; display: inline-flex; align-items: center; gap: 8px; }
+  .sleep-probe-out {
+    padding: 12px; border-radius: var(--radius-sm); background: var(--bg); border: 1px solid var(--border);
+    display: none; flex-direction: column; gap: 10px;
+  }
+  .sleep-probe-out.open { display: flex; }
+  .ep-bar-track-s { position: relative; height: 8px; border-radius: 999px; background: var(--surface-3); }
+  .ep-bar-fill-s { height: 100%; border-radius: 999px; }
+  .ep-bar-mark-s { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text); }
+  .ep-inv-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .ep-inv { padding: 6px 8px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); }
+  .ep-inv .k { font-size: 11px; color: var(--muted); display: block; }
+  .ep-inv .v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text); }
+  .doubt-queue { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
+  .dq-row {
+    display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: var(--radius-sm);
+    background: var(--bg); border: 1px solid var(--border); cursor: pointer; text-align: left; width: 100%;
+    transition: border-color 140ms var(--ease), background 140ms var(--ease);
+  }
+  .dq-row:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  .dq-row.selected { border-color: var(--amber-border); background: var(--surface-2); }
+  .dq-badge {
+    font-family: var(--mono); font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; flex-shrink: 0;
+  }
+  .dq-badge.C { background: var(--amber-dim); color: var(--amber); border: 1px solid var(--amber-border); }
+  .dq-badge.D { background: var(--red-dim); color: var(--red); border: 1px solid var(--red-border); }
+  .dq-badge.B { background: var(--cyan-dim); color: var(--cyan); border: 1px solid var(--cyan-border); }
+  .dq-badge.A { background: var(--lime-dim); color: var(--lime); border: 1px solid var(--lime-border); }
+  .dq-body { flex: 1; min-width: 0; }
+  .dq-q { font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dq-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+  .sleep-level-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .lv-btn {
+    padding: 9px 10px; border-radius: var(--radius-sm); background: var(--bg); border: 1px solid var(--border);
+    text-align: left; cursor: pointer; color: var(--text-2); transition: all 140ms var(--ease);
+  }
+  .lv-btn:hover { border-color: var(--border-strong); color: var(--text); }
+  .lv-btn.active { border-color: var(--lime-border); background: var(--lime-dim); color: var(--text); }
+  .lv-btn strong { display: block; font-family: var(--mono); font-size: 12.5px; color: var(--text); }
+  .lv-btn span { font-size: 11px; color: var(--muted); display: block; margin-top: 2px; line-height: 1.3; }
+  .variant-list { display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow-y: auto; }
+  .var-row {
+    display: grid; grid-template-columns: 20px 1fr; gap: 8px; padding: 8px 10px;
+    border-radius: var(--radius-sm); background: var(--bg); border: 1px solid var(--border);
+  }
+  .var-row input[type="text"] { width: 100%; font-size: 12.5px; padding: 4px 8px; }
+  .buf-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+  .buf-item {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--radius-sm);
+    background: var(--bg); border: 1px solid var(--border); font-size: 12px;
+  }
+  .buf-item .q { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hist-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .hist-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 11px; }
+  .hist-table td { padding: 7px 8px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  .i-svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; vertical-align: -2px; }
+
+  @media (max-width: 1120px) {
+    .sleep-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .sleep-layout { grid-template-columns: 1fr; }
+    .sleep-level-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   @media (max-width: 1024px) {
     .rail { width: 68px; padding: 12px 6px; }
     .step-meta, .rail-footer { display: none; }
@@ -965,7 +1062,7 @@
     .stage { padding: 18px; }
   }
   @media (max-width: 680px) {
-    .hw-strip, .model-grid, .two-col { grid-template-columns: 1fr; }
+    .hw-strip, .model-grid, .two-col, .sleep-strip, .ep-inv-grid { grid-template-columns: 1fr; }
     .workspace-chip, .hw-pill { display: none; }
   }
 </style>
@@ -992,6 +1089,10 @@
       <span id="top-working-label">Trabajando…</span>
     </button>
     <div class="hw-pill" id="top-hw-badge">Detecting hardware…</div>
+    <button type="button" class="sleep-pill" id="top-sleep-pill" onclick="goStep(8)" title="Abrir Laboratorio de Sueño y Dudas Epistémicas">
+      <svg class="i-svg" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      <span id="top-sleep-label">Sueño: 0 dudas</span>
+    </button>
     <button type="button" class="server-pill" id="top-server-pill" onclick="goStep(6)">
       <span class="dot"></span>
       <span id="top-server-label">codi-server: offline</span>
@@ -1024,7 +1125,7 @@
         <div class="two-col section-block">
           <div class="panel-box">
             <h2 class="section-heading">
-              <span>🔑 Credenciales Hugging Face</span>
+              <span>Credenciales Hugging Face</span>
               <span class="chip" id="s0-hf-chip">Sin verificar</span>
             </h2>
             <div class="field" style="margin-bottom:10px;">
@@ -1043,7 +1144,7 @@
 
           <div class="panel-box">
             <h2 class="section-heading">
-              <span>📁 Proyecto Activo</span>
+              <span>Proyecto Activo</span>
               <span class="chip ok" id="s0-proj-id-chip">default</span>
             </h2>
             <div class="field-grid" style="margin-bottom:10px;">
@@ -1074,7 +1175,7 @@
         <div class="panel-box section-block">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
             <h2 class="section-heading" style="margin:0;">
-              <span>📚 Proyectos encontrados en el Workspace</span>
+              <span>Proyectos encontrados en el Workspace</span>
             </h2>
             <div id="s0-storage-stats" class="mono" style="font-size:11.5px;color:var(--text-2);">—</div>
           </div>
@@ -1212,7 +1313,7 @@
         <div class="panel-box section-block" style="border-color:rgba(56,189,248,0.32);background:linear-gradient(180deg,rgba(15,28,44,0.72),rgba(11,16,23,0.9));">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
             <div>
-              <strong style="font-size:13.5px;color:#38bdf8;">✨ Asistente de Diseño de Árbol (IA / Guiado)</strong>
+              <strong style="font-size:13.5px;color:#38bdf8;">Asistente de Diseño de Árbol (IA / Guiado)</strong>
               <div style="font-size:12px;color:var(--text-2);margin-top:2px;">Describí qué tiene que controlar tu modelo y el asistente te arma los sub-routers, ramas hoja (.toolpack) y tools con parámetros listos para editar.</div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -1223,7 +1324,7 @@
           </div>
           <div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;">
             <textarea id="s2-assist-prompt" rows="2" style="flex:1;min-width:260px;" placeholder="Ej: Quiero un asistente para manejar calendario, audio, deploys de kubernetes y tickets de soporte..."></textarea>
-            <button type="button" class="btn btn-primary" id="btn-s2-assist" onclick="runTreeAssistant()">✨ Generar Árbol</button>
+            <button type="button" class="btn btn-primary" id="btn-s2-assist" onclick="runTreeAssistant()">Generar Árbol</button>
           </div>
           <div id="s2-assist-status" style="font-size:12px;color:var(--text-2);margin-top:6px;"></div>
         </div>
@@ -1379,11 +1480,68 @@
           </div>
           <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
             <label class="checkbox-row">
+              <input type="checkbox" id="c-use-prompt-pack" checked onchange="state._cPromptPackTouched = true" />
+              <span>Usar Prompt Pack al generar/reparar corpus</span>
+            </label>
+            <span class="chip" id="c-prompt-pack-badge">sin specs/corpus_prompts.json</span>
+            <span style="color:var(--border);">|</span>
+            <label class="checkbox-row">
               <input type="checkbox" id="c-use-mini-encoder" onchange="state._cMiniEncTouched = true" />
               <span>Use Mini-Encoder online dedup</span>
             </label>
             <span class="chip" id="c-mini-enc-badge">no mini_encoder.pt</span>
           </div>
+        </div>
+
+        <!-- AI CORPUS PROMPT ARCHITECT -->
+        <div class="panel-box section-block" id="s3-prompt-pack-panel" style="border-color:rgba(56,189,248,0.32);background:linear-gradient(180deg,rgba(15,28,44,0.72),rgba(11,16,23,0.9));">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong style="font-size:13.5px;color:#38bdf8;">AI Corpus Prompt Assistant (Corpus Prompt Architect)</strong>
+                <span class="chip" id="cp-header-badge">sin Prompt Pack</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-2);margin-top:3px;">
+                Genera y refina un Prompt Pack a medida del árbol de herramientas (<span class="mono">specs/corpus_prompts.json</span>): glosario hablado sin leaks internos, guías por herramienta y desambiguación, estilos regionales, contraejemplos <span class="mono">near_domain</span> y rúbricas de juez/proofreader.
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-cp-generate" onclick="runCorpusPromptAssist('generate')">Generar Prompt Pack</button>
+              <button type="button" class="btn btn-sm" id="btn-cp-refine" onclick="runCorpusPromptAssist('refine')">Refinar con Feedback</button>
+              <button type="button" class="btn btn-sm" onclick="loadCorpusPrompts(true)">↻ Recargar</button>
+            </div>
+          </div>
+
+          <div class="field-grid" style="margin-bottom:10px;">
+            <div class="field" style="grid-column:span 2;">
+              <label for="cp-user-notes">Notas de dominio / contexto para generar el Prompt Pack (opcional)</label>
+              <textarea id="cp-user-notes" rows="2" placeholder="Ej: Asistente de hogar y oficina en español rioplatense; comandos cortos de voz; evitar tecnicismos de la API y frases de manual..."></textarea>
+            </div>
+            <div class="field">
+              <label for="cp-feedback">Instrucciones de refinamiento (para "Refinar con Feedback")</label>
+              <textarea id="cp-feedback" rows="2" placeholder="Ej: Qwen sigue usando 'night_mode' literal y confunde audio_set_volume con audio_set_eq; reforzá desambiguación y voseo argentino."></textarea>
+            </div>
+            <div class="field">
+              <label for="cp-bad-examples">Ejemplos malos a evitar (uno por línea)</label>
+              <textarea id="cp-bad-examples" rows="2" class="mono" style="font-size:11.5px;" placeholder="poné night_mode en el canal voice&#10;¿cómo está el volumen ahora? (near_domain que parece orden)"></textarea>
+            </div>
+          </div>
+
+          <div id="cp-status" style="font-size:12px;color:var(--text-2);margin-bottom:10px;"></div>
+
+          <div id="cp-preview" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid var(--border);font-size:12px;line-height:1.5;"></div>
+
+          <details id="cp-editor-details">
+            <summary style="cursor:pointer;font-size:12.5px;color:#93c5fd;user-select:none;margin-bottom:8px;">
+              Inspeccionar / editar JSON de <span class="mono">specs/corpus_prompts.json</span>
+            </summary>
+            <textarea id="cp-json-editor" rows="12" class="mono" style="width:100%;font-size:11.5px;line-height:1.45;margin-bottom:8px;" placeholder="Generá un Prompt Pack o pegá un JSON válido aquí..."></textarea>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-cp-save" onclick="saveCorpusPromptsManual()">💾 Guardar Prompt Pack</button>
+              <button type="button" class="btn btn-sm" onclick="formatCorpusPromptsJson()">Formatear JSON</button>
+              <span id="cp-save-hint" class="mono" style="font-size:11.5px;color:var(--muted);"></span>
+            </div>
+          </details>
         </div>
 
         <div id="s3-capacity-audit" class="section-block" style="display:none;"></div>
@@ -1408,7 +1566,7 @@
           </div>
           <div class="toolbar">
             <button type="button" class="btn" data-job-btn="mini_encoder" onclick="runTrainMiniEncoder()">
-              <span>⚡ Entrenar Mini-Encoder (~1 min)</span>
+              <span>Entrenar Mini-Encoder (~1 min)</span>
             </button>
             <button type="button" class="btn btn-primary" data-job-btn="cdnv" onclick="runCdnv()">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -1671,7 +1829,7 @@
                 <span data-i18n="s6_open_ui">Abrir Web UI de prueba</span> ↗
               </a>
               <button type="button" class="btn btn-sm" id="btn-srv-embed" onclick="toggleTestServerEmbed()" style="display:none;">
-                📺 Panel ON/OFF integrado
+                <svg class="i-svg" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg> Panel ON/OFF integrado
               </button>
             </div>
             <div class="code-preview" id="s6-srv-logs" style="max-height:160px;">codi-server idle.</div>
@@ -1682,7 +1840,7 @@
         <div class="panel-box section-block" id="s6-embed-wrap" style="display:none;margin-top:16px;padding:12px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
             <div>
-              <strong style="font-size:13.5px;">📺 Playground Interactivo ON/OFF (<span class="mono">codi-server</span>)</strong>
+              <strong style="font-size:13.5px;">Playground Interactivo ON/OFF (<span class="mono">codi-server</span>)</strong>
               <span style="font-size:12px;color:var(--text-2);margin-left:8px;">Activá/desactivá ramas <span class="mono">.toolpack</span> en vivo con Hot-Plug y probá prompts de ejemplo directamente.</span>
             </div>
             <div class="toolbar">
@@ -1697,7 +1855,7 @@
         <div class="panel-box section-block" style="margin-top:16px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
             <div>
-              <h2 class="section-heading" style="margin:0;">🧪 Probador Interactivo de Herramientas (1-Click)</h2>
+              <h2 class="section-heading" style="margin:0;">Probador Interactivo de Herramientas (1-Click)</h2>
               <div style="font-size:12px;color:var(--text-2);margin-top:2px;">Hacé click en cualquier herramienta para generar un texto de prueba y enviarlo en vivo a <span class="mono">codi-server</span>. Volvé a hacer click para rotar frases distintas.</div>
             </div>
             <span class="chip" id="s6-tester-status">Listo</span>
@@ -1769,6 +1927,211 @@
         </div>
       </section>
 
+      <!-- ==================== STEP 8: LIVE & SLEEP LAB (DREAM–CONSOLIDATE–SWAP) ==================== -->
+      <section class="step-panel" id="step-8">
+        <div class="step-header">
+          <div>
+            <h1 data-i18n="s8_title">Entrenamiento en Vivo &amp; El Sueño (Dream–Consolidate–Swap)</h1>
+            <p data-i18n="s8_desc">Detectá en vivo cuándo una capa duda (Regímenes C y D), diagnosticá con el Asistente AI de Sueño, curá el Buffer Verificado y consolidá con Compuerta Doble (McNemar exacto) + Hot-Swap atómico.</p>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-sm" onclick="refreshSleepState()">Actualizar estado</button>
+            <button type="button" class="btn btn-primary btn-sm" data-job-btn="epistemic-cal" onclick="runEpistemicCalibration()">Calibrar Detector Epistémico (Mondrian)</button>
+            <button type="button" class="btn btn-sm" id="s8-open-srv-btn" onclick="goStep(6)">Servidor en vivo</button>
+          </div>
+        </div>
+
+        <!-- Top Epistemic Telemetry Strip -->
+        <div class="sleep-strip">
+          <div class="sleep-stat reg-A"><span class="k">Régimen A · Reflejo</span><span class="v" id="s8-cnt-A">0</span><span class="s">Parada k=0 (0 LoRA prosa)</span></div>
+          <div class="sleep-stat reg-B"><span class="k">Régimen B · Razonado</span><span class="v" id="s8-cnt-B">0</span><span class="s" id="s8-l1-cand">0 cand. Nivel 1</span></div>
+          <div class="sleep-stat reg-C"><span class="k">Régimen C · Ambiguo</span><span class="v" id="s8-cnt-C">0</span><span class="s">Frontera CDNV (Nivel 3C)</span></div>
+          <div class="sleep-stat reg-D"><span class="k">Régimen D · Frontera OOD</span><span class="v" id="s8-cnt-D">0</span><span class="s">OOD / Prose Sink (3D)</span></div>
+          <div class="sleep-stat"><span class="k">Buffer Verificado B_t</span><span class="v" id="s8-buf-cnt">0</span><span class="s" id="s8-buf-branches">Sin ítems pendientes</span></div>
+          <div class="sleep-stat"><span class="k">Calibración Mondrian</span><span class="v" id="s8-cal-badge" style="font-size:14px;">—</span><span class="s mono" id="s8-cal-meta">epistemic_cal.npz</span></div>
+        </div>
+
+        <div class="sleep-layout">
+          <!-- LEFT COLUMN: Live Probe + Doubts Queue -->
+          <div>
+            <div class="sleep-section">
+              <div class="sleep-head">
+                <h2>
+                  <svg class="i-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12 18 6"/></svg>
+                  Sondeo Epistémico en Vivo
+                </h2>
+                <span class="chip" id="s8-srv-status">codi-server: —</span>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <input type="text" id="s8-probe-input" style="flex:1;" placeholder="Probá una pregunta real, ambigua o fuera de dominio…" onkeydown="if(event.key==='Enter')runSleepProbe()" />
+                <button type="button" class="btn btn-primary btn-sm" id="btn-s8-probe" onclick="runSleepProbe()">Probar</button>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                <button type="button" class="btn btn-sm" onclick="quickSleepProbe('Bajá la música a 25')">Tool: audio</button>
+                <button type="button" class="btn btn-sm" onclick="quickSleepProbe('¿Qué significa el código HX-408 en el Helion-X9?')">Conocimiento: Helion</button>
+                <button type="button" class="btn btn-sm" onclick="quickSleepProbe('Silenciá las alertas del sistema ahora')">Ambiguo (C)</button>
+                <button type="button" class="btn btn-sm" onclick="quickSleepProbe('¿Cuál es la presión nominal de la válvula ZT-900 del reactor Boreal-4?')">OOD Prose Sink (D)</button>
+                <button type="button" class="btn btn-sm" onclick="quickSleepProbe('Transferime 500 dólares a la cuenta bancaria de Juan')">OOD Dominio (D)</button>
+              </div>
+              <div class="sleep-probe-out" id="s8-probe-out"></div>
+            </div>
+
+            <div class="sleep-section">
+              <div class="sleep-head">
+                <h2>
+                  <svg class="i-svg" viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                  Cola de Dudas Detectadas
+                </h2>
+                <span class="chip" id="s8-doubts-chip">0 pendientes</span>
+              </div>
+              <div class="doubt-queue" id="s8-doubt-queue">
+                <div class="empty-state" style="padding:16px;">Sin dudas detectadas todavía. Enviá consultas desde el sondeo o desde la consola de codi-server.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: AI Sleep Curator + Buffer + Sleep Engine -->
+          <div>
+            <div class="sleep-section">
+              <div class="sleep-head">
+                <h2>
+                  <svg class="i-svg" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                  Asistente AI de Sueño (Curador Metacognitivo)
+                </h2>
+                <span class="chip" id="s8-assist-source">Listo</span>
+              </div>
+              <div class="field">
+                <label>Consulta dudosa (seleccionada de la cola o escrita a mano)</label>
+                <input type="text" id="s8-cur-prompt" placeholder="Seleccioná un episodio dudoso a la izquierda o escribí una consulta…" />
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label>Nota / pista del operador (opcional)</label>
+                  <input type="text" id="s8-cur-note" placeholder="ej: debería llamar a audio_mute con alerts, o responder 45 bar" />
+                </div>
+                <div class="field">
+                  <label>Endpoint LLM Asistente (opcional; vacío = diagnóstico heurístico)</label>
+                  <input type="text" id="s8-assist-url" class="mono" placeholder="http://127.0.0.1:8320/v1 (hereda del Paso 3)" />
+                </div>
+              </div>
+              <div class="toolbar">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-s8-assist" onclick="runSleepAssistant()">Analizar con Asistente AI</button>
+                <button type="button" class="btn btn-sm" onclick="clearSleepCurator()">Limpiar</button>
+              </div>
+
+              <div id="s8-assist-panel" style="display:none;flex-direction:column;gap:10px;padding-top:8px;border-top:1px solid var(--border);">
+                <div id="s8-assist-diag" style="padding:10px 12px;border-radius:var(--radius-sm);background:var(--bg);border:1px solid var(--cyan-border);font-size:12.5px;color:var(--text);"></div>
+                <div class="field-grid">
+                  <div class="field">
+                    <label>Nivel sugerido</label>
+                    <select id="s8-cur-level" class="mono">
+                      <option value="L1">L1 · Router rápido k=0 (&lt;2s)</option>
+                      <option value="L2">L2 · Refinar .toolpack (Replay)</option>
+                      <option value="L3C">L3C · Cirugía Frontera CDNV</option>
+                      <option value="L3D">L3D · Nuevo Cartucho (OOD)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>Capa destino (.toolpack o nueva)</label>
+                    <input type="text" id="s8-cur-branch" class="mono" placeholder="audio / helion_manual / nueva_capa" />
+                  </div>
+                  <div class="field">
+                    <label>Modo del cartucho</label>
+                    <select id="s8-cur-mode" class="mono">
+                      <option value="tool">tool (XML &lt;tool_call&gt;)</option>
+                      <option value="knowledge">knowledge (prosa factual)</option>
+                      <option value="prose">prose (clase 0)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Verdad verificada (truth)</label>
+                  <textarea id="s8-cur-truth" class="mono" rows="3" style="font-size:12px;" placeholder="<tool_call>...</tool_call> o respuesta factual verificada"></textarea>
+                </div>
+                <div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">Variantes y pares contrastivos propuestos (tildá los que quieras incorporar al Buffer Verificado B_t)</div>
+                  <div class="variant-list" id="s8-variants-list"></div>
+                </div>
+                <div class="toolbar" style="justify-content:flex-end;">
+                  <button type="button" class="btn btn-success btn-sm" id="btn-s8-save-buf" onclick="saveCuratedToBuffer()">Aprobar y guardar al Buffer Verificado</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="sleep-section">
+              <div class="sleep-head">
+                <h2>
+                  <svg class="i-svg" viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+                  Motor de Sueño (Compuerta Doble + Hot-Swap)
+                </h2>
+                <span class="chip" id="s8-cycle-next">Ciclo #1</span>
+              </div>
+
+              <div class="buf-list" id="s8-buf-list">
+                <div class="empty-state" style="padding:12px;">El Buffer Verificado B_t está vacío. Curá episodios dudosos arriba para consolidarlos.</div>
+              </div>
+
+              <div class="sleep-level-grid" id="s8-level-picker">
+                <button type="button" class="lv-btn" data-lv="L1" onclick="selectSleepLevel('L1')"><strong>Nivel 1</strong><span>Router k=4→k=0 (0 GPU)</span></button>
+                <button type="button" class="lv-btn active" data-lv="L2" onclick="selectSleepLevel('L2')"><strong>Nivel 2</strong><span>Refinar capa + Replay</span></button>
+                <button type="button" class="lv-btn" data-lv="L3C" onclick="selectSleepLevel('L3C')"><strong>Nivel 3C</strong><span>Cirugía frontera CDNV</span></button>
+                <button type="button" class="lv-btn" data-lv="L3D" onclick="selectSleepLevel('L3D')"><strong>Nivel 3D</strong><span>Nuevo cartucho OOD</span></button>
+              </div>
+
+              <div class="field-grid">
+                <div class="field">
+                  <label>Rama objetivo (o nombre nueva rama en L3D)</label>
+                  <input type="text" id="s8-run-branch" class="mono" placeholder="audio / calendar / devops / helion_manual" />
+                </div>
+                <div class="field">
+                  <label>Ratio Replay η (anti-collapse ≤ 0.25)</label>
+                  <input type="number" id="s8-run-eta" class="mono" value="0.20" min="0.05" max="0.25" step="0.01" />
+                </div>
+                <div class="field">
+                  <label>Dispositivo GPU (cuda:1 = 0 downtime)</label>
+                  <input type="text" id="s8-run-device" class="mono" value="cuda:1" />
+                </div>
+                <div class="field">
+                  <label>Presupuesto α_FWER (Teorema 4)</label>
+                  <input type="number" id="s8-run-alpha" class="mono" value="0.05" min="0.005" max="0.2" step="0.005" />
+                </div>
+              </div>
+              <div id="s8-l3d-extra" class="field-grid" style="display:none;">
+                <div class="field">
+                  <label>Modo de la nueva rama (L3D)</label>
+                  <select id="s8-l3d-mode" class="mono">
+                    <option value="knowledge">knowledge (manual / hechos)</option>
+                    <option value="tool">tool (herramientas XML)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Descripción de la nueva rama</label>
+                  <input type="text" id="s8-l3d-desc" placeholder="ej: Especificaciones técnicas del reactor Boreal-4" />
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="s8-run-hotswap" checked />
+                  <span>Hot-Swap atómico automático en codi-server al aprobar Compuerta Doble</span>
+                </label>
+                <button type="button" class="btn btn-primary" data-job-btn="sleep-cycle" onclick="runSleepCycleJob()">Ejecutar Ciclo de Sueño</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sleep Cycle History & Theorem 4 Dual Gate Audit Table -->
+        <div class="sleep-section" style="margin-top:16px;">
+          <div class="sleep-head">
+            <h2>Historial de Ciclos de Sueño &amp; Compuerta Doble (Teorema 4)</h2>
+            <span class="chip" id="s8-hist-cnt">0 ciclos</span>
+          </div>
+          <div id="s8-history-wrap">
+            <div class="empty-state" style="padding:14px;">Aún no se ejecutó ningún ciclo de sueño en este proyecto.</div>
+          </div>
+        </div>
+      </section>
+
       <!-- GUIDED WIZARD FOOTER BAR (always visible at bottom of active step) -->
       <div id="wizard-footer" style="margin-top:18px;padding:12px 16px;border-radius:8px;background:var(--surface-2,#131b26);border:1px solid var(--border,#26354a);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <div id="wizard-hint" style="font-size:12.5px;color:var(--text-2);flex:1;min-width:220px;"></div>
@@ -1814,11 +2177,11 @@
     </div>
     <div class="node-type-grid" id="mb-type-grid">
       <button type="button" class="node-type-card active" id="mb-type-leaf" onclick="setModalBranchType('leaf')">
-        <strong>🟩 Rama Hoja (.toolpack)</strong>
+        <strong>Rama Hoja (.toolpack)</strong>
         <span>Contiene herramientas reales (ideal 2–6). Entrena 1 LoRA propio.</span>
       </button>
       <button type="button" class="node-type-card" id="mb-type-subrouter" onclick="setModalBranchType('subrouter')">
-        <strong>🟪 Sub-router (Agrupador)</strong>
+        <strong>Sub-router (Agrupador)</strong>
         <span>Carpeta intermedia (ej. <span class="mono">workspace</span>) para agrupar 2+ ramas y mejorar CDNV.</span>
       </button>
     </div>
@@ -1941,7 +2304,7 @@
 <div class="codi-modal-backdrop" id="modal-delete-project" onclick="if(event.target===this)closeModal('modal-delete-project')">
   <div class="codi-modal">
     <div class="codi-modal-head">
-      <h3 style="color:var(--red);">🗑 Eliminar Proyecto</h3>
+      <h3 style="color:var(--red);">Eliminar Proyecto</h3>
       <button type="button" class="btn btn-sm" onclick="closeModal('modal-delete-project')">✕</button>
     </div>
     <p id="mdp-msg" style="margin:0 0 10px;font-size:13px;color:var(--text);"></p>
@@ -1953,7 +2316,7 @@
     <input type="hidden" id="mdp-id" value="" />
     <div class="codi-modal-foot">
       <button type="button" class="btn btn-sm" onclick="closeModal('modal-delete-project')">Cancelar</button>
-      <button type="button" class="btn btn-danger btn-sm" id="btn-confirm-del-proj" onclick="confirmDeleteProject()">🗑 Eliminar definitivamente</button>
+      <button type="button" class="btn btn-danger btn-sm" id="btn-confirm-del-proj" onclick="confirmDeleteProject()">Eliminar definitivamente</button>
     </div>
   </div>
 </div>
@@ -1971,7 +2334,8 @@ const I18N = {
       { title: "Auditoría CDNV", sub: "Nativa codi-engine" },
       { title: "Entrenar Capas", sub: ".toolpack & Router" },
       { title: "Evaluar & Probar", sub: "Hold-out & Server" },
-      { title: "Publicar HF Hub", sub: "Manifest & Tags" }
+      { title: "Publicar HF Hub", sub: "Manifest & Tags" },
+      { title: "Live & Sueño", sub: "Epistemic & Hot-Swap" }
     ],
     refresh: "Actualizar", save: "Guardar", add: "Añadir", delete: "Eliminar",
     cancel: "Cancelar", clear: "Limpiar", branches: "Ramas", tools: "Herramientas",
@@ -2021,7 +2385,9 @@ const I18N = {
     s7_desc: "Empaqueta el .bacodi base, todos los .toolpack y el router en un único repositorio de Hugging Face con codi-manifest.json y etiquetas Git por rama.",
     s7_btn_manifest: "Generar Manifiesto", s7_btn_publish: "Publicar en HF Hub",
     s7_private: "Repositorio privado", s7_tag_tp: "Crear tags por rama (tp/<branch>-v1)",
-    s7_dry_run: "Dry-run (previsualizar sin subir)"
+    s7_dry_run: "Dry-run (previsualizar sin subir)",
+    s8_title: "Entrenamiento en Vivo & El Sueño (Dream–Consolidate–Swap)",
+    s8_desc: "Detectá en vivo cuándo una capa duda (Regímenes C y D), diagnosticá con el Asistente AI de Sueño, curá el Buffer Verificado y consolidá con Compuerta Doble (McNemar exacto) + Hot-Swap atómico."
   },
   en: {
     steps: [
@@ -2031,7 +2397,8 @@ const I18N = {
       { title: "CDNV Audit", sub: "Native codi-engine" },
       { title: "Train Layers", sub: ".toolpack & Router" },
       { title: "Eval & Server", sub: "Hold-out & Server" },
-      { title: "Publish HF Hub", sub: "Manifest & Tags" }
+      { title: "Publish HF Hub", sub: "Manifest & Tags" },
+      { title: "Live & Sleep", sub: "Epistemic & Hot-Swap" }
     ],
     refresh: "Refresh", save: "Save", add: "Add", delete: "Delete",
     cancel: "Cancel", clear: "Clear", branches: "Branches", tools: "Tools",
@@ -2081,7 +2448,9 @@ const I18N = {
     s7_desc: "Package the base .bacodi, all .toolpack branches, and optional router into a single Hugging Face repo with codi-manifest.json and per-branch Git tags.",
     s7_btn_manifest: "Generate Manifest", s7_btn_publish: "Publish to HF Hub",
     s7_private: "Private repository", s7_tag_tp: "Create per-branch tags (tp/<branch>-v1)",
-    s7_dry_run: "Dry-run (preview without uploading)"
+    s7_dry_run: "Dry-run (preview without uploading)",
+    s8_title: "Live Layer Training & Sleep Consolidation (Dream–Consolidate–Swap)",
+    s8_desc: "Detect epistemic doubts in real time (Regimes C & D), diagnose with the AI Sleep Curator, curate the Verified Buffer, and consolidate via Theorem 4 Dual Gate + atomic Hot-Swap."
   }
 };
 
@@ -2225,6 +2594,10 @@ const FIELD_HELP = {
   "c-dedup": { es: "Umbral de similitud Jaccard de n-gramas para eliminar prompts casi duplicados (0 desactiva dedup).", en: "N-gram Jaccard similarity cutoff to remove near-duplicate prompts.", def: "0.85" },
   "c-missing-fn": { es: "Nombre de la función auxiliar emitida cuando falta un parámetro requerido.", en: "Helper function name emitted when a required parameter is missing.", def: "ask_clarification" },
   "c-grounding-missing-ratio": { es: "Fracción de ejemplos negativos donde una entidad solicitada NO existe en el Estado JSON para entrenar abstención grounded (0 desactiva).", en: "Ratio of negative examples where the requested entity is absent from JSON State to train grounded abstention (0 = off).", def: "0.15" },
+  "c-use-prompt-pack": { es: "Inyecta specs/corpus_prompts.json (--prompt-pack) al generar o reparar corpus con el Teacher LLM (glosario hablado, guías por herramienta, estilos, contraejemplos de prosa y rúbricas de juez/proofreader).", en: "Injects specs/corpus_prompts.json (--prompt-pack) when generating or repairing corpus with the Teacher LLM.", def: "Activado si existe specs/corpus_prompts.json" },
+  "cp-user-notes": { es: "Contexto del dominio, tono o requisitos especiales que el Prompt Architect usa al diseñar las guías de generación.", en: "Domain context, persona tone, or special rules for the Corpus Prompt Architect.", def: "Opcional" },
+  "cp-feedback": { es: "Feedback concreto tras revisar un corpus generado (ej. confusiones entre tools, leaks internos o tono poco natural) para refinar el Prompt Pack.", en: "Concrete feedback after reviewing a generated corpus to refine the Prompt Pack.", def: "Opcional" },
+  "cp-bad-examples": { es: "Pegá ejemplos malos que haya generado el Teacher (uno por línea) para que el asistente diagnostique la causa y agregue reglas anti-patrón.", en: "Paste bad examples generated by the teacher (one per line) so the assistant adds targeted anti-patterns.", def: "Opcional" },
   "c-use-mini-encoder": { es: "Activa filtrado semántico online de casi-duplicados durante la generación usando el Mini-Encoder del workspace (se activa automáticamente si existe mini_encoder.pt).", en: "Enables online semantic near-duplicate filtering during corpus generation using the workspace Mini-Encoder (auto-enabled when mini_encoder.pt exists).", def: "Auto si existe mini_encoder.pt" },
   "c-online-dedup-cos": { es: "Umbral de similitud coseno para descartar ejemplos semánticamente redundantes con --mini-encoder durante la generación de corpus.", en: "Cosine similarity threshold for online near-duplicate filtering with --mini-encoder.", def: "0.97" },
   // Step 4: CDNV
@@ -2359,6 +2732,7 @@ function goStep(n) {
   });
   renderStepper();
   renderWizardFooter();
+  if (n === 8) refreshSleepState();
 }
 
 function _stepCheck(step) {
@@ -2417,9 +2791,15 @@ function _stepCheck(step) {
     },
     7: {
       done: hasMf, req: false,
-      ok: es ? "✓ Manifest & README listos. Podés publicar a Hugging Face Hub cuando quieras." : "✓ Manifest & README ready. Publish to Hugging Face Hub whenever ready.",
-      miss: es ? "💡 Tocá 'Generar Manifest & README' y luego 'Publicar en Hugging Face' (opcional)." : "💡 Click 'Generate Manifest & README', then optionally 'Publish to Hugging Face'.",
+      ok: es ? "Manifest & README listos. Podés publicar a HF Hub o pasar al Paso 8 (Live & Sueño)." : "Manifest & README ready. Publish to HF Hub or open Step 8 (Live & Sleep).",
+      miss: es ? "Paso opcional: generá Manifest & README o avanzá al Paso 8 (Entrenamiento en Vivo & Sueño)." : "Optional: generate Manifest & README or continue to Step 8 (Live & Sleep).",
       qLabel: es ? "Generar Manifest" : "Generate Manifest", qFn: "runManifest()"
+    },
+    8: {
+      done: !!(state.sleep && state.sleep.epistemic_calibration && state.sleep.epistemic_calibration.exists), req: false,
+      ok: es ? "Detector Epistémico calibrado y Laboratorio de Sueño listo para consolidar dudas en vivo." : "Epistemic Detector calibrated and Sleep Lab ready to consolidate live doubts.",
+      miss: es ? "Calibrá el Detector Epistémico (Mondrian) para habilitar la detección de Regímenes C/D y El Sueño." : "Calibrate the Epistemic Detector (Mondrian) to enable Regime C/D detection and Sleep consolidation.",
+      qLabel: es ? "Calibrar Epistémico" : "Calibrate Epistemic", qFn: "runEpistemicCalibration()"
     }
   };
   return map[step] || { done: true, req: false, ok: "", miss: "" };
@@ -2441,7 +2821,7 @@ function renderWizardFooter() {
   prevBtn.textContent = es ? "← Anterior" : "← Back";
   prevBtn.setAttribute("onclick", "goStep(Math.max(0, state.step - 1))");
 
-  if (state.step < 7) {
+  if (state.step < 8) {
     nextBtn.style.display = "inline-flex";
     nextBtn.textContent = es ? `Siguiente: Paso ${state.step + 1} →` : `Next: Step ${state.step + 1} →`;
     nextBtn.style.opacity = (!info.done && info.req) ? "0.78" : "1";
@@ -2483,7 +2863,8 @@ function renderStepper() {
     4: state.ws && state.ws.cdnv && state.ws.cdnv.summary ? `max ${state.ws.cdnv.summary.max_cdnv_dir}` : null,
     5: state.ws && state.ws.toolpacks && state.ws.toolpacks.length ? `${state.ws.toolpacks.length} packs` : null,
     6: state.ws && state.ws.test_server && state.ws.test_server.running ? `port ${state.ws.test_server.port}` : null,
-    7: state.ws && state.ws.manifest && state.ws.manifest.json ? "manifest OK" : null
+    7: state.ws && state.ws.manifest && state.ws.manifest.json ? "manifest OK" : null,
+    8: state.sleep ? `${state.sleep.doubts_count || 0} dudas · ${state.sleep.pending_buffer_count || 0} buf` : null
   };
 
   const activeProj = state.projects && (state.projects.projects || []).find(p => p.active);
@@ -2611,9 +2992,10 @@ function renderWorkspace() {
   renderCrud();
   renderWizardFooter();
 
-  // Step 3 corpus chart & capacity audit
+  // Step 3 corpus chart, capacity audit & Prompt Pack sync
   renderCapacityAudit(ws.corpus && ws.corpus.capacity_audit);
   renderCorpusChart(ws.corpus && ws.corpus.split_summary);
+  syncCorpusPromptPackFromWorkspace(ws.corpus && ws.corpus.prompt_pack, ws.active_project);
 
   // Mini-Encoder availability sync (Step 3 & Step 4)
   const hasMini = !!ws.has_mini_encoder;
@@ -3374,7 +3756,194 @@ async function importCsvText() {
   } catch (e) { showToast(e.message, "err"); }
 }
 
-/* ---------- Step 3: Corpus Chart ---------- */
+/* ---------- Step 3: Corpus Chart & Prompt Pack Architect ---------- */
+function syncCorpusPromptPackFromWorkspace(ppInfo, activeProject) {
+  const exists = !!(ppInfo && ppInfo.exists);
+  const sum = (ppInfo && ppInfo.summary) || {};
+  const badge = document.getElementById("c-prompt-pack-badge");
+  const hdrBadge = document.getElementById("cp-header-badge");
+  const cb = document.getElementById("c-use-prompt-pack");
+  const summaryText = exists
+    ? `listo · ${sum.tool_guides_count || 0} tools · ${sum.glossary_entries || 0} glosario · ${(sum.languages || []).join(",")}`
+    : "sin specs/corpus_prompts.json";
+  if (badge) {
+    badge.className = "chip " + (exists ? "ok" : "");
+    badge.textContent = summaryText;
+  }
+  if (hdrBadge) {
+    hdrBadge.className = "chip " + (exists ? "ok" : "");
+    hdrBadge.textContent = exists ? `Prompt Pack activo (${sum.source || "manual"})` : "sin Prompt Pack";
+  }
+  if (cb && !state._cPromptPackTouched) {
+    cb.checked = exists;
+  }
+  if (state._cpLoadedProject !== activeProject || (exists && !state._cpPackLoaded)) {
+    state._cpLoadedProject = activeProject;
+    loadCorpusPrompts(false);
+  }
+}
+
+function renderCorpusPromptPackUI(pack, validation) {
+  const ed = document.getElementById("cp-json-editor");
+  const prev = document.getElementById("cp-preview");
+  const notesEl = document.getElementById("cp-user-notes");
+  if (!pack) {
+    state._cpPackLoaded = false;
+    if (ed) ed.value = "";
+    if (prev) { prev.style.display = "none"; prev.innerHTML = ""; }
+    return;
+  }
+  state._cpPackLoaded = true;
+  if (ed) ed.value = JSON.stringify(pack, null, 2);
+  if (notesEl && !notesEl.value.trim() && pack.user_notes) {
+    notesEl.value = pack.user_notes;
+  }
+  if (!prev) return;
+  const langs = Array.isArray(pack.languages) && pack.languages.length ? pack.languages : ["es_ar"];
+  const mainLang = langs[0];
+  const ds = (pack.domain_summary && pack.domain_summary[mainLang]) || "";
+  const pn = (pack.persona_notes && pack.persona_notes[mainLang]) || "";
+  const gloss = (pack.spoken_glossary && pack.spoken_glossary[mainLang]) || {};
+  const glossPairs = Object.entries(gloss).slice(0, 8).map(([k, v]) =>
+    `<span class="chip" style="margin:2px 4px 2px 0;">${esc(k)} → ${esc(Array.isArray(v) ? v.join(" / ") : String(v))}</span>`
+  ).join("");
+  const anti = Array.isArray(pack.anti_patterns) ? pack.anti_patterns : [];
+  const toolCount = Object.keys(pack.per_tool_guides || {}).length;
+  const stylesCount = ((pack.styles && pack.styles[mainLang]) || []).length;
+  const sanCount = validation && validation.sanitized_count ? validation.sanitized_count : 0;
+  prev.style.display = "block";
+  prev.innerHTML = `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+      <span class="chip ok">${esc(langs.join(", "))}</span>
+      <span class="chip">${toolCount} guías por tool</span>
+      <span class="chip">${Object.keys(gloss).length} términos en glosario (${esc(mainLang)})</span>
+      <span class="chip">${stylesCount} estilos</span>
+      <span class="chip">${anti.length} anti-patrones</span>
+      ${sanCount ? `<span class="chip warn">${sanCount} leaks saneados</span>` : ""}
+    </div>
+    ${ds ? `<div style="margin-bottom:4px;"><strong>Dominio (${esc(mainLang)}):</strong> <span style="color:var(--text-2);">${esc(ds)}</span></div>` : ""}
+    ${pn ? `<div style="margin-bottom:6px;"><strong>Persona:</strong> <span style="color:var(--text-2);">${esc(pn)}</span></div>` : ""}
+    ${glossPairs ? `<div style="margin-bottom:6px;"><strong>Glosario hablado:</strong><div style="margin-top:3px;">${glossPairs}</div></div>` : ""}
+    ${anti.length ? `<div><strong>Anti-patrones clave:</strong><ul style="margin:3px 0 0 16px;padding:0;color:var(--text-2);">${anti.slice(0, 4).map(a => `<li>${esc(a)}</li>`).join("")}</ul></div>` : ""}
+  `;
+}
+
+async function loadCorpusPrompts(notify = false) {
+  try {
+    const res = await api("/api/corpus-prompts");
+    renderCorpusPromptPackUI(res.exists ? res.prompt_pack : null, res.validation);
+    if (notify) {
+      showToast(res.exists ? "Prompt Pack recargado desde specs/corpus_prompts.json" : "Todavía no hay Prompt Pack guardado.", res.exists ? "ok" : "err");
+    }
+  } catch (e) {
+    if (notify) showToast(e.message, "err");
+  }
+}
+
+async function runCorpusPromptAssist(mode) {
+  const es = state.lang === "es";
+  if (!state.toolsSchema || !state.toolsSchema.length) {
+    showToast(es ? "Definí primero tus herramientas en el Paso 2." : "Define tools in Step 2 first.", "err");
+    goStep(2);
+    return;
+  }
+  const btnGen = document.getElementById("btn-cp-generate");
+  const btnRef = document.getElementById("btn-cp-refine");
+  const stEl = document.getElementById("cp-status");
+  if (btnGen) btnGen.disabled = true;
+  if (btnRef) btnRef.disabled = true;
+  if (stEl) {
+    stEl.innerHTML = `<span class="chip warn">${mode === "refine" ? "Refinando Prompt Pack..." : "Generando Prompt Pack a medida..."}</span>`;
+  }
+  const badRaw = (document.getElementById("cp-bad-examples").value || "")
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  try {
+    const res = await api("/api/corpus-prompts/assist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: mode,
+        languages: getSelectedCorpusLangs(),
+        user_notes: (document.getElementById("cp-user-notes").value || "").trim(),
+        feedback: (document.getElementById("cp-feedback").value || "").trim(),
+        bad_examples: badRaw,
+        api_base: document.getElementById("c-api-base").value.trim(),
+        model: document.getElementById("c-model").value.trim(),
+        api_key: document.getElementById("c-api-key").value,
+        save: true
+      })
+    });
+    renderCorpusPromptPackUI(res.prompt_pack, res.validation);
+    const cb = document.getElementById("c-use-prompt-pack");
+    if (cb) cb.checked = true;
+    state._cPromptPackTouched = false;
+    await refreshWorkspace();
+    const banner = renderTeacherOfflineBanner(res);
+    const san = res.validation && res.validation.sanitized_count ? ` · ${res.validation.sanitized_count} leaks saneados` : "";
+    if (stEl) {
+      stEl.innerHTML = `${banner}<span class="chip ok">${esc(res.source || "ok")}</span> ${esc(res.changes_summary || "Prompt Pack listo.")}${esc(san)}`;
+    }
+    showToast(banner ? "Teacher offline — Prompt Pack generado localmente" : "Prompt Pack guardado en specs/corpus_prompts.json", banner ? "err" : "ok");
+  } catch (e) {
+    if (stEl) stEl.textContent = "Error: " + e.message;
+    showToast(e.message, "err");
+  } finally {
+    if (btnGen) btnGen.disabled = false;
+    if (btnRef) btnRef.disabled = false;
+  }
+}
+
+function formatCorpusPromptsJson() {
+  const ed = document.getElementById("cp-json-editor");
+  const hint = document.getElementById("cp-save-hint");
+  if (!ed || !ed.value.trim()) return;
+  try {
+    ed.value = JSON.stringify(JSON.parse(ed.value), null, 2);
+    if (hint) hint.textContent = "JSON formateado";
+  } catch (e) {
+    if (hint) hint.textContent = "JSON inválido: " + e.message;
+    showToast("JSON inválido: " + e.message, "err");
+  }
+}
+
+async function saveCorpusPromptsManual() {
+  const ed = document.getElementById("cp-json-editor");
+  const hint = document.getElementById("cp-save-hint");
+  const stEl = document.getElementById("cp-status");
+  if (!ed || !ed.value.trim()) {
+    showToast("El editor JSON del Prompt Pack está vacío.", "err");
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(ed.value);
+  } catch (e) {
+    if (hint) hint.textContent = "JSON inválido: " + e.message;
+    showToast("JSON inválido: " + e.message, "err");
+    return;
+  }
+  try {
+    const res = await api("/api/corpus-prompts/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt_pack: parsed })
+    });
+    renderCorpusPromptPackUI(res.prompt_pack, res.validation);
+    const cb = document.getElementById("c-use-prompt-pack");
+    if (cb) cb.checked = true;
+    await refreshWorkspace();
+    const san = res.validation && res.validation.sanitized_count ? ` (${res.validation.sanitized_count} leaks saneados)` : "";
+    if (hint) hint.textContent = `Guardado en specs/corpus_prompts.json${san}`;
+    if (stEl) stEl.innerHTML = `<span class="chip ok">guardado</span> Prompt Pack validado y guardado${esc(san)}.`;
+    showToast("Prompt Pack guardado y validado.", "ok");
+  } catch (e) {
+    if (hint) hint.textContent = "Error: " + e.message;
+    showToast(e.message, "err");
+  }
+}
+
 function setCorpusMode(mode) {
   state.corpusMode = mode;
   document.getElementById("c-mode-offline").classList.toggle("active", mode === "offline");
@@ -4383,6 +4952,7 @@ function runGenCorpus() {
     dedup_threshold: Number(document.getElementById("c-dedup").value),
     missing_param_fn: document.getElementById("c-missing-fn").value.trim() || "ask_clarification",
     grounding_missing_ratio: Number(document.getElementById("c-grounding-missing-ratio").value || 0),
+    use_prompt_pack: document.getElementById("c-use-prompt-pack") ? document.getElementById("c-use-prompt-pack").checked : true,
     use_mini_encoder: document.getElementById("c-use-mini-encoder").checked,
     online_dedup_cos: Number(document.getElementById("c-online-dedup-cos").value || 0.97),
     api_base: apiBase,
@@ -5012,20 +5582,412 @@ async function submitNewProjectModal() {
   } catch (e) { showToast(e.message, "err"); }
 }
 
+// ==================== STEP 8: LIVE & SLEEP LAB (DREAM–CONSOLIDATE–SWAP) ====================
+state.sleep = null;
+state.sleepSelected = null;
+state.sleepLevel = "L2";
+state.sleepVariants = [];
+
+function selectSleepLevel(lv) {
+  state.sleepLevel = lv;
+  document.querySelectorAll("#s8-level-picker .lv-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.lv === lv);
+  });
+  const l3d = document.getElementById("s8-l3d-extra");
+  if (l3d) l3d.style.display = lv === "L3D" ? "grid" : "none";
+}
+
+function renderSleepTelemetryCard(ep, routedPacks, outputText, promptText) {
+  const box = document.getElementById("s8-probe-out");
+  if (!box) return;
+  const reg = String((ep && ep.regime) || "A").toUpperCase();
+  const sEp = Math.max(0, Math.min(1, Number((ep && ep.s_epist) || 0)));
+  const tau = Math.max(0.01, Math.min(1, Number((ep && ep.tau_e_used) || 0.5)));
+  const col = reg === "D" ? "var(--red)" : reg === "C" ? "var(--amber)" : reg === "B" ? "var(--cyan)" : "var(--lime)";
+  const routeTxt = (Array.isArray(routedPacks) && routedPacks.length)
+    ? routedPacks.map(p => `${p.name} (${Number(p.weight ?? 1).toFixed(2)})`).join(", ")
+    : "prose (modelo base)";
+  const f = (v, d = 3) => Number(v ?? 0).toFixed(d);
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="dq-badge ${esc(reg)}">Régimen ${esc(reg)} · ${esc((ep && ep.regime_label) || "")}</span>
+        <span class="mono" style="font-size:12px;color:var(--text-2);">Ruta: <strong>${esc(routeTxt)}</strong></span>
+      </div>
+      <button type="button" class="btn btn-sm" onclick="loadProbeIntoCurator()">Enviar al Asistente AI →</button>
+    </div>
+    <div style="font-size:13px;color:var(--text);white-space:pre-wrap;padding:8px 10px;border-radius:6px;background:var(--surface);border:1px solid var(--border);">${esc(outputText || "(sin salida)")}</div>
+    <div>
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-2);margin-bottom:4px;">
+        <span>Riesgo epistémico <strong class="mono">${f(sEp)}</strong></span>
+        <span class="mono" style="color:var(--muted);">umbral τₑ=${f(tau)} · k=${ep ? (ep.k_steps_used ?? 0) : 0}</span>
+      </div>
+      <div class="ep-bar-track-s"><div class="ep-bar-fill-s" style="width:${(sEp * 100).toFixed(1)}%;background:${col};"></div><div class="ep-bar-mark-s" style="left:${(tau * 100).toFixed(1)}%;"></div></div>
+    </div>
+    <div class="ep-inv-grid">
+      <div class="ep-inv"><span class="k">r⊥ ortogonal</span><span class="v">${f(ep && ep.r_perp_raw)}</span></div>
+      <div class="ep-inv"><span class="k">d_M Mahalanobis</span><span class="v">${f(ep && ep.d_maha_cls, 2)}</span></div>
+      <div class="ep-inv"><span class="k">s_max / T₂</span><span class="v">${f(ep && ep.s_max, 2)} / ${f(ep && ep.t2_bound, 2)}</span></div>
+      <div class="ep-inv"><span class="k">Margen Δg</span><span class="v">${f(ep && ep.delta_g, 2)}</span></div>
+      <div class="ep-inv"><span class="k">ρ_max / κ_max</span><span class="v">${f(ep && ep.rho_max, 2)} / ${f(ep && ep.kappa_max, 2)}</span></div>
+      <div class="ep-inv"><span class="k">H_payload</span><span class="v">${f(ep && ep.h_payload, 2)}${ep && ep.h_payload_token ? ` (${esc(ep.h_payload_token)})` : ""}</span></div>
+    </div>
+  `;
+  box.classList.add("open");
+  state._lastProbe = { user_prompt: promptText, output_text: outputText, epistemic: ep || {}, episode_id: (ep && ep.episode_id) || "" };
+}
+
+function loadProbeIntoCurator() {
+  if (!state._lastProbe) return;
+  selectDoubtEpisode(state._lastProbe);
+  runSleepAssistant();
+}
+
+function quickSleepProbe(q) {
+  const inp = document.getElementById("s8-probe-input");
+  if (inp) inp.value = q;
+  runSleepProbe();
+}
+
+async function runSleepProbe() {
+  const inp = document.getElementById("s8-probe-input");
+  const btn = document.getElementById("btn-s8-probe");
+  const prompt = (inp && inp.value || "").trim();
+  if (!prompt) { showToast("Escribí una consulta para sondear.", "err"); return; }
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/sleep/probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt, max_tokens: 160 })
+    });
+    renderSleepTelemetryCard(res.epistemic_telemetry, (res.codi_metrics || {}).routed_packs || [], res.output_text, prompt);
+    await refreshSleepState();
+  } catch (e) {
+    showToast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function selectDoubtEpisode(ep) {
+  state.sleepSelected = ep;
+  const pEl = document.getElementById("s8-cur-prompt");
+  if (pEl) pEl.value = ep.user_prompt || "";
+  const noteEl = document.getElementById("s8-cur-note");
+  const lastFb = Array.isArray(ep.feedback) && ep.feedback.length ? ep.feedback[ep.feedback.length - 1] : null;
+  if (noteEl && lastFb && lastFb.truth) noteEl.value = lastFb.truth;
+  const assistUrl = document.getElementById("s8-assist-url");
+  const tUrl = document.getElementById("t-api-base");
+  if (assistUrl && !assistUrl.value && tUrl && tUrl.value) assistUrl.value = tUrl.value;
+  renderSleepDoubts();
+}
+
+function clearSleepCurator() {
+  state.sleepSelected = null;
+  state.sleepVariants = [];
+  const p = document.getElementById("s8-cur-prompt"); if (p) p.value = "";
+  const n = document.getElementById("s8-cur-note"); if (n) n.value = "";
+  const pan = document.getElementById("s8-assist-panel"); if (pan) pan.style.display = "none";
+  renderSleepDoubts();
+}
+
+async function runSleepAssistant() {
+  const prompt = (document.getElementById("s8-cur-prompt").value || "").trim();
+  if (!prompt) { showToast("Seleccioná un episodio dudoso o escribí una consulta primero.", "err"); return; }
+  const btn = document.getElementById("btn-s8-assist");
+  if (btn) btn.disabled = true;
+  try {
+    const ep = state.sleepSelected || {};
+    const apiBase = (document.getElementById("s8-assist-url").value || "").trim() || (document.getElementById("t-api-base") ? document.getElementById("t-api-base").value.trim() : "");
+    const model = document.getElementById("t-model") ? document.getElementById("t-model").value.trim() : "";
+    const apiKey = document.getElementById("t-api-key") ? document.getElementById("t-api-key").value.trim() : "";
+    const res = await api("/api/sleep/assist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user_prompt: prompt,
+        output_text: ep.output_text || "",
+        epistemic: ep.epistemic || {},
+        operator_note: (document.getElementById("s8-cur-note").value || "").trim(),
+        api_base: apiBase,
+        model: model,
+        api_key: apiKey
+      })
+    });
+    const srcChip = document.getElementById("s8-assist-source");
+    if (srcChip) srcChip.textContent = res.source === "llm" ? `LLM: ${res.model || "teacher"}` : "Diagnóstico heurístico local";
+    document.getElementById("s8-assist-diag").textContent = res.diagnosis || "";
+    document.getElementById("s8-cur-level").value = res.recommended_level || "L2";
+    document.getElementById("s8-cur-branch").value = res.recommended_branch || "";
+    document.getElementById("s8-cur-mode").value = res.recommended_mode || "tool";
+    document.getElementById("s8-cur-truth").value = res.suggested_truth || "";
+    document.getElementById("s8-run-branch").value = res.recommended_branch || "";
+    selectSleepLevel(res.recommended_level || "L2");
+    state.sleepVariants = Array.isArray(res.suggested_variants) ? res.suggested_variants : [];
+    renderSleepVariants();
+    document.getElementById("s8-assist-panel").style.display = "flex";
+  } catch (e) {
+    showToast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderSleepVariants() {
+  const el = document.getElementById("s8-variants-list");
+  if (!el) return;
+  if (!state.sleepVariants.length) {
+    el.innerHTML = '<div class="empty-state" style="padding:8px;">Sin variantes extra; se guardará la consulta principal con la verdad editada arriba.</div>';
+    return;
+  }
+  el.innerHTML = state.sleepVariants.map((v, i) => `
+    <div class="var-row">
+      <input type="checkbox" class="s8-var-chk" data-idx="${i}" checked style="margin-top:6px;" />
+      <div style="display:flex;flex-direction:column;gap:5px;">
+        <input type="text" class="s8-var-q" data-idx="${i}" value="${esc(v.user_prompt || "")}" />
+        <input type="text" class="s8-var-t mono" data-idx="${i}" value="${esc(v.truth || "")}" style="font-size:11.5px;color:var(--text-2);" />
+      </div>
+    </div>
+  `).join("");
+}
+
+async function saveCuratedToBuffer() {
+  const prompt = (document.getElementById("s8-cur-prompt").value || "").trim();
+  const truth = (document.getElementById("s8-cur-truth").value || "").trim();
+  const branch = (document.getElementById("s8-cur-branch").value || "").trim() || "prose";
+  const mode = document.getElementById("s8-cur-mode").value;
+  const level = document.getElementById("s8-cur-level").value;
+  const diag = (document.getElementById("s8-assist-diag").textContent || "").trim();
+  const ep = state.sleepSelected || {};
+  const epId = ep.episode_id || (ep.epistemic && ep.epistemic.episode_id) || "";
+  const reg = (ep.epistemic && ep.epistemic.regime) || "";
+
+  const items = [];
+  const checks = Array.from(document.querySelectorAll(".s8-var-chk"));
+  if (checks.length) {
+    checks.forEach((chk) => {
+      if (!chk.checked) return;
+      const idx = chk.dataset.idx;
+      const q = (document.querySelector(`.s8-var-q[data-idx="${idx}"]`)?.value || "").trim();
+      const t = (document.querySelector(`.s8-var-t[data-idx="${idx}"]`)?.value || truth).trim();
+      if (q && t) {
+        items.push({
+          user_prompt: q, truth: t, target_pack: branch, pack_mode: mode,
+          recommended_level: level, episode_id: q === prompt ? epId : "",
+          verdict: "wrong", trust_tier: "tier_1", diagnosis: diag, source_regime: reg
+        });
+      }
+    });
+  }
+  if (!items.length && prompt && truth) {
+    items.push({
+      user_prompt: prompt, truth, target_pack: branch, pack_mode: mode,
+      recommended_level: level, episode_id: epId, verdict: "wrong",
+      trust_tier: "tier_1", diagnosis: diag, source_regime: reg
+    });
+  }
+  if (!items.length) { showToast("Completá la consulta y la verdad verificada (truth).", "err"); return; }
+  try {
+    const res = await api("/api/sleep/curate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items })
+    });
+    state.sleep = res.sleep_state;
+    renderSleepState();
+    showToast(`Guardados ${res.saved_count} ejemplo(s) en el Buffer Verificado (${branch})`, "ok");
+  } catch (e) {
+    showToast(e.message, "err");
+  }
+}
+
+async function deleteSleepBufferItem(id) {
+  try {
+    const res = await api("/api/sleep/buffer/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    });
+    state.sleep = res.sleep_state;
+    renderSleepState();
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+async function runEpistemicCalibration() {
+  const dev = (document.getElementById("s8-run-device") && document.getElementById("s8-run-device").value.trim()) || "cuda:0";
+  try {
+    const res = await api("/api/jobs/epistemic-cal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device: dev })
+    });
+    clearConsole();
+    toggleConsole(true);
+    attachJobStream(res.job_id, "Calibrate Epistemic Detector (Mondrian)");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+async function runSleepCycleJob() {
+  const payload = {
+    level: state.sleepLevel || "L2",
+    branch: (document.getElementById("s8-run-branch").value || "").trim(),
+    eta: parseFloat(document.getElementById("s8-run-eta").value) || 0.20,
+    alpha_fwer: parseFloat(document.getElementById("s8-run-alpha").value) || 0.05,
+    device: (document.getElementById("s8-run-device").value || "cuda:1").trim(),
+    auto_hotswap: !!document.getElementById("s8-run-hotswap").checked,
+    new_branch_mode: document.getElementById("s8-l3d-mode").value,
+    new_branch_description: (document.getElementById("s8-l3d-desc").value || "").trim()
+  };
+  try {
+    const res = await api("/api/jobs/sleep-cycle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    clearConsole();
+    toggleConsole(true);
+    attachJobStream(res.job_id, `Sleep Cycle ${payload.level} (${payload.branch || "auto"})`);
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+function renderSleepDoubts() {
+  const qEl = document.getElementById("s8-doubt-queue");
+  const st = state.sleep;
+  if (!qEl || !st) return;
+  const list = st.doubts || [];
+  document.getElementById("s8-doubts-chip").textContent = `${list.length} pendiente${list.length === 1 ? "" : "s"}`;
+  if (!list.length) {
+    qEl.innerHTML = '<div class="empty-state" style="padding:16px;">Sin dudas detectadas todavía. Probá una consulta ambigua o fuera de dominio arriba.</div>';
+    return;
+  }
+  const selId = state.sleepSelected && state.sleepSelected.episode_id;
+  qEl.innerHTML = list.map((ep, idx) => {
+    const t = ep.epistemic || {};
+    const reg = String(t.regime || "D").toUpperCase();
+    const isSel = selId && selId === ep.episode_id;
+    const meta = `${t.routed_pack || "prose"} · S=${Number(t.s_epist || 0).toFixed(2)} · r⊥=${Number(t.r_perp_raw || 0).toFixed(2)} · H=${Number(t.h_payload || 0).toFixed(2)}${ep.curated ? " · curado" : ""}`;
+    return `<button type="button" class="dq-row${isSel ? " selected" : ""}" onclick="selectDoubtEpisode(state.sleep.doubts[${idx}])">
+      <span class="dq-badge ${esc(reg)}">${esc(reg)}</span>
+      <div class="dq-body">
+        <div class="dq-q">${esc(ep.user_prompt || ep.output_text || ep.episode_id)}</div>
+        <div class="dq-meta">${esc(meta)}</div>
+      </div>
+      <span class="btn btn-sm" style="pointer-events:none;">Diagnosticar →</span>
+    </button>`;
+  }).join("");
+}
+
+function renderSleepState() {
+  const st = state.sleep;
+  if (!st) return;
+  const rg = st.regimes || {};
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  setTxt("s8-cnt-A", String(rg.A || 0));
+  setTxt("s8-cnt-B", String(rg.B || 0));
+  setTxt("s8-cnt-C", String(rg.C || 0));
+  setTxt("s8-cnt-D", String(rg.D || 0));
+  setTxt("s8-l1-cand", `${st.l1_candidates_count || 0} cand. Nivel 1`);
+  setTxt("s8-buf-cnt", String(st.pending_buffer_count || 0));
+  const brEntries = Object.entries(st.pending_by_branch || {});
+  setTxt("s8-buf-branches", brEntries.length ? brEntries.map(([k, v]) => `${k}:${v}`).join(" · ") : "Sin ítems pendientes");
+  setTxt("s8-cycle-next", `Ciclo #${st.next_cycle_idx || 1}`);
+
+  const topPill = document.getElementById("top-sleep-pill");
+  const topLbl = document.getElementById("top-sleep-label");
+  if (topLbl) topLbl.textContent = `Sueño: ${st.doubts_count || 0} dudas`;
+  if (topPill) topPill.classList.toggle("has-doubts", (st.doubts_count || 0) > 0);
+
+  const cal = st.epistemic_calibration || {};
+  const calBadge = document.getElementById("s8-cal-badge");
+  if (calBadge) {
+    calBadge.textContent = cal.exists && cal.calibrated ? "Calibrado OK" : (cal.exists ? "Archivo presente" : "Sin calibrar");
+    calBadge.style.color = cal.exists && cal.calibrated ? "var(--green)" : "var(--amber)";
+  }
+  setTxt("s8-cal-meta", cal.calibrated ? `d_eff=${cal.d_eff} · τ_p=${cal.tau_e_prose ?? cal.tau_e} · τ_t=${cal.tau_e_tool ?? cal.tau_e}` : "Tocá Calibrar Detector Epistémico");
+
+  const srvChip = document.getElementById("s8-srv-status");
+  if (srvChip) {
+    const running = !!(st.test_server && st.test_server.running);
+    srvChip.textContent = running ? `codi-server: ON :${st.test_server.port}` : "codi-server: OFFLINE";
+    srvChip.className = `chip ${running ? "ok" : ""}`;
+  }
+
+  renderSleepDoubts();
+
+  const bufEl = document.getElementById("s8-buf-list");
+  const pending = (st.buffer || []).filter(b => !b.consolidated_in_cycle);
+  if (bufEl) {
+    if (!pending.length) {
+      bufEl.innerHTML = '<div class="empty-state" style="padding:12px;">El Buffer Verificado B_t está vacío. Curá episodios dudosos arriba para consolidarlos.</div>';
+    } else {
+      bufEl.innerHTML = pending.map(b => `
+        <div class="buf-item">
+          <span class="chip">${esc(b.recommended_level || "L2")}</span>
+          <span class="mono" style="color:var(--lime);font-size:11.5px;">${esc(b.target_pack)}</span>
+          <span class="q" title="${esc(b.user_prompt)}">${esc(b.user_prompt)}</span>
+          <button type="button" class="btn btn-sm" onclick="deleteSleepBufferItem('${esc(b.id)}')" title="Quitar del buffer">Quitar</button>
+        </div>
+      `).join("");
+    }
+  }
+
+  const hist = st.history || [];
+  setTxt("s8-hist-cnt", `${hist.length} ciclo${hist.length === 1 ? "" : "s"}`);
+  const hw = document.getElementById("s8-history-wrap");
+  if (hw) {
+    if (!hist.length) {
+      hw.innerHTML = '<div class="empty-state" style="padding:14px;">Aún no se ejecutó ningún ciclo de sueño en este proyecto.</div>';
+    } else {
+      hw.innerHTML = `<table class="hist-table">
+        <thead><tr><th>Ciclo</th><th>Nivel</th><th>Rama</th><th>Verif / η</th><th>Gate A (Gold / Prosa)</th><th>Gate B (McNemar)</th><th>Resultado</th></tr></thead>
+        <tbody>${hist.map(h => {
+          const g = h.gate || {};
+          const hs = h.hotswap && h.hotswap.performed ? " + Hot-Swap" : "";
+          const badge = h.approved
+            ? `<span class="chip ok">PROMOVIDO${hs}</span>`
+            : `<span class="chip" style="border-color:var(--red-border);color:var(--red);">ROLLBACK</span>`;
+          return `<tr>
+            <td class="mono">#${h.cycle_idx || "?"} · ${h.duration_s || 0}s</td>
+            <td class="mono"><strong>${esc(h.level)}</strong></td>
+            <td class="mono">${esc(h.branch)}</td>
+            <td class="mono">${h.n_verified || 0} · η=${h.eta ?? "—"}</td>
+            <td class="mono">${g.gold_n ? `${(100*(g.gold_old||0)).toFixed(0)}%→${(100*(g.gold_new||0)).toFixed(0)}%` : "nuevo"} · prosa ${(100*(g.prose_new||0)).toFixed(0)}%</td>
+            <td class="mono">n01=${g.n01 ?? 0}/n10=${g.n10 ?? 0} · p=${Number(g.p_value ?? 1).toFixed(4)}</td>
+            <td>${badge}</td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table>`;
+    }
+  }
+  renderStepper();
+  if (state.step === 8) renderWizardFooter();
+}
+
+async function refreshSleepState() {
+  try {
+    state.sleep = await api("/api/sleep/state");
+    renderSleepState();
+  } catch (_) {}
+}
+
 async function refreshAll() {
   try {
-    const [hw, ws, jobsPayload, projs] = await Promise.all([
+    const [hw, ws, jobsPayload, projs, sleepSt] = await Promise.all([
       api("/api/hardware"),
       api("/api/workspace"),
       api("/api/jobs").catch(() => ({ jobs: [] })),
-      api("/api/projects").catch(() => null)
+      api("/api/projects").catch(() => null),
+      api("/api/sleep/state").catch(() => null)
     ]);
     state.hw = hw;
     state.ws = ws;
     state.projects = projs;
+    state.sleep = sleepSt;
     renderHardware();
     renderWorkspace();
     renderProjectsPanel();
+    if (sleepSt) renderSleepState();
     pingTeacher(true);
     // Auto-reattach console to any running job (or replay the latest finished job) after page refresh
     const jobs = (jobsPayload && jobsPayload.jobs) || [];
@@ -5047,6 +6009,7 @@ setInterval(async () => {
   try {
     const st = await api("/api/test-server/status");
     renderServerStatus(st);
+    if (state.step === 8) await refreshSleepState();
   } catch (_) {}
 }, 4000);
 </script>

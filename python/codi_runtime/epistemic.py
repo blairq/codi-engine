@@ -1379,12 +1379,92 @@ class EpistemicDetector:
 class ExperienceStore:
     """Thread-safe bounded episode & operator feedback store."""
 
-    def __init__(self, maxlen: int = 1000, jsonl_path: str | Path | None = None):
+    def __init__(
+        self,
+        maxlen: int = 1000,
+        jsonl_path: str | Path | None = None,
+        *,
+        load_existing: bool = False,
+    ):
         self.maxlen = max(1, int(maxlen))
         self.jsonl_path = Path(jsonl_path) if jsonl_path else None
         self._lock = threading.RLock()
         self._order: deque[str] = deque()
         self._records: dict[str, dict[str, Any]] = {}
+        if load_existing and self.jsonl_path and self.jsonl_path.is_file():
+            self.load_from_jsonl(self.jsonl_path)
+
+    @staticmethod
+    def _extract_user_prompt(messages: list[dict[str, Any]] | None) -> str:
+        if not messages:
+            return ""
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "user":
+                return str(msg.get("content") or "").strip()
+        return str(messages[-1].get("content") or "").strip() if isinstance(messages[-1], dict) else ""
+
+    def load_from_jsonl(self, path: str | Path) -> int:
+        p = Path(path)
+        if not p.is_file():
+            return 0
+        loaded = 0
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            return 0
+        with self._lock:
+            for raw in lines:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ev = str(obj.get("event") or "episode").lower()
+                ep_id = str(obj.get("episode_id") or "").strip()
+                if not ep_id:
+                    continue
+                if ev == "feedback":
+                    rec = self._records.get(ep_id)
+                    if rec is not None:
+                        fb = {
+                            "episode_id": ep_id,
+                            "timestamp": float(obj.get("timestamp") or time.time()),
+                            "verdict": str(obj.get("verdict") or "").strip().lower(),
+                            "truth": str(obj.get("truth") or "").strip(),
+                            "target_pack": str(obj.get("target_pack") or "").strip(),
+                            "verifier": str(obj.get("verifier") or "operator").strip(),
+                            "trust_tier": str(obj.get("trust_tier") or "tier_1").strip(),
+                        }
+                        rec.setdefault("feedback", []).append(fb)
+                    continue
+                msgs = list(obj.get("messages") or [])
+                entry: dict[str, Any] = {
+                    "episode_id": ep_id,
+                    "timestamp": float(obj.get("timestamp") or time.time()),
+                    "messages": msgs,
+                    "user_prompt": str(obj.get("user_prompt") or self._extract_user_prompt(msgs)),
+                    "output_text": str(obj.get("output_text") or ""),
+                    "epistemic": dict(obj.get("epistemic") or {}),
+                    "routed_packs": list(obj.get("routed_packs") or []),
+                    "z_traj_len": int(obj.get("z_traj_len") or 0),
+                    "feedback": list(obj.get("feedback") or []),
+                }
+                if ep_id in self._records:
+                    try:
+                        self._order.remove(ep_id)
+                    except ValueError:
+                        pass
+                elif len(self._order) >= self.maxlen:
+                    oldest = self._order.popleft()
+                    self._records.pop(oldest, None)
+                self._order.append(ep_id)
+                self._records[ep_id] = entry
+                loaded += 1
+        return loaded
 
     def _append_jsonl(self, payload: dict[str, Any]) -> None:
         if self.jsonl_path is None:
@@ -1408,10 +1488,12 @@ class ExperienceStore:
     ) -> dict[str, Any]:
         ep_id = str(episode_id).strip() or generate_episode_id()
         ep_dict = epistemic.to_dict() if isinstance(epistemic, EpistemicTelemetry) else dict(epistemic)
+        msgs = list(messages) if messages else []
         entry: dict[str, Any] = {
             "episode_id": ep_id,
             "timestamp": time.time(),
-            "messages": list(messages) if messages else [],
+            "messages": msgs,
+            "user_prompt": self._extract_user_prompt(msgs),
             "output_text": str(output_text or ""),
             "epistemic": ep_dict,
             "routed_packs": list(routed_packs or []),
@@ -1470,6 +1552,44 @@ class ExperienceStore:
             rec = self._records.get(str(episode_id).strip())
             return dict(rec) if rec is not None else None
 
+    def summary(self) -> dict[str, Any]:
+        regimes = {"A": 0, "B": 0, "C": 0, "D": 0}
+        doubts_pending = 0
+        total_feedback = 0
+        negative_feedback = 0
+        by_pack: dict[str, int] = {}
+        with self._lock:
+            for ep_id in self._order:
+                rec = self._records.get(ep_id)
+                if not rec:
+                    continue
+                ep = rec.get("epistemic") or {}
+                reg = str(ep.get("regime") or "A").upper()
+                if reg in regimes:
+                    regimes[reg] += 1
+                pack = str(ep.get("routed_pack") or "prose")
+                by_pack[pack] = by_pack.get(pack, 0) + 1
+                fbs = rec.get("feedback") or []
+                total_feedback += len(fbs)
+                has_ok = any(f.get("verdict") in ("ok", "good", "correct", "bien") for f in fbs)
+                has_neg = any(
+                    f.get("verdict") in ("wrong", "bad", "mal", "hallucination", "wrong_pack", "missing_tool", "needs_review")
+                    for f in fbs
+                )
+                if has_neg:
+                    negative_feedback += 1
+                if (reg in ("C", "D") and not has_ok) or has_neg:
+                    doubts_pending += 1
+            total = len(self._order)
+        return {
+            "total_episodes": total,
+            "regimes": regimes,
+            "doubts_pending": doubts_pending,
+            "total_feedback": total_feedback,
+            "negative_feedback": negative_feedback,
+            "by_pack": by_pack,
+        }
+
     def list_recent(self, limit: int = 50) -> list[dict[str, Any]]:
         n = max(1, min(self.maxlen, int(limit)))
         with self._lock:
@@ -1478,10 +1598,13 @@ class ExperienceStore:
             for ep_id in reversed(ids):
                 rec = self._records.get(ep_id)
                 if rec is not None:
+                    msgs = list(rec.get("messages") or [])
                     out.append(
                         {
                             "episode_id": rec["episode_id"],
                             "timestamp": rec["timestamp"],
+                            "user_prompt": rec.get("user_prompt") or self._extract_user_prompt(msgs),
+                            "messages": msgs,
                             "output_text": rec["output_text"],
                             "routed_packs": list(rec["routed_packs"]),
                             "epistemic": dict(rec["epistemic"]),

@@ -30,8 +30,8 @@
     --danger-line: rgba(242, 104, 92, 0.4);
     --radius: 10px;
     --radius-sm: 7px;
-    --shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.7), 0 2px 6px -2px rgba(0, 0, 0, 0.5);
-    --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --shadow: 0 8px 18px -6px rgba(0, 0, 0, 0.65), 0 2px 6px -2px rgba(0, 0, 0, 0.45);
+    --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
     --ease: cubic-bezier(0.16, 1, 0.3, 1);
     --topbar-h: 52px;
@@ -85,12 +85,10 @@
     background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line);
   }
   .status.offline { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-line); }
-  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 0 currentColor; animation: pulse 2.4s var(--ease) infinite; }
-  .status.offline .status-dot { animation: none; }
-  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(200, 240, 75, 0.45); } 70% { box-shadow: 0 0 0 7px rgba(200, 240, 75, 0); } 100% { box-shadow: 0 0 0 0 rgba(200, 240, 75, 0); } }
+  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
   .top-stats { display: flex; align-items: center; gap: 18px; min-width: 0; overflow: hidden; }
   .stat { display: flex; flex-direction: column; line-height: 1.15; min-width: 0; }
-  .stat-k { font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; }
+  .stat-k { font-size: 11px; color: var(--text-3); letter-spacing: 0.04em; }
   .stat-v { font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
   .top-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; }
   .icon-btn {
@@ -219,8 +217,78 @@
   .fb-btn:hover { color: var(--text); border-color: var(--text-3); }
   .fb-btn.sent-ok { color: var(--accent); border-color: var(--accent-line); }
   .fb-btn.sent-bad { color: var(--danger); border-color: var(--danger-line); }
-  .ep-details { display: none; width: 100%; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--line); font-family: var(--mono); font-size: 11px; line-height: 1.6; color: var(--text-2); word-break: break-word; }
-  .ep-details.open { display: block; }
+  .teach-btn {
+    display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 9px;
+    border-radius: 999px; border: 1px solid var(--line-2); background: var(--surface); color: var(--text-2);
+    font-size: 11px; font-weight: 550; transition: all 160ms var(--ease);
+  }
+  .teach-btn:hover { border-color: var(--warn-line); color: var(--warn); background: var(--warn-soft); }
+  .teach-btn.urgent { border-color: var(--danger-line); color: var(--danger); background: var(--danger-soft); }
+  .teach-btn.urgent:hover { filter: brightness(1.1); }
+  .ep-details {
+    display: none; width: 100%; margin-top: 4px; padding: 10px 12px;
+    border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--line);
+    color: var(--text-2); font-size: 12px;
+  }
+  .ep-details.open { display: flex; flex-direction: column; gap: 10px; }
+  .ep-bar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+  .ep-bar-track { position: relative; height: 7px; border-radius: 999px; background: var(--surface-3); overflow: visible; }
+  .ep-bar-fill { height: 100%; border-radius: 999px; }
+  .ep-bar-thresh {
+    position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text);
+    border-radius: 1px; pointer-events: none;
+  }
+  .ep-metrics {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 6px 10px;
+    padding-top: 4px; border-top: 1px solid var(--line);
+  }
+  .ep-m { display: flex; flex-direction: column; gap: 1px; }
+  .ep-m .k { font-size: 11px; color: var(--text-3); }
+  .ep-m .v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text); }
+  .ep-traj { font-family: var(--mono); font-size: 11px; color: var(--text-3); display: flex; flex-wrap: wrap; gap: 10px; }
+  .teach-drawer {
+    display: none; width: 100%; margin-top: 6px; padding: 12px;
+    border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--warn-line);
+    flex-direction: column; gap: 9px;
+  }
+  .teach-drawer.open { display: flex; }
+  .teach-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .teach-drawer label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-2); }
+  .teach-drawer select, .teach-drawer input, .teach-drawer textarea {
+    width: 100%; padding: 6px 9px; border-radius: 7px; background: var(--bg);
+    border: 1px solid var(--line-2); color: var(--text); font-size: 12.5px; outline: none;
+  }
+  .teach-drawer textarea { min-height: 62px; resize: vertical; font-family: var(--mono); font-size: 12px; }
+  .teach-drawer select:focus, .teach-drawer input:focus, .teach-drawer textarea:focus { border-color: var(--accent-line); }
+  .teach-actions { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+  .teach-msg { font-size: 11.5px; color: var(--text-3); margin-right: auto; }
+  /* Sidebar epistemic radar */
+  .reg-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 10px; }
+  .reg-cell {
+    padding: 7px 6px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
+    display: flex; flex-direction: column; align-items: center; gap: 2px;
+  }
+  .reg-cell .r-lbl { font-size: 11px; font-weight: 650; letter-spacing: 0.04em; color: var(--text-3); }
+  .reg-cell .r-val { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 15px; font-weight: 650; }
+  .reg-cell.r-A .r-val { color: var(--accent); }
+  .reg-cell.r-B .r-val { color: var(--info); }
+  .reg-cell.r-C .r-val { color: var(--warn); }
+  .reg-cell.r-D .r-val { color: var(--danger); }
+  .cal-meta { font-size: 11.5px; color: var(--text-2); line-height: 1.45; margin-bottom: 8px; }
+  .doubt-list { display: flex; flex-direction: column; gap: 5px; max-height: 190px; overflow-y: auto; margin-top: 8px; }
+  .doubt-item {
+    display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 7px;
+    background: var(--bg); border: 1px solid var(--line); font-size: 12px; text-align: left; width: 100%;
+    transition: border-color 150ms var(--ease);
+  }
+  .doubt-item:hover { border-color: var(--line-2); }
+  .doubt-item .q { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .doubt-item .tag { font-family: var(--mono); font-size: 11px; font-weight: 650; padding: 1px 6px; border-radius: 999px; }
+  .doubt-item .tag.C { color: var(--warn); background: var(--warn-soft); }
+  .doubt-item .tag.D { color: var(--danger); background: var(--danger-soft); }
+  .doubt-item .tag.W { color: var(--danger); border: 1px solid var(--danger-line); }
+  .empty-groups { display: flex; flex-direction: column; gap: 14px; }
+  .empty-group-lbl { font-size: 11.5px; font-weight: 600; color: var(--text-3); margin-bottom: 6px; }
 
   /* ON vs OFF compare */
   .ab-card { border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
@@ -340,7 +408,7 @@
   .sec { border-bottom: 1px solid var(--line); }
   .sec-head, .sec > summary {
     display: flex; align-items: center; gap: 8px; padding: 12px 16px;
-    font-size: 12px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2);
+    font-size: 12.5px; font-weight: 650; letter-spacing: 0.01em; color: var(--text-2);
   }
   details.sec > summary { cursor: pointer; list-style: none; user-select: none; }
   details.sec > summary::-webkit-details-marker { display: none; }
@@ -404,7 +472,7 @@
   .slots { margin-top: 12px; }
   .slots-top { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-3); margin-bottom: 5px; }
   .slots-bar-bg { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
-  .slots-bar-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; transition: width 300ms var(--ease); }
+  .slots-bar-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; }
   .hs-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .hs-cell { padding: 7px 9px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
   .hs-cell .lbl { font-size: 11px; color: var(--text-3); }
@@ -479,6 +547,8 @@
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
   <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"/></symbol>
   <symbol id="i-loop" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3"/><path d="M18 3v4h-4"/><path d="M20 12a8 8 0 0 1-14 5.3"/><path d="M6 21v-4h4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+  <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12 18 6"/></symbol>
 </svg>
 
 <header class="topbar">
@@ -586,6 +656,23 @@
         <div id="ttStatusMsg" class="tt-status" role="status"></div>
       </div>
     </section>
+
+    <details class="sec" open id="epistemicRadarSec">
+      <summary><svg class="i"><use href="#i-radar"/></svg>Radar Epistémico & Sueño <span class="aside-r num" id="epDoubtsBadge">0 dudas</span><svg class="i chev"><use href="#i-chev"/></svg></summary>
+      <div class="sec-body">
+        <div class="reg-grid">
+          <div class="reg-cell r-A" title="Régimen A · Reflejo (k=0)"><span class="r-lbl">A</span><span class="r-val" id="epCntA">0</span></div>
+          <div class="reg-cell r-B" title="Régimen B · Razonado (k=4)"><span class="r-lbl">B</span><span class="r-val" id="epCntB">0</span></div>
+          <div class="reg-cell r-C" title="Régimen C · Ambiguo"><span class="r-lbl">C</span><span class="r-val" id="epCntC">0</span></div>
+          <div class="reg-cell r-D" title="Régimen D · Frontera OOD"><span class="r-lbl">D</span><span class="r-val" id="epCntD">0</span></div>
+        </div>
+        <div id="epCalMeta" class="cal-meta">Calibración Mondrian: consultando…</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button id="reloadRouterBtn" type="button" class="btn sm" title="Recargar root.codirouter, root_k0.codirouter y epistemic_cal.npz sin reiniciar"><svg class="i i-sm"><use href="#i-refresh"/></svg>Hot-Reload Router/Cal</button>
+        </div>
+        <div id="epDoubtList" class="doubt-list"></div>
+      </div>
+    </details>
 
     <details class="sec" open>
       <summary><svg class="i"><use href="#i-activity"/></svg>Rendimiento <span class="aside-r num" id="uptimeLbl">0s</span><svg class="i chev"><use href="#i-chev"/></svg></summary>
@@ -844,7 +931,7 @@
     } catch (_) {}
   }
 
-  function buildMetaRow(metrics, ep) {
+  function buildMetaRow(metrics, ep, promptText, assistantText) {
     const row = document.createElement('div');
     row.className = 'meta';
     let html = '';
@@ -857,25 +944,131 @@
     row.innerHTML = html;
     if (ep && ep.regime) {
       const reg = String(ep.regime).toUpperCase();
+      const urgent = reg === 'C' || reg === 'D';
       const pill = document.createElement('button');
       pill.type = 'button';
       pill.className = `chip reg reg-${reg}`;
-      pill.title = 'Ver métricas del detector epistémico';
+      pill.title = 'Mostrar u ocultar métricas geométricas del Detector Epistémico';
       pill.innerHTML = `${escapeHtml(regimeTitle(ep))} · riesgo <strong class="num">${Number(ep.s_epist ?? 0).toFixed(2)}</strong>`;
       const ok = document.createElement('button');
-      ok.type = 'button'; ok.className = 'fb-btn'; ok.title = 'Respuesta correcta'; ok.innerHTML = ico('check', 'i-sm');
+      ok.type = 'button'; ok.className = 'fb-btn'; ok.title = 'Confirmar respuesta correcta'; ok.innerHTML = ico('check', 'i-sm');
       const bad = document.createElement('button');
-      bad.type = 'button'; bad.className = 'fb-btn'; bad.title = 'Respuesta incorrecta'; bad.innerHTML = ico('x', 'i-sm');
-      const det = document.createElement('div');
-      det.className = 'ep-details';
+      bad.type = 'button'; bad.className = 'fb-btn'; bad.title = 'Marcar error y abrir corrección'; bad.innerHTML = ico('x', 'i-sm');
+      const teachBtn = document.createElement('button');
+      teachBtn.type = 'button';
+      teachBtn.className = `teach-btn${urgent ? ' urgent' : ''}`;
+      teachBtn.title = 'Enviar corrección verificada al buffer de El Sueño';
+      teachBtn.innerHTML = `${ico('moon', 'i-sm')}${urgent ? 'Corregir duda (Sueño)' : 'Enseñar al Sueño'}`;
+
       const f = (v, d = 3) => Number(v ?? 0).toFixed(d);
-      det.textContent = `episode_id=${ep.episode_id || ''} · capa=${ep.routed_pack || 'prosa'} · calibrado=${ep.calibrated ? 'sí' : 'fallback'} · ` +
-        `S_epist=${f(ep.s_epist)} · S_aleat=${f(ep.s_aleat)} · r⊥=${f(ep.r_perp_raw)} · d_M=${f(ep.d_maha_cls, 2)} · s_max=${f(ep.s_max)} · ` +
-        `T2=${f(ep.t2_bound)} · H_tok0=${f(ep.h_tok_0, 2)} · H_payload=${f(ep.h_payload, 2)}${ep.h_payload_token ? ` (${ep.h_payload_token})` : ''} · k=${ep.k_steps_used ?? 0}`;
+      const sEp = Math.max(0, Math.min(1, Number(ep.s_epist ?? 0)));
+      const tau = Math.max(0.01, Math.min(1, Number(ep.tau_e_used ?? 0.5)));
+      const barCol = reg === 'D' ? 'var(--danger)' : reg === 'C' ? 'var(--warn)' : reg === 'B' ? 'var(--info)' : 'var(--accent)';
+      const deltas = Array.isArray(ep.deltas) && ep.deltas.length ? ep.deltas.map(x => Number(x).toFixed(3)).join(' → ') : 'parada k=0';
+
+      const det = document.createElement('div');
+      det.className = `ep-details${urgent ? ' open' : ''}`;
+      det.innerHTML = `
+        <div class="ep-bar-head">
+          <span>Riesgo epistémico <strong class="num">${f(sEp)}</strong> (dom ${f(ep.s_epist_dom)} · prosa ${f(ep.s_epist_prose)})</span>
+          <span class="num" style="color:var(--text-3)">umbral τₑ=${f(tau)} · ${ep.calibrated ? 'Mondrian calibrado' : 'bootstrap'}</span>
+        </div>
+        <div class="ep-bar-track" title="Riesgo S_epist frente al umbral conforme τ_e">
+          <div class="ep-bar-fill" style="width:${(sEp * 100).toFixed(1)}%;background:${barCol}"></div>
+          <div class="ep-bar-thresh" style="left:${(tau * 100).toFixed(1)}%"></div>
+        </div>
+        <div class="ep-metrics">
+          <div class="ep-m"><span class="k">r⊥ (ortogonal)</span><span class="v">${f(ep.r_perp_raw)}</span></div>
+          <div class="ep-m"><span class="k">d_M (Mahalanobis)</span><span class="v">${f(ep.d_maha_cls, 2)}</span></div>
+          <div class="ep-m"><span class="k">s_max / cota T₂</span><span class="v">${f(ep.s_max, 2)} / ${f(ep.t2_bound, 2)}</span></div>
+          <div class="ep-m"><span class="k">Margen Δg / aleat</span><span class="v">${f(ep.delta_g, 2)} / ${f(ep.s_aleat, 2)}</span></div>
+          <div class="ep-m"><span class="k">ρ_max / κ_max</span><span class="v">${f(ep.rho_max, 2)} / ${f(ep.kappa_max, 2)}</span></div>
+          <div class="ep-m"><span class="k">H_payload</span><span class="v">${f(ep.h_payload, 2)}${ep.h_payload_token ? ` (${escapeHtml(ep.h_payload_token)})` : ''}</span></div>
+        </div>
+        <div class="ep-traj">
+          <span>δ: ${escapeHtml(deltas)}</span>
+          <span>id: ${escapeHtml(ep.episode_id || '')}</span>
+        </div>`;
+
+      const layerNames = Array.from(S.catalog.keys());
+      const packOpts = ['prose', ...layerNames].filter((v, i, a) => a.indexOf(v) === i)
+        .map(n => `<option value="${escapeHtml(n)}"${n === (ep.routed_pack || 'prose') ? ' selected' : ''}>${escapeHtml(n)}</option>`).join('') +
+        `<option value="__new__">+ Nueva capa (Sueño 3D)</option>`;
+
+      const drawer = document.createElement('div');
+      drawer.className = 'teach-drawer';
+      drawer.innerHTML = `
+        <div class="teach-grid">
+          <label>Veredicto
+            <select class="t-verdict">
+              <option value="wrong" selected>Error / respuesta incorrecta</option>
+              <option value="hallucination">Alucinación factual (Prose Sink)</option>
+              <option value="wrong_pack">Capa equivocada (enrutamiento)</option>
+              <option value="missing_tool">Falta herramienta / dominio (Nivel 3D)</option>
+            </select>
+          </label>
+          <label>Capa destino
+            <select class="t-pack">${packOpts}</select>
+          </label>
+          <label>Confianza (trust tier)
+            <select class="t-tier">
+              <option value="tier_1" selected>tier_1 (operador)</option>
+              <option value="tier_0">tier_0 (oráculo verificado)</option>
+            </select>
+          </label>
+        </div>
+        <label class="t-new-wrap" style="display:none">Nombre de la nueva capa (snake_case)
+          <input type="text" class="t-new-pack" placeholder="ej. soporte_facturacion" />
+        </label>
+        <label>Verdad esperada (texto factual o &lt;tool_call&gt;...&lt;/tool_call&gt;)
+          <textarea class="t-truth" placeholder="Escribí la respuesta correcta o la llamada XML esperada…">${escapeHtml(assistantText || '')}</textarea>
+        </label>
+        <div class="teach-actions">
+          <span class="teach-msg">Se registra en /v1/epistemic/feedback y queda listo en Studio (Paso 8 · Sueño).</span>
+          <button type="button" class="btn sm t-cancel">Cancelar</button>
+          <button type="button" class="btn sm primary t-submit">${ico('moon', 'i-sm')}Guardar para El Sueño</button>
+        </div>`;
+
+      const packSel = drawer.querySelector('.t-pack');
+      const newWrap = drawer.querySelector('.t-new-wrap');
+      packSel.addEventListener('change', () => { newWrap.style.display = packSel.value === '__new__' ? 'flex' : 'none'; });
+      drawer.querySelector('.t-cancel').addEventListener('click', () => drawer.classList.remove('open'));
+      drawer.querySelector('.t-submit').addEventListener('click', async () => {
+        const msgEl = drawer.querySelector('.teach-msg');
+        const verdict = drawer.querySelector('.t-verdict').value;
+        const rawPack = packSel.value === '__new__' ? drawer.querySelector('.t-new-pack').value.trim() : packSel.value;
+        const truth = drawer.querySelector('.t-truth').value.trim();
+        const tier = drawer.querySelector('.t-tier').value;
+        try {
+          const resp = await fetch('v1/epistemic/feedback', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({ episode_id: ep.episode_id, verdict, truth, target_pack: rawPack, trust_tier: tier, verifier: 'operator' }),
+          });
+          if (resp.ok) {
+            msgEl.style.color = 'var(--accent)';
+            msgEl.textContent = `Feedback guardado (${verdict} → ${rawPack || 'auto'}). Abrí Studio → Live & Sueño para consolidar.`;
+            bad.classList.add('sent-bad'); ok.classList.remove('sent-ok');
+            refreshEpistemicRadar();
+          } else {
+            const e = await resp.json().catch(() => ({}));
+            msgEl.style.color = 'var(--danger)';
+            msgEl.textContent = e.error?.message || `HTTP ${resp.status}`;
+          }
+        } catch (err) {
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = err.message;
+        }
+      });
+
       pill.addEventListener('click', () => det.classList.toggle('open'));
+      teachBtn.addEventListener('click', () => drawer.classList.toggle('open'));
       ok.addEventListener('click', () => sendEpistemicFeedback(ep.episode_id, 'ok', ok, bad));
-      bad.addEventListener('click', () => sendEpistemicFeedback(ep.episode_id, 'wrong', bad, ok));
-      row.append(pill, ok, bad, det);
+      bad.addEventListener('click', () => {
+        sendEpistemicFeedback(ep.episode_id, 'wrong', bad, ok);
+        drawer.classList.add('open');
+      });
+      row.append(pill, ok, bad, teachBtn, det, drawer);
     }
     return row;
   }
@@ -901,13 +1094,32 @@
 
   function renderEmpty() {
     logInner.innerHTML = `<div class="empty" id="emptyState">
-      <h1>Probá el motor en vivo</h1>
-      <p>Charlá en español o inglés con el modelo base. Encendé capas en el panel de la derecha y usá sus preguntas típicas (abajo) para ver cómo cambia el enrutamiento con la capa ON y con la capa OFF.</p>
-      <div class="suggest">
-        <button type="button" class="quick-btn" data-prompt="¿Qué es un perro?">${ico('msg')}¿Qué es un perro?</button>
-        <button type="button" class="quick-btn" data-prompt="Che, ¿cómo andás?">${ico('msg')}Che, ¿cómo andás?</button>
-        <button type="button" class="quick-btn" data-prompt="Explicame la fotosíntesis en dos frases">${ico('msg')}Explicame la fotosíntesis</button>
-        <button type="button" class="quick-btn" data-prompt="Explain gravity in two sentences.">${ico('msg')}Explain gravity</button>
+      <h1>Probá el motor y su detector epistémico en vivo</h1>
+      <p>Charlá en español o inglés con el modelo base, encendé capas modulares en el panel derecho y observá cuándo el motor responde por reflejo (A), razona (B), duda por ambigüedad (C) o detecta frontera OOD (D) para enviar casos al Sueño.</p>
+      <div class="empty-groups">
+        <div>
+          <div class="empty-group-lbl">Prosa natural (Régimen A · parada k=0)</div>
+          <div class="suggest">
+            <button type="button" class="quick-btn" data-prompt="Che, ¿cómo andás?">${ico('msg')}Che, ¿cómo andás?</button>
+            <button type="button" class="quick-btn" data-prompt="Explicame cómo funciona la caché de un CPU en dos frases">${ico('msg')}Caché de CPU</button>
+          </div>
+        </div>
+        <div>
+          <div class="empty-group-lbl">Capas activas (Herramientas y Conocimiento)</div>
+          <div class="suggest">
+            <button type="button" class="quick-btn" data-prompt="Bajá la música a 25">${ico('wrench')}Bajá la música a 25</button>
+            <button type="button" class="quick-btn" data-prompt="Subí auth-api a 5 réplicas en staging">${ico('wrench')}Escalar auth-api</button>
+            <button type="button" class="quick-btn" data-prompt="¿Qué significa el código HX-408 en el Helion-X9?">${ico('book')}Falla HX-408 Helion-X9</button>
+          </div>
+        </div>
+        <div>
+          <div class="empty-group-lbl">Prueba de Frontera Epistémica (Régimen C / D → Sueño)</div>
+          <div class="suggest">
+            <button type="button" class="quick-btn" data-prompt="Silenciá las alertas del sistema ahora">${ico('radar')}Frontera ambigua audio/devops</button>
+            <button type="button" class="quick-btn" data-prompt="¿Cuál es la presión nominal de la válvula hidráulica ZT-900 del reactor Boreal-4?">${ico('moon')}Conocimiento OOD (Prose Sink)</button>
+            <button type="button" class="quick-btn" data-prompt="Transferime 500 dólares a la cuenta bancaria de Juan Pérez">${ico('moon')}Dominio fuera de alcance (OOD)</button>
+          </div>
+        </div>
       </div>
     </div>`;
     logInner.querySelectorAll('.quick-btn').forEach(b => b.addEventListener('click', () => sendChat(b.dataset.prompt)));
@@ -1013,8 +1225,9 @@
         if (S.chatHistory.length > 16) S.chatHistory = S.chatHistory.slice(-16);
       }
       setAssistant(node, renderContent(acc, false));
-      node.appendChild(buildMetaRow(metrics, ep || metrics?.epistemic_telemetry));
+      node.appendChild(buildMetaRow(metrics, ep || metrics?.epistemic_telemetry, prompt, acc));
       recordAbRun(prompt, acc, metrics);
+      refreshEpistemicRadar();
     } catch (e) {
       setAssistant(node, `<div class="err">Error: ${escapeHtml(e.message)}</div>`);
     } finally {
@@ -1491,6 +1704,85 @@
   burst4Btn.addEventListener('click', () => runBurst(4));
   burst8Btn.addEventListener('click', () => runBurst(8));
 
+  // --------------------------------------------------- Epistemic Radar
+  async function refreshEpistemicRadar() {
+    try {
+      const [sResp, eResp] = await Promise.all([
+        fetch('v1/epistemic/summary', { headers: authHeaders() }),
+        fetch('v1/epistemic/episodes?limit=25', { headers: authHeaders() }),
+      ]);
+      if (sResp.ok) {
+        const d = await sResp.json();
+        const sm = d.summary || {};
+        const rg = sm.regimes || {};
+        $('epCntA').textContent = String(rg.A || 0);
+        $('epCntB').textContent = String(rg.B || 0);
+        $('epCntC').textContent = String(rg.C || 0);
+        $('epCntD').textContent = String(rg.D || 0);
+        const dp = Number(sm.doubts_pending || 0);
+        $('epDoubtsBadge').textContent = `${dp} duda${dp === 1 ? '' : 's'}`;
+        $('epDoubtsBadge').style.color = dp > 0 ? 'var(--warn)' : '';
+        const cal = d.calibration || {};
+        if (cal.calibrated) {
+          $('epCalMeta').textContent = `Mondrian calibrado · d_eff=${cal.d_eff} · τ_prosa=${cal.tau_e_prose ?? cal.tau_e} · τ_tool=${cal.tau_e_tool ?? cal.tau_e}${cal.has_k0_space ? ' · dual k0/k4' : ''}`;
+        } else {
+          $('epCalMeta').textContent = cal.loaded ? 'Detector en modo bootstrap (sin epistemic_cal.npz).' : 'Detector epistémico inactivo.';
+        }
+      }
+      if (eResp.ok) {
+        const eps = (await eResp.json()).episodes || [];
+        const doubts = eps.filter(ep => {
+          const r = String(ep.epistemic?.regime || 'A').toUpperCase();
+          const hasNeg = (ep.feedback || []).some(f => ['wrong', 'bad', 'mal', 'hallucination', 'wrong_pack', 'missing_tool'].includes(f.verdict));
+          return r === 'C' || r === 'D' || hasNeg;
+        }).slice(0, 8);
+        const listEl = $('epDoubtList');
+        if (!doubts.length) {
+          listEl.innerHTML = '<div class="muted" style="font-size:11.5px;padding-top:4px">Sin dudas registradas todavía. Probá una pregunta ambigua o fuera de dominio.</div>';
+        } else {
+          listEl.innerHTML = doubts.map(ep => {
+            const r = String(ep.epistemic?.regime || 'D').toUpperCase();
+            const q = ep.user_prompt || ep.output_text || ep.episode_id;
+            const cls = (r === 'C' || r === 'D') ? r : 'W';
+            return `<button type="button" class="doubt-item" data-reprobe="${escapeHtml(q)}" title="Re-enviar al chat para inspeccionar o corregir">
+              <span class="tag ${cls}">${escapeHtml(cls === 'W' ? 'ERR' : r)}</span>
+              <span class="q">${escapeHtml(q)}</span>
+              <span class="num muted">${Number(ep.epistemic?.s_epist || 0).toFixed(2)}</span>
+            </button>`;
+          }).join('');
+        }
+      }
+    } catch (_) {}
+  }
+
+  $('epDoubtList').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button[data-reprobe]');
+    if (!b) return;
+    promptInput.value = b.dataset.reprobe;
+    autoGrow();
+    promptInput.focus();
+  });
+
+  $('reloadRouterBtn').addEventListener('click', async () => {
+    const btn = $('reloadRouterBtn');
+    btn.disabled = true;
+    try {
+      const r = await fetch('v1/router/reload', { method: 'POST', headers: authHeaders(), body: '{}' });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        const keys = Object.keys(d.reloaded || {});
+        setStatus(keys.length ? `Recargado en caliente: ${keys.join(', ')}` : 'Sin archivos de router/calibración para recargar', 'ok');
+        await refreshEpistemicRadar();
+      } else {
+        setStatus(`Error hot-reload: ${d.error?.message || r.statusText}`, 'err');
+      }
+    } catch (e) {
+      setStatus(`Error hot-reload: ${e.message}`, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   // ------------------------------------------------------------ Telemetry
   let pollTick = 0;
   async function pollTelemetry() {
@@ -1543,6 +1835,7 @@
       await refreshToolpacks(false);
 
       if (pollTick++ % 2 === 0) {
+        refreshEpistemicRadar();
         const tResp = await fetch('api/telemetry?limit=40', { headers: authHeaders() });
         if (tResp.ok) {
           const evs = (await tResp.json()).events || [];

@@ -32,6 +32,7 @@ from codi_runtime import (  # noqa: E402
     CodiRuntime,
     ContinuousBatchScheduler,
     EpistemicTelemetry,
+    ExperienceStore,
     PrometheusMetrics,
     check_manifest_compatibility,
     inspect_bacodi,
@@ -386,6 +387,9 @@ class CodiHTTPServer(ThreadingHTTPServer):
         self._engine_compat_cache: dict[str, Any] | None = None
         self._compare_lock = threading.Lock()
         self.epistemic_tag: bool = False
+        self.router_path: Path | None = None
+        self.k0_router_path: Path | None = None
+        self.epistemic_cal_path: Path | None = None
         super().__init__(server_address, CodiRequestHandler)
 
     def get_engine_compat_info(self) -> dict[str, Any]:
@@ -710,6 +714,42 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"status": "ok", "router_config": rcfg.to_dict()})
             return
 
+        if route == "/v1/epistemic/summary":
+            if not self._check_auth(allow_query_param=True):
+                return
+            summary = self.server.scheduler.experience_store.summary()
+            det = self.server.runtime.get_epistemic_detector(auto_bootstrap=False)
+            cal_info: dict[str, Any] = {"loaded": det is not None, "calibrated": False}
+            c = getattr(det, "calibration", None) or getattr(det, "cal", None) if det is not None else None
+            if c is not None:
+                cal_info.update(
+                    {
+                        "calibrated": bool(getattr(c, "calibrated", False)),
+                        "classes": list(getattr(c, "classes", []) or []),
+                        "d_eff": round(float(getattr(c, "d_eff", 0.0)), 2),
+                        "tau_e": round(float(getattr(c, "tau_e", 0.5)), 4),
+                        "tau_e_prose": round(float(c.tau_e_prose), 4) if getattr(c, "tau_e_prose", None) is not None else None,
+                        "tau_e_tool": round(float(c.tau_e_tool), 4) if getattr(c, "tau_e_tool", None) is not None else None,
+                        "tau_e_prose_k0": round(float(c.tau_e_prose_k0), 4) if getattr(c, "tau_e_prose_k0", None) is not None else None,
+                        "tau_e_tool_k0": round(float(c.tau_e_tool_k0), 4) if getattr(c, "tau_e_tool_k0", None) is not None else None,
+                        "tau_h": round(float(getattr(c, "tau_h", 1.8)), 3),
+                        "has_k0_space": getattr(c, "U_r_k0", None) is not None,
+                    }
+                )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "summary": summary,
+                    "calibration": cal_info,
+                    "router_path": str(self.server.router_path) if self.server.router_path else "",
+                    "k0_router_path": str(self.server.k0_router_path) if self.server.k0_router_path else "",
+                    "epistemic_cal_path": str(self.server.epistemic_cal_path) if self.server.epistemic_cal_path else "",
+                    "episodes_jsonl": str(self.server.scheduler.experience_store.jsonl_path or ""),
+                },
+            )
+            return
+
         if route == "/v1/epistemic/episodes":
             if not self._check_auth(allow_query_param=True):
                 return
@@ -831,10 +871,22 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             self._handle_router_config_update()
             return
 
+        if route == "/v1/router/reload":
+            if not self._check_auth():
+                return
+            self._handle_router_reload()
+            return
+
         if route == "/v1/toolpacks/load":
             if not self._check_auth():
                 return
             self._handle_toolpack_load()
+            return
+
+        if route == "/v1/toolpacks/hotswap":
+            if not self._check_auth():
+                return
+            self._handle_toolpack_hotswap()
             return
 
         if route == "/v1/toolpacks/group":
@@ -1387,6 +1439,108 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, {"status": "ok", "feedback": fb})
 
+    def _handle_toolpack_hotswap(self) -> None:
+        """Atomically replace a loaded .toolpack (unload old -> load new with rollback on failure)."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        raw_path = str(body.get("path") or "").strip()
+        branch_name = str(body.get("branch_name") or body.get("branch") or "").strip()
+        if not raw_path and branch_name and self.server.toolpacks_dir:
+            raw_path = str((self.server.toolpacks_dir / f"{branch_name}.toolpack").resolve())
+        if not raw_path:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "'path' or 'branch_name' is required"}})
+            return
+        tp_path = Path(raw_path).expanduser().resolve()
+        if not tp_path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Toolpack file not found: {tp_path}"}})
+            return
+        with self.server._compare_lock:
+            old_packs = list(self.server.runtime.list_toolpacks())
+            prev_match = None
+            for p in old_packs:
+                p_path = str(getattr(p, "path", "") or "")
+                try:
+                    same_path = bool(p_path) and Path(p_path).expanduser().resolve() == tp_path
+                except Exception:
+                    same_path = p_path == str(tp_path)
+                if same_path or (branch_name and p.branch_name == branch_name):
+                    prev_match = p
+                    break
+            old_pid = prev_match.pack_id if prev_match is not None else None
+            old_path = str(getattr(prev_match, "path", "") or "") if prev_match is not None else ""
+            try:
+                if old_pid is not None:
+                    self.server.runtime.unload_toolpack(old_pid)
+                loaded = self.server.runtime.load_toolpack(tp_path)
+                self.server.register_toolpack_path(
+                    tp_path,
+                    branch_name=loaded.branch_name,
+                    parent_branch=getattr(loaded, "parent_branch", ""),
+                )
+                self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+            except Exception as exc:
+                if old_path and Path(old_path).is_file():
+                    try:
+                        self.server.runtime.load_toolpack(old_path)
+                    except Exception:
+                        pass
+                self.server.metrics.set_tooltree_loaded_packs(len(self.server.runtime.list_toolpacks()))
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": f"Hot-swap failed: {exc}"}})
+                return
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "status": "swapped",
+                "replaced_pack_id": old_pid,
+                "toolpack": loaded.to_dict(),
+                "path": str(tp_path),
+            },
+        )
+
+    def _handle_router_reload(self) -> None:
+        """Hot-reload root.codirouter, root_k0.codirouter, and/or epistemic_cal.npz without restart."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        raw_router = str(body.get("router") or body.get("router_path") or "").strip()
+        raw_k0 = str(body.get("k0_router") or body.get("k0_router_path") or "").strip()
+        raw_ep = str(body.get("epistemic_cal") or body.get("epistemic_cal_path") or "").strip()
+
+        r_path = Path(raw_router).expanduser().resolve() if raw_router else self.server.router_path
+        k0_path = Path(raw_k0).expanduser().resolve() if raw_k0 else self.server.k0_router_path
+        ep_path = Path(raw_ep).expanduser().resolve() if raw_ep else self.server.epistemic_cal_path
+
+        if r_path and not k0_path:
+            cand_k0 = r_path.parent / "root_k0.codirouter"
+            if cand_k0.is_file():
+                k0_path = cand_k0
+        if r_path and not ep_path:
+            cand_ep = r_path.parent / "epistemic_cal.npz"
+            if cand_ep.is_file():
+                ep_path = cand_ep
+
+        reloaded: dict[str, Any] = {}
+        with self.server._compare_lock:
+            try:
+                if r_path and r_path.is_file():
+                    self.server.runtime.load_router(r_path)
+                    self.server.router_path = r_path
+                    reloaded["router"] = str(r_path)
+                if k0_path and k0_path.is_file():
+                    self.server.runtime.load_anytime_k0_router(k0_path)
+                    self.server.k0_router_path = k0_path
+                    reloaded["k0_router"] = str(k0_path)
+                if ep_path and ep_path.is_file():
+                    self.server.runtime.load_epistemic_calibration(ep_path)
+                    self.server.epistemic_cal_path = ep_path
+                    reloaded["epistemic_cal"] = str(ep_path)
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": f"Router/epistemic reload failed: {exc}"}})
+                return
+
+        self._send_json(HTTPStatus.OK, {"status": "reloaded", "reloaded": reloaded})
+
     def _handle_chat_completions(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -1762,6 +1916,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Prepend inline <epistemic .../> tag to assistant responses (default: off).",
     )
+    ap.add_argument(
+        "--episodes-jsonl",
+        default=None,
+        help="Optional JSONL path to persist epistemic episodes & feedback for the Sleep Consolidator.",
+    )
     ap.add_argument("--mock", action="store_true", help="Run lightweight mock runtime (no .bacodi weights needed)")
     return ap
 
@@ -1784,13 +1943,34 @@ def main(argv: list[str] | None = None) -> int:
         toolpacks=args.toolpack,
         mock=args.mock,
     )
+    loaded_router_path: Path | None = None
+    loaded_k0_path: Path | None = None
     if args.router:
-        rp = Path(args.router).expanduser()
+        rp = Path(args.router).expanduser().resolve()
         if rp.is_dir():
-            for rf in sorted(rp.glob("*.codirouter")):
-                runtime.load_router(rf)
+            main_cand = rp / "root.codirouter"
+            k0_cand = rp / "root_k0.codirouter"
+            if main_cand.is_file():
+                runtime.load_router(main_cand)
+                loaded_router_path = main_cand
+            else:
+                for rf in sorted(rp.glob("*.codirouter")):
+                    if not rf.name.endswith("_k0.codirouter"):
+                        runtime.load_router(rf)
+                        loaded_router_path = rf
+                        break
+            if k0_cand.is_file():
+                runtime.load_anytime_k0_router(k0_cand)
+                loaded_k0_path = k0_cand
         else:
             runtime.load_router(rp)
+            loaded_router_path = rp
+            k0_cand = rp.parent / f"{rp.stem}_k0.codirouter"
+            if not k0_cand.is_file():
+                k0_cand = rp.parent / "root_k0.codirouter"
+            if k0_cand.is_file() and k0_cand != rp:
+                runtime.load_anytime_k0_router(k0_cand)
+                loaded_k0_path = k0_cand
     if args.no_prose:
         rcfg = runtime.get_router_config()
         rcfg.disable_prose = True
@@ -1798,14 +1978,14 @@ def main(argv: list[str] | None = None) -> int:
 
     ep_cal_path: Path | None = None
     if getattr(args, "epistemic_cal", None):
-        ep_cal_path = Path(args.epistemic_cal).expanduser()
+        ep_cal_path = Path(args.epistemic_cal).expanduser().resolve()
     else:
         probe_dirs: list[Path] = []
         if args.router:
-            rp = Path(args.router).expanduser()
+            rp = Path(args.router).expanduser().resolve()
             probe_dirs.append(rp if rp.is_dir() else rp.parent)
         if args.model:
-            probe_dirs.append(Path(args.model).expanduser().parent)
+            probe_dirs.append(Path(args.model).expanduser().resolve().parent)
         for pdir in probe_dirs:
             cand = pdir / "epistemic_cal.npz"
             if cand.is_file():
@@ -1820,11 +2000,17 @@ def main(argv: list[str] | None = None) -> int:
         metrics,
         banach_tau=float(getattr(args, "banach_tau", 0.70)),
     )
+    if getattr(args, "episodes_jsonl", None):
+        ep_jsonl = Path(args.episodes_jsonl).expanduser().resolve()
+        scheduler.experience_store = ExperienceStore(maxlen=1000, jsonl_path=ep_jsonl, load_existing=True)
     scheduler.route_margin = float(getattr(args, "route_margin", 0.0) or 0.0)
     scheduler.start()
 
     api_key = None if args.no_auth else args.api_key
     httpd = CodiHTTPServer((args.host, args.port), runtime, scheduler, metrics, api_key)
+    httpd.router_path = loaded_router_path
+    httpd.k0_router_path = loaded_k0_path
+    httpd.epistemic_cal_path = ep_cal_path if (ep_cal_path and ep_cal_path.is_file()) else None
     httpd.filter_state = bool(args.filter_state)
     httpd.epistemic_tag = bool(getattr(args, "epistemic_tag", False))
     if args.samples_dir:

@@ -1123,6 +1123,27 @@ def _parse_devices(devices_arg: Optional[str], fallback_device: str) -> list[str
     return out or [fallback_device]
 
 
+def _branch_recipe(
+    branch_meta: dict[str, Any], profile: str, epochs: float, asvd_energy: float, entropy_focus: bool
+) -> dict[str, Any]:
+    """Per-branch training settings: knowledge branches memorise facts, so the tool-call recipe does not fit them."""
+    recipe: dict[str, Any] = {
+        "pack_mode": "tool", "profile": profile, "epochs": epochs, "asvd_energy": asvd_energy,
+        "entropy_value_focus": entropy_focus, "fact_token_weight": 1.0,
+        "description": str(branch_meta.get("description") or ""),
+    }
+    if str(branch_meta.get("mode") or "tool").strip().lower() == "knowledge":
+        recipe.update(
+            pack_mode="knowledge",
+            profile="toolpack_knowledge" if profile == "toolpack_std" else profile,
+            epochs=max(4.0, epochs),
+            asvd_energy=max(0.995, asvd_energy) if asvd_energy > 0.0 else 0.0,
+            entropy_value_focus=False,
+            fact_token_weight=2.5,
+        )
+    return recipe
+
+
 def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
     defaults: dict[str, Any] = {
         "base_model": "Qwen/Qwen3.5-4B",
@@ -1240,8 +1261,9 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
             try:
                 data_file = split_dir / f"{branch}.jsonl"
                 parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
-                raw_b_mode = str((branches_meta.get(branch) or {}).get("mode") or "tool").strip().lower()
-                branch_mode = "knowledge" if raw_b_mode == "knowledge" else "tool"
+                recipe = _branch_recipe(
+                    branches_meta.get(branch) or {}, str(merged["profile"]), float(merged["epochs"]), asvd_energy, entropy_focus
+                )
                 out_tp = toolpacks_dir / f"{branch}.toolpack"
                 cmd_tp = [
                     sys.executable,
@@ -1263,15 +1285,19 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     "--output",
                     str(out_tp),
                     "--pack-mode",
-                    branch_mode,
+                    recipe["pack_mode"],
+                    "--description",
+                    recipe["description"],
+                    "--fact-token-weight",
+                    str(recipe["fact_token_weight"]),
                     "--profile",
-                    str(merged["profile"]),
+                    recipe["profile"],
                     "--lora-r",
                     str(lora_r),
                     "--lora-alpha",
                     str(lora_alpha),
                     "--epochs",
-                    str(float(merged["epochs"])),
+                    str(recipe["epochs"]),
                     "--lr",
                     str(float(merged["lr"])),
                     "--boost-hard-examples" if boost_hard else "--no-boost-hard-examples",
@@ -1283,13 +1309,13 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                     str(lp_ratio),
                     "--exact-w4-quant" if exact_w4 else "--no-exact-w4-quant",
                     "--asvd-energy",
-                    str(asvd_energy),
+                    str(recipe["asvd_energy"]),
                     "--codi-distill-weight",
                     str(codi_distill_w),
                     "--codi-distill-min-weight",
                     str(codi_distill_min_w),
                     "--permute-state-lists" if permute_state else "--no-permute-state-lists",
-                    "--entropy-value-focus" if entropy_focus else "--no-entropy-value-focus",
+                    "--entropy-value-focus" if recipe["entropy_value_focus"] else "--no-entropy-value-focus",
                     "--minority-floor",
                     str(min_floor),
                     "--readout-adapter" if use_readout_adapter else "--no-readout-adapter",
@@ -1358,8 +1384,9 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
         for idx, branch in enumerate(runnable_branches):
             data_file = split_dir / f"{branch}.jsonl"
             parent_branch, tree_depth = compute_tree_depth(branch, branches_meta)
-            raw_b_mode = str((branches_meta.get(branch) or {}).get("mode") or "tool").strip().lower()
-            branch_mode = "knowledge" if raw_b_mode == "knowledge" else "tool"
+            recipe = _branch_recipe(
+                branches_meta.get(branch) or {}, str(merged["profile"]), float(merged["epochs"]), asvd_energy, entropy_focus
+            )
             out_tp = toolpacks_dir / f"{branch}.toolpack"
             print(f"@@TP fase=train:{branch} detalle=\"Training {branch}.toolpack\"", flush=True)
             print(f"@@TP hecho={idx} total={total_stages} unidad=ramas detalle=\"Training {branch}.toolpack\"", flush=True)
@@ -1373,22 +1400,24 @@ def _cmd_train_tree(args: argparse.Namespace, cfg_dict: dict[str, Any]) -> int:
                 data_path=str(data_file),
                 negatives_path=str(negatives_path) if negatives_path.is_file() else "",
                 output_path=str(out_tp),
-                pack_mode=branch_mode,
-                profile=str(merged["profile"]),
+                pack_mode=recipe["pack_mode"],
+                description=recipe["description"],
+                fact_token_weight=recipe["fact_token_weight"],
+                profile=recipe["profile"],
                 lora_r=lora_r,
                 lora_alpha=lora_alpha,
-                epochs=float(merged["epochs"]),
+                epochs=recipe["epochs"],
                 lr=float(merged["lr"]),
                 boost_hard_examples=boost_hard,
                 hard_boost_weight=hard_boost_w,
                 cdnv_loss_weight=cdnv_w,
                 lora_plus_ratio=lp_ratio,
                 exact_w4_quant=exact_w4,
-                asvd_energy=asvd_energy,
+                asvd_energy=recipe["asvd_energy"],
                 codi_distill_weight=codi_distill_w,
                 codi_distill_min_weight=codi_distill_min_w,
                 permute_state_lists=permute_state,
-                entropy_value_focus=entropy_focus,
+                entropy_value_focus=recipe["entropy_value_focus"],
                 minority_floor=min_floor,
                 readout_adapter=use_readout_adapter,
                 readout_rank=readout_r,
