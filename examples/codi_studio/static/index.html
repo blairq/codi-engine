@@ -1810,7 +1810,7 @@
             </div>
             <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
               <label class="checkbox-row">
-                <input type="checkbox" id="srv-no-prose" />
+                <input type="checkbox" id="srv-no-prose" onchange="onToggleNoProseLive(this)" />
                 <span data-i18n="s6_no_prose">Modo solo tools (--no-prose: bloquea prosa en clase 0)</span>
               </label>
               <label class="checkbox-row">
@@ -1936,7 +1936,8 @@
           </div>
           <div class="toolbar">
             <button type="button" class="btn btn-sm" onclick="refreshSleepState()">Actualizar estado</button>
-            <button type="button" class="btn btn-primary btn-sm" data-job-btn="epistemic-cal" onclick="runEpistemicCalibration()">Calibrar Detector Epistémico (Mondrian)</button>
+            <button type="button" class="btn btn-primary btn-sm" data-job-btn="epistemic-cal" onclick="runEpistemicCalibration()">Calibrar Mondrian 3D</button>
+            <button type="button" class="btn btn-sm" data-job-btn="epistemic-autotune" onclick="runEpistemicAutotune()">Auto-Tune Online (Nivel 0)</button>
             <button type="button" class="btn btn-sm" id="s8-open-srv-btn" onclick="goStep(6)">Servidor en vivo</button>
           </div>
         </div>
@@ -4675,6 +4676,7 @@ function applyEvalQuickParams() {
 
 function renderServerStatus(st) {
   if (!st) return;
+  state.testServer = st;
   const pill = document.getElementById("top-server-pill");
   const lbl = document.getElementById("top-server-label");
   const chip = document.getElementById("s6-srv-chip");
@@ -4684,6 +4686,10 @@ function renderServerStatus(st) {
   const embedFrame = document.getElementById("s6-embed-frame");
   const stopBtn = document.getElementById("btn-srv-stop");
   const logsEl = document.getElementById("s6-srv-logs");
+  const noProseEl = document.getElementById("srv-no-prose");
+  if (noProseEl && document.activeElement !== noProseEl && typeof st.no_prose === "boolean") {
+    noProseEl.checked = !!st.no_prose;
+  }
 
   pill.classList.toggle("online", !!st.running);
   lbl.textContent = st.running ? `codi-server: :${st.port}${st.mock ? " (mock)" : ""}` : "codi-server: offline";
@@ -5104,6 +5110,31 @@ async function startTestServer() {
     renderServerStatus(st);
     showToast(st.running ? `codi-server running on :${st.port}` : "Server failed to start", st.running ? "ok" : "err");
   } catch (e) { showToast(e.message, "err"); }
+}
+
+async function onToggleNoProseLive(el) {
+  if (!el || !state.testServer || !state.testServer.running) return;
+  const key = (document.getElementById("srv-key")?.value || state.testServer.api_key || "codi-dev-key").trim();
+  el.disabled = true;
+  try {
+    const resp = await fetch("test-server/v1/router/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
+      body: JSON.stringify({ disable_prose: !!el.checked })
+    });
+    if (!resp.ok) {
+      el.checked = !el.checked;
+      showToast("No se pudo actualizar disable_prose en vivo", "err");
+      return;
+    }
+    state.testServer.no_prose = !!el.checked;
+    showToast(el.checked ? "Prosa desactivada en vivo (solo herramientas)" : "Prosa habilitada en vivo", el.checked ? "warn" : "ok");
+  } catch (e) {
+    el.checked = !el.checked;
+    showToast(e.message || "Error actualizando disable_prose", "err");
+  } finally {
+    el.disabled = false;
+  }
 }
 
 async function stopTestServer() {
@@ -5824,7 +5855,22 @@ async function runEpistemicCalibration() {
     });
     clearConsole();
     toggleConsole(true);
-    attachJobStream(res.job_id, "Calibrate Epistemic Detector (Mondrian)");
+    attachJobStream(res.job_id, "Calibrate Epistemic Detector (Mondrian 3D)");
+  } catch (e) { showToast(e.message, "err"); }
+}
+
+async function runEpistemicAutotune() {
+  const dev = (document.getElementById("s8-run-device") && document.getElementById("s8-run-device").value.trim()) || "cuda:0";
+  const eta = Number(document.getElementById("s8-eta")?.value || 0.25);
+  try {
+    const res = await api("/api/jobs/epistemic-autotune", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device: dev, eta })
+    });
+    clearConsole();
+    toggleConsole(true);
+    attachJobStream(res.job_id, "Online Epistemic Auto-Tune (Level 0)");
   } catch (e) { showToast(e.message, "err"); }
 }
 
@@ -5901,10 +5947,12 @@ function renderSleepState() {
   const cal = st.epistemic_calibration || {};
   const calBadge = document.getElementById("s8-cal-badge");
   if (calBadge) {
-    calBadge.textContent = cal.exists && cal.calibrated ? "Calibrado OK" : (cal.exists ? "Archivo presente" : "Sin calibrar");
+    calBadge.textContent = cal.exists && cal.calibrated ? (cal.has_modality_3d ? "Mondrian 3D OK" : "Calibrado OK") : (cal.exists ? "Archivo presente" : "Sin calibrar");
     calBadge.style.color = cal.exists && cal.calibrated ? "var(--green)" : "var(--amber)";
   }
-  setTxt("s8-cal-meta", cal.calibrated ? `d_eff=${cal.d_eff} · τ_p=${cal.tau_e_prose ?? cal.tau_e} · τ_t=${cal.tau_e_tool ?? cal.tau_e}` : "Tocá Calibrar Detector Epistémico");
+  const modThr = cal.modality_prose_threshold || {};
+  const m3dInfo = cal.has_modality_3d ? ` · json/code≥${modThr.json ?? modThr.code ?? 0.58}` : "";
+  setTxt("s8-cal-meta", cal.calibrated ? `d_eff=${cal.d_eff} · τ_p=${cal.tau_e_prose ?? cal.tau_e} · τ_t=${cal.tau_e_tool ?? cal.tau_e}${m3dInfo}` : "Tocá Calibrar Mondrian 3D");
 
   const srvChip = document.getElementById("s8-srv-status");
   if (srvChip) {

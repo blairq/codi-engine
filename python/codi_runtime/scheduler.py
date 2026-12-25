@@ -12,12 +12,14 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
-from .engine import CodiRuntime
+from .engine import CodiRuntime, RouteDecision
 from .epistemic import (
     EpistemicTelemetry,
     ExperienceStore,
+    classify_input_modality,
     generate_episode_id,
     is_payload_token,
+    is_payload_token_for_modality,
 )
 from .metrics import PrometheusMetrics, StepTelemetryEvent
 
@@ -131,9 +133,23 @@ class _ActiveSlot:
     gen_tokens_window: int = 0
     in_think_block: bool = False
     k_steps_executed: int = 0
+    input_modality: str = "prose"
+    output_modality: str = "prose"
+    schema_constrainer: Any = None
+    raw_gen_text: str = ""
+    h_value: float = 0.0
+    h_value_token: str = ""
 
 
 _EMPTY_THINK_PREFIX_RE = re.compile(r"^\s*<think>\s*</think>\s*")
+_PROSE_BLOCKED_TOOL_CALL = (
+    "<tool_call>\n"
+    "<function=ask_clarification>\n"
+    "<parameter=missing>in_domain_request</parameter>\n"
+    "<parameter=question>Prosa desactivada (modo solo herramientas): esta consulta está fuera del alcance de las capas activas.</parameter>\n"
+    "</function>\n"
+    "</tool_call>"
+)
 
 
 def _clean_visible_text(text: str, *, is_final: bool) -> str | None:
@@ -328,6 +344,10 @@ class ContinuousBatchScheduler:
 
     def _emit_token(self, slot: _ActiveSlot, tok_id: int) -> None:
         slot.gen_ids.append(tok_id)
+        try:
+            slot.raw_gen_text += self.runtime.decode([tok_id], skip_special_tokens=False)
+        except Exception:
+            pass
         full_text = self.runtime.decode(slot.gen_ids, skip_special_tokens=True)
         # Avoid flushing incomplete trailing UTF-8 replacement chars mid-stream
         safe_raw = full_text[:-1] if full_text.endswith("\ufffd") else full_text
@@ -342,10 +362,28 @@ class ContinuousBatchScheduler:
         if delta:
             slot.request.token_queue.put(StreamChunk(token_id=tok_id, text_delta=delta, done=False))
 
+    def _finish_prose_blocked(self, slot: _ActiveSlot, free_slots: list[int]) -> None:
+        """Deterministically short-circuit a slot when disable_prose=True blocks free-form prose."""
+        now = time.perf_counter()
+        slot.first_token_at = now
+        slot.last_token_at = now
+        slot.is_tool_call = True
+        slot.emitted_text = _PROSE_BLOCKED_TOOL_CALL
+        self.metrics.observe_ttft(now - slot.request.created_at)
+        if slot.request.stream:
+            slot.request.token_queue.put(
+                StreamChunk(token_id=None, text_delta=_PROSE_BLOCKED_TOOL_CALL, done=False)
+            )
+        self._finish_slot(slot, "stop")
+        free_slots.append(slot.slot_id)
+        free_slots.sort()
+
     def _finish_slot(self, slot: _ActiveSlot, finish_reason: str) -> None:
         now = time.perf_counter()
-        raw_final = self.runtime.decode(slot.gen_ids, skip_special_tokens=True)
+        raw_final = self.runtime.decode(slot.gen_ids, skip_special_tokens=True) if slot.gen_ids else ""
         final_text = _clean_visible_text(raw_final, is_final=True) or ""
+        if not final_text and slot.emitted_text:
+            final_text = slot.emitted_text
         if len(final_text) > len(slot.emitted_text):
             tail = final_text[len(slot.emitted_text) :]
             slot.emitted_text = final_text
@@ -412,6 +450,10 @@ class ContinuousBatchScheduler:
                     else:
                         eff_h_payload = max(slot.h_think_fallback, slot.h_tok_0)
                         eff_h_tok = slot.h_think_token
+                    rcfg_ep = self.runtime.get_router_config()
+                    active_cls = {p.branch_name for p in self.runtime.list_toolpacks()}
+                    if not rcfg_ep.disable_prose:
+                        active_cls.add("prose")
                     tel = det.evaluate(
                         slot.z_traj,
                         router_table=router_table,
@@ -423,6 +465,11 @@ class ContinuousBatchScheduler:
                         h_payload_token=eff_h_tok,
                         js_readout=slot.js_readout,
                         episode_id=slot.request.episode_id or generate_episode_id(),
+                        active_classes=active_cls,
+                        input_modality=slot.input_modality,
+                        output_modality=slot.output_modality,
+                        h_value=slot.h_value,
+                        h_value_token=slot.h_value_token,
                     )
                 epistemic_dict = tel.to_dict()
                 ep_id_out = tel.episode_id
@@ -525,6 +572,7 @@ class ContinuousBatchScheduler:
                             started_at=time.perf_counter(),
                             max_batch_seen=max(1, len(active) + len(to_admit)),
                             z_traj=z_init,
+                            input_modality=classify_input_modality(hint),
                         )
                     )
                 except Exception as exc:
@@ -540,8 +588,16 @@ class ContinuousBatchScheduler:
                         and (ep_detector is not None)
                         and any(s.request.include_epistemic for s in admitted_slots)
                     )
-                    if self.runtime.has_loaded_toolpacks():
-                        rcfg = self.runtime.get_router_config()
+                    rcfg_cur = self.runtime.get_router_config()
+                    has_packs_now = self.runtime.has_loaded_toolpacks()
+                    if (not has_packs_now) and rcfg_cur.disable_prose:
+                        # Mode: prose disabled with 0 active toolpacks -> block free-form base prose
+                        for slot in admitted_slots:
+                            slot.k_steps_executed = 0
+                            self._finish_prose_blocked(slot, free_slots)
+                        admitted_slots = []
+                    elif has_packs_now:
+                        rcfg = rcfg_cur
                         if self.runtime.uses_mid_layer_routing():
                             # Upgrade #1: fused mid-network Layer 15/16 routing (eliminates extra commit forward)
                             k_steps = int(
@@ -608,6 +664,18 @@ class ContinuousBatchScheduler:
                                 else:
                                     dec = self.runtime.route_slot(slot.slot_id, max_k=want_k)
                                     steps_done = k_total
+                                # Modality-aware prose_threshold (Appendix B): prevent pure json/code
+                                # prompts from weakly false-triggering a toolpack when prose is enabled.
+                                if (not rcfg.disable_prose) and dec.packs and ep_detector is not None:
+                                    mod_thr = ep_detector.calibration.get_prose_threshold(
+                                        slot.input_modality, default=rcfg.prose_threshold
+                                    )
+                                    if mod_thr > rcfg.prose_threshold and float(dec.confidence) < mod_thr:
+                                        dec = RouteDecision(
+                                            packs=[],
+                                            confidence=float(dec.prose_score),
+                                            prose_score=float(dec.prose_score),
+                                        )
                                 margin_thr = float(getattr(self, "route_margin", 0.0))
                                 chosen = list(dec.packs)
                                 if margin_thr > 0.0 and len(chosen) >= 2:
@@ -641,6 +709,7 @@ class ContinuousBatchScheduler:
                                 ]
                                 slot.router_confidence = dec.confidence
                                 slot.active_trie = self.runtime.get_trie_for_packs(pids, wts)
+                                slot.schema_constrainer = self.runtime.get_schema_constrainer_for_packs(pids)
                                 self.metrics.observe_tooltree_route(dec)
                                 if dec.packs:
                                     tool_slots.append(slot)
@@ -721,9 +790,26 @@ class ContinuousBatchScheduler:
                             free_slots.append(slot.slot_id)
                             free_slots.sort()
                         else:
-                            slot.cur_tok = first_tok
                             first_txt = self.runtime.decode([first_tok], skip_special_tokens=False)
-                            slot.is_tool_call = ("<tool_call>" in first_txt) or first_txt.lstrip().startswith("<tool")
+                            starts_tool = ("<tool_call>" in first_txt) or first_txt.lstrip().startswith("<tool")
+                            # Deterministic prose blocking when disable_prose=True:
+                            # - Tool packs (active_trie is not None) trained with prosa_neg may emit
+                            #   prose on off-topic prompts; block free-form prose cleanly.
+                            # - Knowledge packs / empty packs (active_trie is None) with low router
+                            #   confidence (< prose_threshold) must not leak general chat either.
+                            if rcfg_cur.disable_prose and (
+                                (slot.active_trie is not None and not starts_tool)
+                                or (slot.active_trie is None and slot.router_confidence < rcfg_cur.prose_threshold)
+                            ):
+                                self._finish_prose_blocked(slot, free_slots)
+                                continue
+                            slot.cur_tok = first_tok
+                            slot.is_tool_call = starts_tool
+                            slot.output_modality = (
+                                "tool_xml"
+                                if starts_tool
+                                else (slot.input_modality if slot.input_modality in ("code", "json") else "prose")
+                            )
                             slot.forced_ids = self._empty_think_tail(slot, first_txt)
                             self._emit_token(slot, first_tok)
                             if len(slot.gen_ids) >= max(1, slot.request.max_tokens):
@@ -759,7 +845,14 @@ class ContinuousBatchScheduler:
             )
 
             # 3. Single-slot speculative decode fast path (Trie para <tool_call>, MTP para prosa)
-            if cur_batch == 1 and self.runtime.has_verify_tokens and 0 in active and not active[0].forced_ids:
+            skip_spec_for_schema = (
+                cur_batch == 1
+                and 0 in active
+                and active[0].is_tool_call
+                and active[0].schema_constrainer is not None
+                and active[0].schema_constrainer.get_allowed_orig_tokens(active[0].raw_gen_text) is not None
+            )
+            if cur_batch == 1 and (not skip_spec_for_schema) and self.runtime.has_verify_tokens and 0 in active and not active[0].forced_ids:
                 slot = active[0]
                 draft: list[int] = []
                 draft_kind = ""
@@ -843,46 +936,75 @@ class ContinuousBatchScheduler:
                     slot.last_token_at = now
                     if slot.forced_ids:
                         nxt = slot.forced_ids.pop(0)
+                    elif (
+                        len(ordered_slots) == 1
+                        and not self.runtime.mock
+                        and slot.is_tool_call
+                        and slot.schema_constrainer is not None
+                    ):
+                        allowed_orig = slot.schema_constrainer.get_allowed_orig_tokens(slot.raw_gen_text)
+                        if allowed_orig is not None and nxt not in allowed_orig:
+                            try:
+                                logits_act = self.runtime.copy_last_logits()
+                                fixed_tok = slot.schema_constrainer.pick_constrained_token(logits_act, allowed_orig)
+                                if fixed_tok is not None:
+                                    nxt = int(fixed_tok)
+                            except Exception:
+                                pass
                     if nxt in eos_ids:
                         del active[slot.slot_id]
                         self._finish_slot(slot, "stop")
                         free_slots.append(slot.slot_id)
                     else:
+                        prev_raw = slot.raw_gen_text
                         slot.cur_tok = nxt
                         self._emit_token(slot, nxt)
+                        if not slot.is_tool_call:
+                            if "```" in slot.raw_gen_text:
+                                slot.output_modality = "code"
+                            elif slot.input_modality == "json" and "{" in slot.raw_gen_text:
+                                slot.output_modality = "json"
                         if (
                             len(ordered_slots) == 1
                             and slot.request.include_epistemic
                             and (not self.runtime.mock)
-                            and (not slot.routed_packs)
-                            and slot.gen_tokens_window < 24
                             and self.runtime.get_epistemic_detector() is not None
                         ):
                             raw_tok_txt = self.runtime.decode([nxt], skip_special_tokens=False)
-                            if "<think>" in raw_tok_txt:
-                                slot.in_think_block = True
-                            if "</think>" in raw_tok_txt:
-                                slot.in_think_block = False
-                            elif slot.in_think_block:
-                                if slot.think_tokens_window < 32 and is_payload_token(raw_tok_txt):
-                                    slot.think_tokens_window += 1
+                            if (not slot.routed_packs) and slot.gen_tokens_window < 24:
+                                if "<think>" in raw_tok_txt:
+                                    slot.in_think_block = True
+                                if "</think>" in raw_tok_txt:
+                                    slot.in_think_block = False
+                                elif slot.in_think_block:
+                                    if slot.think_tokens_window < 32 and is_payload_token(raw_tok_txt):
+                                        slot.think_tokens_window += 1
+                                        t64 = self.runtime.compute_last_logit_top64()
+                                        if t64 is not None and float(t64[0]) > slot.h_think_fallback:
+                                            slot.h_think_fallback = float(t64[0])
+                                            slot.h_think_token = raw_tok_txt.strip()
+                                else:
+                                    slot.gen_tokens_window += 1
                                     t64 = self.runtime.compute_last_logit_top64()
-                                    if t64 is not None and float(t64[0]) > slot.h_think_fallback:
-                                        slot.h_think_fallback = float(t64[0])
-                                        slot.h_think_token = raw_tok_txt.strip()
-                            else:
-                                slot.gen_tokens_window += 1
+                                    if t64 is not None:
+                                        ht = float(t64[0])
+                                        if ht > slot.h_non_think_max:
+                                            slot.h_non_think_max = ht
+                                            slot.h_non_think_token = raw_tok_txt.strip()
+                                        if is_payload_token_for_modality(raw_tok_txt, slot.output_modality, prev_raw):
+                                            slot.payload_tokens_seen += 1
+                                            if ht > slot.h_payload:
+                                                slot.h_payload = ht
+                                                slot.h_payload_token = raw_tok_txt.strip()
+                            elif (
+                                slot.is_tool_call
+                                and len(slot.gen_ids) <= 48
+                                and is_payload_token_for_modality(raw_tok_txt, "tool_xml", prev_raw)
+                            ):
                                 t64 = self.runtime.compute_last_logit_top64()
-                                if t64 is not None:
-                                    ht = float(t64[0])
-                                    if ht > slot.h_non_think_max:
-                                        slot.h_non_think_max = ht
-                                        slot.h_non_think_token = raw_tok_txt.strip()
-                                    if is_payload_token(raw_tok_txt):
-                                        slot.payload_tokens_seen += 1
-                                        if ht > slot.h_payload:
-                                            slot.h_payload = ht
-                                            slot.h_payload_token = raw_tok_txt.strip()
+                                if t64 is not None and float(t64[0]) > slot.h_value:
+                                    slot.h_value = float(t64[0])
+                                    slot.h_value_token = raw_tok_txt.strip()
                         if slot.request.include_telemetry or self.runtime.has_telemetry_callbacks():
                             tok_txt = self.runtime.decode([nxt], skip_special_tokens=True)
                             ev = self.runtime.sample_step_telemetry(

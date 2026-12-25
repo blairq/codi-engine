@@ -1314,7 +1314,8 @@ class StudioApp:
             "eval": "Hold-Out Evaluation",
             "manifest": "Generate Manifest & Model Card",
             "publish-hf": "Publish to Hugging Face Hub",
-            "epistemic-cal": "Calibrate Epistemic Detector (Mondrian Dual k=0/k=4)",
+            "epistemic-cal": "Calibrate Epistemic Detector (Mondrian 3D Dual k=0/k=4)",
+            "epistemic-autotune": "Online Epistemic Auto-Tune (Level 0 · Mondrian 3D + Theorem 4)",
             "sleep-cycle": "Sleep Consolidation Cycle (Dream–Consolidate–Swap)",
         }
         if kind not in titles:
@@ -1355,7 +1356,7 @@ class StudioApp:
                     self._free_gpu_before_job(job, min_free_gb=8.0)
             elif kind == "mini_encoder":
                 self._free_gpu_before_job(job, min_free_gb=6.0)
-            elif kind in ("epistemic-cal", "sleep-cycle"):
+            elif kind in ("epistemic-cal", "epistemic-autotune", "sleep-cycle"):
                 # Keep codi-server alive for 0-downtime Hot-Swap when running on a separate GPU or with >= 10 GiB free
                 srv_st = self.test_server.status()
                 srv_dev = int((srv_st.get("config") or {}).get("device") or 0)
@@ -1383,6 +1384,8 @@ class StudioApp:
                 self._job_publish_hf(job, params)
             elif kind == "epistemic-cal":
                 self._job_epistemic_cal(job, params)
+            elif kind == "epistemic-autotune":
+                self._job_epistemic_autotune(job, params)
             elif kind == "sleep-cycle":
                 self._job_sleep_cycle(job, params)
         except Exception as exc:
@@ -2036,6 +2039,43 @@ class StudioApp:
                     job.emit({"type": "log", "line": f"[studio] Warning: hot-reload epistemic_cal failed: {exc}"})
         job.finish(rc, {"epistemic_calibration": self.get_sleep_state().get("epistemic_calibration")})
 
+    def _job_epistemic_autotune(self, job: Job, params: dict[str, Any]) -> None:
+        bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
+        if not bacodi or not Path(bacodi).is_file():
+            job.emit({"type": "log", "line": "[studio] No valid .bacodi base model found."})
+            job.finish(1, {"error": "No valid .bacodi base model found"})
+            return
+        base_model = str(params.get("base_model") or self.load_state().get("base_model") or "Qwen/Qwen3.5-4B").strip()
+        dev_raw = str(params.get("device") or params.get("device_index") or "0").strip()
+        dev_idx = dev_raw.split(":")[-1] if ":" in dev_raw else dev_raw
+        cmd = [
+            self.python_exe, "-u", str(SLEEP_SCRIPT), "autotune",
+            "--project-dir", str(self.workdir),
+            "--base", base_model,
+            "--bacodi", bacodi,
+            "--device-index", str(int(dev_idx) if dev_idx.isdigit() else 0),
+            "--eta", str(float(params.get("eta") or 0.25)),
+            "--alpha-fwer", str(float(params.get("alpha_fwer") or 0.05)),
+            "--conformal-alpha", str(float(params.get("conformal_alpha") or 0.05)),
+            "--abtt-k", str(int(params.get("abtt_k") if params.get("abtt_k") is not None else 2)),
+        ]
+        rc = self._run_subprocess(job, cmd)
+        if rc == 0:
+            srv_url, srv_key = self._live_server_endpoint()
+            if srv_url:
+                try:
+                    req = urllib.request.Request(
+                        f"{srv_url}/v1/router/reload",
+                        data=json.dumps({"epistemic_cal": str((self.workdir / "routers" / "epistemic_cal.npz").resolve())}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {srv_key}", "X-API-Key": srv_key},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req, timeout=10).read()
+                    job.emit({"type": "log", "line": "[studio] Hot-reloaded auto-tuned epistemic_cal.npz on running codi-server."})
+                except Exception as exc:
+                    job.emit({"type": "log", "line": f"[studio] Warning: hot-reload epistemic_cal failed: {exc}"})
+        job.finish(rc, {"epistemic_calibration": self.get_sleep_state().get("epistemic_calibration")})
+
     def _job_sleep_cycle(self, job: Job, params: dict[str, Any]) -> None:
         bacodi = str(params.get("bacodi") or self.active_bacodi_path()).strip()
         if not bacodi or not Path(bacodi).is_file():
@@ -2455,7 +2495,29 @@ def make_handler(app: StudioApp, api_token: str = ""):
                 return
 
             if path == "/api/tools/sample-prompts":
+                from codi_runtime.state_filter import split_state_and_intent
+
+                _u_turn_re = re.compile(r"<\|im_start\|>user\s*\n([\s\S]*?)<\|im_end\|>")
+                _chatml_re = re.compile(r"<\|im_start\|>(?:system|user|assistant)\s*\n?|<\|im_end\|>")
+
+                def _clean_u(raw_u: str) -> str:
+                    s = str(raw_u or "").strip()
+                    if "<|im_start|>" in s or "<|im_end|>" in s:
+                        mu = _u_turn_re.search(s)
+                        if mu:
+                            s = mu.group(1).strip()
+                        else:
+                            s = re.sub(r"^[\s\S]*?<\|im_start\|>user\s*\n?", "", s)
+                            s = re.sub(r"<\|im_end\|>[\s\S]*$", "", s)
+                            s = re.sub(r"<\|im_start\|>assistant[\s\S]*$", "", s)
+                        s = _chatml_re.sub("", s).strip()
+                    st_p, _, clean_i = split_state_and_intent(s)
+                    if st_p and clean_i:
+                        s = clean_i.strip()
+                    return s
+
                 by_tool: dict[str, list[str]] = {}
+                fallback_clar: dict[str, list[str]] = {}
                 for cand in (
                     app.workdir / "split" / "eval_holdout.jsonl",
                     app.workdir / "raw" / "eval.jsonl",
@@ -2469,23 +2531,46 @@ def make_handler(app: StudioApp, api_token: str = ""):
                             if not line:
                                 continue
                             row = json.loads(line)
-                            msgs = row.get("messages") or []
                             u_txt = ""
                             a_txt = ""
-                            for m in msgs:
-                                if m.get("role") == "user" and not u_txt:
-                                    u_txt = str(m.get("content") or "").strip()
-                                elif m.get("role") == "assistant" and not a_txt:
-                                    a_txt = str(m.get("content") or "").strip()
+                            msgs = row.get("messages") or []
+                            if isinstance(msgs, list) and msgs:
+                                for m in msgs:
+                                    if m.get("role") == "user" and not u_txt:
+                                        u_txt = str(m.get("content") or "").strip()
+                                    elif m.get("role") == "assistant" and not a_txt:
+                                        a_txt = str(m.get("content") or "").strip()
+                            elif isinstance(row.get("text"), str) and row["text"]:
+                                u_txt = row["text"]
+                                a_txt = row["text"]
+                            else:
+                                u_txt = str(row.get("prompt") or row.get("input") or "").strip()
+                                a_txt = str(row.get("completion") or row.get("response") or "").strip()
+                            u_txt = _clean_u(u_txt)
                             if not u_txt:
                                 continue
                             fn_m = re.search(r"<function=([^>\s]+)>", a_txt)
-                            key = fn_m.group(1) if fn_m else (str(row.get("tool") or "").strip() or "__prose__")
+                            called = str(row.get("called_function") or (fn_m.group(1) if fn_m else "") or "").strip()
+                            declared_tool = str(row.get("tool") or "").strip()
+                            if called == "ask_clarification":
+                                key = "ask_clarification"
+                                lst = by_tool.setdefault(key, [])
+                                if u_txt not in lst and len(lst) < 6:
+                                    lst.append(u_txt)
+                                if declared_tool and declared_tool != "ask_clarification":
+                                    fl = fallback_clar.setdefault(declared_tool, [])
+                                    if u_txt not in fl and len(fl) < 6:
+                                        fl.append(u_txt)
+                                continue
+                            key = called or declared_tool or ("__prose__" if str(row.get("kind") or "") == "prose" or str(row.get("branch") or "") == "prose" else "__prose__")
                             lst = by_tool.setdefault(key, [])
                             if u_txt not in lst and len(lst) < 6:
                                 lst.append(u_txt)
                     except Exception:
                         pass
+                for tk, fl in fallback_clar.items():
+                    if tk not in by_tool:
+                        by_tool[tk] = fl
                 self._send_json({"prompts": by_tool})
                 return
 

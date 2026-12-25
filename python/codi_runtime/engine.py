@@ -1064,15 +1064,19 @@ class CodiRuntime:
             L.codi_engine_step_codi_mid_route.restype = ctypes.c_int
 
     def _load_active_vocab(self) -> None:
+        self._act_to_orig = None
         if self.mock or not self.model_path or not self.model_path.is_file():
             self._active_vocab = None
             return
         try:
+            import numpy as np
             from codi_dev.format_io import BacodiFile  # type: ignore
 
             with BacodiFile(self.model_path, verify_sha256=False) as bf:
                 if bf.vocab is not None and getattr(bf.vocab, "act_to_orig", None) is not None:
-                    self._active_vocab = set(int(x) for x in bf.vocab.act_to_orig.tolist())
+                    arr = np.asarray(bf.vocab.act_to_orig, dtype=np.int32)
+                    self._act_to_orig = arr
+                    self._active_vocab = set(int(x) for x in arr.tolist())
                     return
         except Exception:
             pass
@@ -1081,6 +1085,10 @@ class CodiRuntime:
     @property
     def active_vocab(self) -> set[int] | None:
         return self._active_vocab
+
+    @property
+    def act_to_orig(self) -> Any:
+        return getattr(self, "_act_to_orig", None)
 
     def _load_prefix_text(self) -> None:
         if not self.model_path:
@@ -2016,6 +2024,44 @@ class CodiRuntime:
 
     def get_pack_schema(self, pack_id: int) -> dict[str, Any] | None:
         return getattr(self, "_pack_schemas", {}).get(pack_id)
+
+    def get_schema_constrainer_for_packs(self, pack_ids: list[int]) -> Any | None:
+        """Return a cached ToolSchemaConstrainer for the active pack_ids (or None if no tool schemas)."""
+        tok = getattr(self, "tokenizer", None)
+        if self.mock or not pack_ids or tok is None:
+            return None
+        act_to_orig = getattr(self, "_act_to_orig", None)
+        if act_to_orig is None:
+            return None
+        schemas: list[dict[str, Any]] = []
+        cache_key_parts: list[tuple[int, int]] = []
+        for pid in sorted(int(p) for p in pack_ids):
+            sch = self.get_pack_schema(pid)
+            if isinstance(sch, dict) and sch.get("tools"):
+                schemas.append(sch)
+                cache_key_parts.append((pid, id(sch)))
+        if not schemas:
+            return None
+        cache = getattr(self, "_schema_constrainer_cache", None)
+        if cache is None:
+            cache = {}
+            self._schema_constrainer_cache = cache
+        key = tuple(cache_key_parts)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            from .schema_constrainer import ToolSchemaConstrainer
+
+            constrainer = ToolSchemaConstrainer(tok, act_to_orig, schemas)
+            if not constrainer.fn_params:
+                return None
+            if len(cache) > 32:
+                cache.clear()
+            cache[key] = constrainer
+            return constrainer
+        except Exception:
+            return None
 
     def unload_toolpack(self, pack_id: int) -> None:
         pid = int(pack_id)

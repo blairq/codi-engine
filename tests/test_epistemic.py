@@ -834,6 +834,259 @@ class TestEpistemicServerE2E(unittest.TestCase):
         self.assertIsNotNone(cmp_body["on"].get("epistemic_telemetry"))
         self.assertIsNotNone(cmp_body["off"].get("epistemic_telemetry"))
 
+    def test_02_active_classes_unloaded_layer_and_tau_delta(self) -> None:
+        d = 32
+        classes = ["prose", "audio", "helion_manual"]
+        Q = _random_orthogonal(d, seed=202)
+        rng = np.random.default_rng(7)
+        Z, y = [], []
+        protos = []
+        p_cls = []
+        for ci, _cname in enumerate(classes):
+            base = Q[:, ci * 3]
+            protos.append(base * 28.0)
+            p_cls.append(ci)
+            for _ in range(30):
+                v = base + 0.05 * (Q[:, :12] @ rng.standard_normal(12))
+                Z.append(v / np.linalg.norm(v))
+                y.append(ci)
+        Z_arr = np.asarray(Z, dtype=np.float32)
+        y_arr = np.asarray(y, dtype=np.int64)
+        rt = Codirt03Table(
+            classes=classes,
+            parent="",
+            hidden_size=d,
+            prototypes_scaled=np.asarray(protos, dtype=np.float32),
+            proto_class_ids=np.asarray(p_cls, dtype=np.int32),
+            proto_bias=np.zeros(len(protos), dtype=np.float32),
+            class_bias=np.zeros(len(classes), dtype=np.float32),
+            temperature=1.0,
+            route_layer=0,
+            tau=28.0,
+            sign_seed=0,
+        )
+        cal = EpistemicCalibration.fit_from_latents(
+            Z_arr, y_arr, classes, r=12, router_table=rt, val_fraction=0.25, seed=42
+        )
+        det = EpistemicDetector(cal)
+
+        # 1. Query near helion_manual with helion_manual ACTIVE -> low risk, no missing_layer
+        z_helion = Q[:, 6].astype(np.float32)
+        tel_on = det.evaluate(
+            [z_helion, z_helion],
+            router_table=rt,
+            routed_packs=["helion_manual"],
+            k_steps_used=0,
+            active_classes={"prose", "audio", "helion_manual"},
+        )
+        self.assertIsNone(tel_on.missing_layer)
+        self.assertIn(tel_on.regime, ("A", "B"))
+
+        # 2. Same query with helion_manual UNLOADED -> missing_layer='helion_manual' & Regime D
+        tel_off = det.evaluate(
+            [z_helion, z_helion],
+            router_table=rt,
+            routed_packs=[],
+            k_steps_used=0,
+            active_classes={"prose", "audio"},
+        )
+        self.assertEqual(tel_off.missing_layer, "helion_manual")
+        self.assertEqual(tel_off.regime, "D")
+        self.assertGreater(tel_off.s_epist_dom, 0.80)
+
+        # 3. tau=28.0 scaled tau_delta_eff (~0.0536): an ID point with delta_g ~0.10 stays B (not falsely C)
+        near_proto = (0.90 * Q[:, 3] + math.sqrt(1.0 - 0.90**2) * Q[:, 0]).astype(np.float32)
+        rt_close = Codirt03Table(
+            classes=classes,
+            parent="",
+            hidden_size=d,
+            prototypes_scaled=np.asarray([near_proto * 28.0, Q[:, 3] * 28.0, Q[:, 6] * 28.0], dtype=np.float32),
+            proto_class_ids=np.asarray([0, 1, 2], dtype=np.int32),
+            proto_bias=np.zeros(3, dtype=np.float32),
+            class_bias=np.zeros(3, dtype=np.float32),
+            temperature=1.0,
+            route_layer=0,
+            tau=28.0,
+            sign_seed=0,
+        )
+        z_conf = Q[:, 3].astype(np.float32)
+        tel_conf = det.evaluate(
+            [z_conf, z_conf],
+            router_table=rt_close,
+            routed_packs=["audio"],
+            k_steps_used=2,
+            active_classes={"prose", "audio", "helion_manual"},
+        )
+        self.assertGreater(tel_conf.delta_g, 0.06)
+        self.assertLess(tel_conf.delta_g, 0.12)
+        self.assertEqual(tel_conf.regime, "B")
+
+    def test_03_chatml_sample_prompt_stripping(self) -> None:
+        raw_row = {
+            "prompt": '<|im_start|>user\nEstado: {"available_channels": ["alerts"]}\nCancelá el evento y avisá a los invitados.<|im_end|>\n<|im_start|>assistant\n',
+            "completion": "<tool_call>\n<function=calendar_cancel_event>\n</function>\n</tool_call><|im_end|>",
+            "branch": "calendar",
+            "tool": "calendar_cancel_event",
+        }
+        u_txt, exp_tool, st_obj, branch = codi_server._parse_jsonl_row(raw_row)
+        self.assertEqual(u_txt, "Cancelá el evento y avisá a los invitados.")
+        self.assertEqual(exp_tool, "calendar_cancel_event")
+        self.assertEqual(st_obj, {"available_channels": ["alerts"]})
+        self.assertEqual(branch, "calendar")
+        self.assertNotIn("<|im_start|>", u_txt)
+        self.assertNotIn("<|im_end|>", u_txt)
+
+        norm = codi_server._normalize_sample_entry(
+            {"prompt": raw_row["prompt"], "expected_tool": "calendar_cancel_event"},
+            default_source="sidecar",
+        )
+        self.assertIsNotNone(norm)
+        assert norm is not None
+        self.assertEqual(norm["prompt"], "Cancelá el evento y avisá a los invitados.")
+        self.assertEqual(norm["state"], {"available_channels": ["alerts"]})
+
+    def test_04_mondrian_3d_modalities_gini_and_orthogonal_invariance(self) -> None:
+        from codi_runtime import (
+            classify_input_modality,
+            compute_auroc,
+            compute_gini2_weight,
+            hierarchical_mondrian_threshold,
+            is_payload_token_for_modality,
+        )
+
+        # 1. Input modality classifier (< 5 us)
+        self.assertEqual(classify_input_modality("¿Cuál es la capital de Francia?"), "prose")
+        self.assertEqual(
+            classify_input_modality('Convertí este JSON a YAML:\n{"app": {"host": "0.0.0.0", "port": 8080}}'),
+            "json",
+        )
+        self.assertEqual(
+            classify_input_modality("Write a Python function to sort JSON keys alphabetically."),
+            "code",
+        )
+        self.assertEqual(
+            classify_input_modality('Estado: {"available_channels": ["music"]}\nSubí el volumen a 70.'),
+            "mixed",
+        )
+
+        # 2. Grammar-filtered payload token checks (tool_xml value-only + code keyword exclusion)
+        self.assertFalse(is_payload_token_for_modality("def", "code"))
+        self.assertFalse(is_payload_token_for_modality("async", "code"))
+        self.assertTrue(is_payload_token_for_modality("parse_payload", "code"))
+        self.assertFalse(
+            is_payload_token_for_modality("audio_mute", "tool_xml", "<tool_call>\n<function=")
+        )
+        self.assertTrue(
+            is_payload_token_for_modality(
+                "alerts",
+                "tool_xml",
+                "<tool_call>\n<function=audio_mute>\n<parameter=channel>",
+            )
+        )
+        self.assertFalse(
+            is_payload_token_for_modality(
+                "</parameter>",
+                "tool_xml",
+                "<tool_call>\n<function=audio_mute>\n<parameter=channel>alerts",
+            )
+        )
+
+        # 3. AUROC, Gini^2, Hierarchical Mondrian shrinkage
+        self.assertAlmostEqual(compute_auroc([0.1, 0.2, 0.3], [0.8, 0.9]), 1.0, places=6)
+        self.assertAlmostEqual(compute_gini2_weight([0.1, 0.2], [0.8, 0.9]), 1.0, places=6)
+        self.assertAlmostEqual(compute_gini2_weight([0.8, 0.9], [0.1, 0.2]), 0.0, places=6)
+        thr = hierarchical_mondrian_threshold([0.30, 0.35], [0.60, 0.65, 0.70], alpha=0.05, n0=8.0)
+        self.assertGreater(thr, 0.50)
+        self.assertLess(thr, 0.75)
+
+        # 4. v3 fit_modality_extensions + save/load roundtrip + Theorem 1 orthogonal invariance
+        d = 24
+        classes = ["prose", "tool_a", "tool_b"]
+        Q_basis = _random_orthogonal(d, seed=303)
+        rng = np.random.default_rng(19)
+        Z, y = [], []
+        for ci in range(len(classes)):
+            for _ in range(25):
+                v = Q_basis[:, ci * 2] + 0.08 * (Q_basis[:, :8] @ rng.standard_normal(8))
+                Z.append(v / np.linalg.norm(v))
+                y.append(ci)
+        Z_arr = np.asarray(Z, dtype=np.float32)
+        y_arr = np.asarray(y, dtype=np.int64)
+        cal = EpistemicCalibration.fit_from_latents(Z_arr, y_arr, classes, r=8, Z_k0=Z_arr, val_fraction=0.25, seed=42)
+
+        Z_json = np.asarray([Q_basis[:, 0] + 0.12 * Q_basis[:, 8] + 0.03 * rng.standard_normal(d) for _ in range(8)], dtype=np.float32)
+        Z_code = np.asarray([Q_basis[:, 0] + 0.12 * Q_basis[:, 9] + 0.03 * rng.standard_normal(d) for _ in range(8)], dtype=np.float32)
+        Z_ood = np.asarray([Q_basis[:, 15] + 0.05 * rng.standard_normal(d) for _ in range(8)], dtype=np.float32)
+        cal.fit_modality_extensions(
+            z_mod_k4={"prose": Z_arr[:12], "json": Z_json, "code": Z_code},
+            z_mod_k0={"prose": Z_arr[:12], "json": Z_json, "code": Z_code},
+            h_mod={"prose": [1.0, 1.2, 1.5, 1.8], "code": [2.2, 2.6, 3.1, 3.5], "tool_xml": [0.1, 0.2, 0.4, 0.6]},
+            z_ood_k4=Z_ood,
+            json_code_tool_confs={"json": [0.52, 0.53], "code": [0.51]},
+            id_tool_confs=[0.70, 0.75, 0.80, 0.85],
+            abtt_k=2,
+        )
+        self.assertTrue(cal.has_modality_3d)
+        self.assertIn("json", cal.modality_abtt)
+        self.assertIn("code", cal.modality_abtt)
+        self.assertGreaterEqual(cal.get_prose_threshold("json"), 0.55)
+        self.assertGreaterEqual(cal.get_prose_threshold("code"), 0.55)
+        self.assertEqual(cal.get_prose_threshold("mixed"), 0.50)
+        self.assertGreater(cal.sensor_weights_gini.get("r_perp", 0.0), 0.5)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cal_v3.npz"
+            cal.save(p)
+            reloaded = EpistemicCalibration.load(p)
+            self.assertTrue(reloaded.has_modality_3d)
+            self.assertEqual(reloaded.modality_prose_threshold, cal.modality_prose_threshold)
+            self.assertEqual(reloaded.sensor_weights_gini, cal.sensor_weights_gini)
+            self.assertTrue(np.allclose(reloaded.modality_abtt["code"], cal.modality_abtt["code"], atol=1e-6))
+
+        # Theorem 1 orthogonal invariance under random rotation R for modality ABTT
+        R = _random_orthogonal(d, seed=909)
+        z_test = Z_code[0]
+        from codi_runtime.epistemic import _apply_abtt
+        z_orig = _apply_abtt(z_test, cal.modality_abtt["code"])
+        z_rot = _apply_abtt(R @ z_test, R @ cal.modality_abtt["code"])
+        self.assertAlmostEqual(
+            compute_r_perp_raw(z_orig, cal.U_r_raw),
+            compute_r_perp_raw(z_rot, R @ cal.U_r_raw),
+            places=5,
+        )
+
+    def test_05_schema_constrainer_blocks_invented_function_name(self) -> None:
+        from codi_runtime.schema_constrainer import ToolSchemaConstrainer
+
+        class _CharTok:
+            def __init__(self) -> None:
+                chars = list("abcdefghijklmnopqrstuvwxyz_=<>/\n")
+                self._c2i = {c: i + 1 for i, c in enumerate(chars)}
+                self._i2c = {i + 1: c for i, c in enumerate(chars)}
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [self._c2i[c] for c in text if c in self._c2i]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                return "".join(self._i2c.get(int(i), "") for i in ids)
+
+        tok = _CharTok()
+        act_to_orig = np.arange(1, 34, dtype=np.int32)
+        schema = {
+            "tools": [
+                {"name": "devops_check_health", "parameters": ["service", "environment"]},
+                {"name": "ask_clarification", "parameters": ["missing", "question"]},
+            ]
+        }
+        sc = ToolSchemaConstrainer(tok, act_to_orig, [schema])
+        # After `<tool_call>\n<function=devops_`, next char MUST be 'c' (for devops_check_health), NEVER 'v' (devops_validate_health)
+        allowed = sc.get_allowed_orig_tokens("<tool_call>\n<function=devops_")
+        self.assertIsNotNone(allowed)
+        assert allowed is not None
+        allowed_chars = {tok.decode([tid]) for tid in allowed}
+        self.assertEqual(allowed_chars, {"c"})
+        self.assertNotIn("v", allowed_chars)
+
 
 def main() -> int:
     loader = unittest.TestLoader()

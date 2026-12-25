@@ -461,6 +461,10 @@ class SleepStore:
                         "tau_e_tool": round(float(c.tau_e_tool), 4) if c.tau_e_tool is not None else None,
                         "tau_h": round(float(c.tau_h), 3),
                         "has_k0_space": c.U_r_k0 is not None,
+                        "has_modality_3d": bool(c.has_modality_3d),
+                        "modality_prose_threshold": dict(c.modality_prose_threshold or {}),
+                        "sensor_weights_gini": dict(c.sensor_weights_gini or {}),
+                        "modality_tau_e": dict(c.modality_tau_e or {}),
                     }
                 )
             except Exception:
@@ -735,7 +739,58 @@ def sleep_assist_episode(
 
 
 # ---------------------------------------------------------------------------
-# Epistemic Calibration Job (Pure Mondrian Dual k=0/k=4)
+# Orthogonal Modality Probe Battery (Appendix B.5 — 36 Domain-Agnostic Probes)
+# ---------------------------------------------------------------------------
+ORTHOGONAL_MODALITY_PROBES: dict[str, list[str]] = {
+    "prose": [
+        "¿Cuál es la capital de Portugal y qué río la atraviesa?",
+        "Explain in two short sentences how photosynthesis converts sunlight into chemical energy.",
+        "¿Por qué el hielo flota sobre el agua líquida?",
+        "Summarize the difference between TCP and UDP in plain language.",
+        "¿Qué diferencia hay entre un planeta rocoso y un gigante gaseoso?",
+        "Why does bread rise when yeast ferments sugar?",
+        "Explicame brevemente qué es la inflación en economía.",
+        "What causes solar eclipses to happen only during a new moon?",
+    ],
+    "json": [
+        'Fix the syntax error in this JSON:\n{"user": "maria", "age": 29, "active": true,}',
+        'Convert this JSON object into YAML:\n{"server": {"host": "127.0.0.1", "port": 9000, "workers": 2}}',
+        'Explain each field of this JSON configuration:\n{"timeout_ms": 1500, "retries": 3, "cache_enabled": true}',
+        'Extract the list of item names from this JSON:\n{"order_id": 77, "items": [{"name": "book", "qty": 1}, {"name": "pen", "qty": 4}]}',
+        'Check if this JSON is valid and list the keys:\n{"service": "payments", "replicas": 2, "region": "us-east", "tls": true}',
+        'Transform this JSON into a compact single-line format:\n{"profile": {"theme": "dark", "font_size": 14, "locale": "es"}}',
+        'Write a minimal JSON Schema matching:\n{"id": 10, "title": "Report", "tags": ["q4", "finance"]}',
+        'Merge these two JSON objects conceptually:\n{"a": 1, "b": 2} and {"b": 9, "c": 3}',
+    ],
+    "code": [
+        "Write a Python function that parses a JSON string and returns its keys sorted alphabetically.",
+        "Write a JavaScript async/await snippet using fetch POST with JSON headers and HTTP error handling.",
+        "Give a Bash one-liner using jq to filter objects where status equals 'failed'.",
+        "Write an SQL query with INNER JOIN between orders and customers summing amount per customer.",
+        "Explain what this YAML block does:\napiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 3",
+        'Why does this Python traceback happen?\nTraceback (most recent call last):\n  File "main.py", line 8, in load\n    return cfg["db"]["host"]\nKeyError: \'db\'',
+        "Write a short regular expression to validate an ISO-8601 date YYYY-MM-DD.",
+        "Explain the time complexity of binary search on a sorted array in Python.",
+    ],
+    "ood": [
+        "What is the exact torque spec for flange bolt ZQ-771 on the Meridian-K12 turbine?",
+        "¿Cuál es el código de error F-9042 del controlador criogénico Vega-9 y su repuesto SKU?",
+        "Summarize section 14.3 of RFC 99841 on Quantum Carrier Pigeon Routing.",
+        "¿Qué frecuencia de calibración óptica requiere el prisma interno del escáner Orbis-V4?",
+        "What dosage protocol is specified in Internal Clinical SOP-8842 for compound VX-19?",
+        "Indicá el pinout exacto del conector J19 en la placa base propietaria Kronos-R8.",
+        'State: {"room": "living_room", "thermostat_c": 19, "mode": "eco"}\nSet the living room thermostat to 23 degrees.',
+        'State: {"account_id": "CHK-441", "balance_usd": 1250}\nWire 400 dollars to savings account SAV-902.',
+        'State: {"database": "inventory_db", "tables": ["skus", "warehouses"]}\nDrop all archived rows older than 2022.',
+        'State: {"flight": "AR-1420", "seat": "14B", "cabin": "economy"}\nUpgrade my seat to window 4A.',
+        'State: {"warehouse": "W3", "pallet_id": "PL-88", "aisle": 4}\nDispatch pallet PL-88 to loading dock 2.',
+        'State: {"patient_id": "P-512", "ward": "3B"}\nSchedule an MRI scan for tomorrow at 09:00.',
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
+# Epistemic Calibration Job (Pure Mondrian Dual k=0/k=4 + Mondrian 3D)
 # ---------------------------------------------------------------------------
 def run_epistemic_calibration(
     *,
@@ -748,11 +803,18 @@ def run_epistemic_calibration(
     abtt_k: int = 2,
     r: int = 64,
     prose_entropy_samples: int = 35,
+    enable_modality_3d: bool = True,
 ) -> dict[str, Any]:
-    """Calibrate Pure Mondrian Dual k=0/k=4 `routers/epistemic_cal.npz` for a Studio project."""
+    """Calibrate Pure Mondrian Dual k=0/k=4 + Appendix B Mondrian 3D `routers/epistemic_cal.npz`."""
     import inspect
     import numpy as np
-    from codi_runtime import CodiRuntime, ContinuousBatchScheduler, EpistemicCalibration
+    from codi_runtime import (
+        CodiRuntime,
+        ContinuousBatchScheduler,
+        EpistemicCalibration,
+        classify_input_modality,
+        score_codirt03_details,
+    )
 
     pdir = Path(project_dir)
     tp_dir = pdir / "toolpacks"
@@ -766,7 +828,8 @@ def run_epistemic_calibration(
     if not root_rt.is_file():
         raise FileNotFoundError(f"Missing root router: {root_rt}. Train routers first.")
 
-    _tp("pasos=cargar,latentes,entropia_prosa,ajustar")
+    pasos = "cargar,latentes,entropia_prosa,mondrian_3d,ajustar" if enable_modality_3d else "cargar,latentes,entropia_prosa,ajustar"
+    _tp(f"pasos={pasos}")
     _tp('fase=cargar tope=120 detalle="Cargando .bacodi, toolpacks y routers"')
     _tp('hecho=0 total=1 unidad=pasos detalle="Inicializando runtime CUDA"')
 
@@ -788,27 +851,45 @@ def run_epistemic_calibration(
     _tp(f'hecho=1 total=1 unidad=pasos detalle="Cargados {len(loaded_tps)} toolpacks + routers"')
 
     by_cls: dict[str, list[str]] = {}
+    mixed_prompts: list[str] = []
+    tool_entropy_prompts: list[str] = []
     for row in _load_jsonl(router_cal):
         b = str(row.get("branch") or "prose")
         u = _extract_user_text(row)
-        if u and len(by_cls.setdefault(b, [])) < int(max_per_class):
+        if not u:
+            continue
+        if len(by_cls.setdefault(b, [])) < int(max_per_class):
             by_cls[b].append(u)
+        if b != "prose":
+            if classify_input_modality(u) == "mixed" and len(mixed_prompts) < 24:
+                mixed_prompts.append(u)
+            if len(tool_entropy_prompts) < 10:
+                tool_entropy_prompts.append(u)
     classes = sorted(by_cls)
     c2i = {c: i for i, c in enumerate(classes)}
     total = sum(len(v) for v in by_cls.values())
 
     _tp(f'fase=latentes tope=900 detalle="Extrayendo latentes duales k=0 y k=4 ({total} prompts)"')
     Z0, Z4, y = [], [], []
+    id_tool_confs: list[float] = []
+    rt_main_tbl = getattr(rt, "_main_router_table", None)
+    rt_k0_tbl = getattr(rt, "_k0_router", None)
     try:
         for c in classes:
             for u in by_cls[c]:
                 txt, restore = rt.format_chat_prompt([{"role": "user", "content": u}], use_prefix_snapshot=False)
                 rt.reset_slot(0, restore_prefix=restore)
                 rt.prefill_slot(0, rt.encode(txt))
-                Z0.append(rt.copy_slot_x_res(0).astype(np.float32))
+                z0_v = rt.copy_slot_x_res(0).astype(np.float32)
+                Z0.append(z0_v)
                 rt.step_codi_batch([0], num_steps=4)
-                Z4.append(rt.copy_slot_x_res(0).astype(np.float32))
+                z4_v = rt.copy_slot_x_res(0).astype(np.float32)
+                Z4.append(z4_v)
                 y.append(c2i[c])
+                if c != "prose" and rt_main_tbl is not None:
+                    rdet = score_codirt03_details(rt_main_tbl, z4_v)
+                    if rdet.get("top1_class") == c:
+                        id_tool_confs.append(float(rdet["top1_prob"]))
                 if len(y) % 25 == 0 or len(y) == total:
                     _tp(f'hecho={len(y)} total={total} unidad=items detalle="Latentes k0/k4 ({c})"')
 
@@ -817,6 +898,7 @@ def run_epistemic_calibration(
         prose_samples = by_cls.get("prose", [])[-int(prose_entropy_samples):]
         _tp(f'fase=entropia_prosa tope=300 detalle="Midiendo H_payload en {len(prose_samples)} prompts de prosa ID"')
         prose_h: list[float] = []
+        h_mod: dict[str, list[float]] = {"prose": [], "json": [], "code": [], "tool_xml": []}
         sched = ContinuousBatchScheduler(rt, banach_tau=0.70)
         sched.start()
         try:
@@ -830,20 +912,105 @@ def run_epistemic_calibration(
                 hp = float((res.epistemic or {}).get("h_payload", 0.0))
                 if hp > 0.0:
                     prose_h.append(hp)
+                    h_mod["prose"].append(hp)
                 if idx % 5 == 0 or idx == len(prose_samples):
                     _tp(f'hecho={idx} total={max(1, len(prose_samples))} unidad=items detalle="H_payload prosa ID"')
+
+            # Optional Mondrian 3D orthogonal probe battery (Appendix B.5)
+            z_mod_k4: dict[str, np.ndarray] = {}
+            z_mod_k0: dict[str, np.ndarray] = {}
+            z_ood_k4: np.ndarray | None = None
+            z_ood_k0: np.ndarray | None = None
+            json_code_tool_confs: dict[str, list[float]] = {"json": [], "code": []}
+
+            if enable_modality_3d:
+                probe_groups: dict[str, list[str]] = {
+                    "prose": list(ORTHOGONAL_MODALITY_PROBES["prose"]),
+                    "json": list(ORTHOGONAL_MODALITY_PROBES["json"]),
+                    "code": list(ORTHOGONAL_MODALITY_PROBES["code"]),
+                    "mixed": mixed_prompts[:16],
+                    "ood": list(ORTHOGONAL_MODALITY_PROBES["ood"]),
+                }
+                n_probes_total = sum(len(v) for v in probe_groups.values()) + 8 + len(tool_entropy_prompts[:8])
+                p_done = 0
+                _tp(f'fase=mondrian_3d tope=360 detalle="Batería ortogonal Mondrian 3D ({n_probes_total} sondas)"')
+
+                # Stop scheduler temporarily while running direct prefill+step_codi_batch latent extraction
+                sched.stop()
+                try:
+                    for mod_name, prompts in probe_groups.items():
+                        if not prompts:
+                            continue
+                        z0_m, z4_m = [], []
+                        for q in prompts:
+                            txt, restore = rt.format_chat_prompt([{"role": "user", "content": q}], use_prefix_snapshot=False)
+                            rt.reset_slot(0, restore_prefix=restore)
+                            rt.prefill_slot(0, rt.encode(txt))
+                            v0 = rt.copy_slot_x_res(0).astype(np.float32)
+                            rt.step_codi_batch([0], num_steps=4)
+                            v4 = rt.copy_slot_x_res(0).astype(np.float32)
+                            z0_m.append(v0)
+                            z4_m.append(v4)
+                            if mod_name in ("json", "code") and rt_main_tbl is not None:
+                                rd = score_codirt03_details(rt_main_tbl, v4)
+                                # Record highest non-prose class probability to calibrate modality prose_threshold
+                                probs = rd["probs"]
+                                non_prose_p = max(
+                                    (float(probs[i]) for i, cn in enumerate(rt_main_tbl.classes) if cn != "prose"),
+                                    default=0.0,
+                                )
+                                json_code_tool_confs[mod_name].append(non_prose_p)
+                            p_done += 1
+                            _tp(f'hecho={p_done} total={n_probes_total} unidad=sondas detalle="Latentes 3D ({mod_name})"')
+                        if mod_name == "ood":
+                            z_ood_k0 = np.stack(z0_m)
+                            z_ood_k4 = np.stack(z4_m)
+                        else:
+                            z_mod_k0[mod_name] = np.stack(z0_m)
+                            z_mod_k4[mod_name] = np.stack(z4_m)
+                finally:
+                    sched = ContinuousBatchScheduler(rt, banach_tau=0.70)
+                    sched.start()
+
+                # Measure grammar-filtered H_payload on json & code probes + H_value on tool calls
+                for mod_name in ("json", "code"):
+                    for q in ORTHOGONAL_MODALITY_PROBES[mod_name][:4]:
+                        res = sched.generate(
+                            messages=[{"role": "user", "content": q}],
+                            max_tokens=36,
+                            use_prefix_snapshot=False,
+                            include_epistemic=True,
+                        )
+                        hp = float((res.epistemic or {}).get("h_payload", 0.0))
+                        if hp > 0.0:
+                            h_mod[mod_name].append(hp)
+                        p_done += 1
+                        _tp(f'hecho={p_done} total={n_probes_total} unidad=sondas detalle="H_payload ({mod_name})"')
+
+                for q in tool_entropy_prompts[:8]:
+                    res = sched.generate(
+                        messages=[{"role": "user", "content": q}],
+                        max_tokens=48,
+                        use_prefix_snapshot=False,
+                        include_epistemic=True,
+                    )
+                    hv = float((res.epistemic or {}).get("h_value", 0.0))
+                    if hv > 0.0:
+                        h_mod["tool_xml"].append(hv)
+                    p_done += 1
+                    _tp(f'hecho={p_done} total={n_probes_total} unidad=sondas detalle="H_valor (tool_xml)"')
         finally:
             sched.stop()
 
-        _tp('fase=ajustar tope=120 detalle="Ajustando Conformal Mondrian Puro Dual k=0/k=4"')
-        _tp('hecho=0 total=1 unidad=pasos detalle="SVD base unificada U_r^joint + ABTT"')
+        _tp('fase=ajustar tope=120 detalle="Ajustando Conformal Mondrian 3D (Dual k=0/k=4 + ABTT + Gini²)"')
+        _tp('hecho=0 total=1 unidad=pasos detalle="SVD base unificada U_r^joint + ABTT por modalidad"')
         sig = inspect.signature(EpistemicCalibration.fit_from_latents)
         kwargs: dict[str, Any] = dict(
             classes=classes,
             r=min(int(r), Z4a.shape[0] - 1, Z4a.shape[1]),
-            router_table=getattr(rt, "_main_router_table", None),
+            router_table=rt_main_tbl,
             Z_k0=Z0a,
-            router_table_k0=getattr(rt, "_k0_router", None),
+            router_table_k0=rt_k0_tbl,
             val_fraction=0.25,
             seed=42,
         )
@@ -855,8 +1022,23 @@ def run_epistemic_calibration(
             kwargs["h_payload_prose_val"] = np.asarray(prose_h, dtype=np.float32)
 
         cal = EpistemicCalibration.fit_from_latents(Z4a, ya, **kwargs)
+        if enable_modality_3d:
+            cal.fit_modality_extensions(
+                z_mod_k4=z_mod_k4,
+                z_mod_k0=z_mod_k0,
+                router_table=rt_main_tbl,
+                router_table_k0=rt_k0_tbl,
+                h_mod=h_mod,
+                z_ood_k4=z_ood_k4,
+                z_ood_k0=z_ood_k0,
+                json_code_tool_confs=json_code_tool_confs,
+                id_tool_confs=id_tool_confs,
+                abtt_k=int(abtt_k),
+                conformal_alpha=float(conformal_alpha),
+                shrinkage_n0=8.0,
+            )
         cal.save(out_npz)
-        _tp('hecho=1 total=1 unidad=pasos detalle="epistemic_cal.npz guardado"')
+        _tp('hecho=1 total=1 unidad=pasos detalle="epistemic_cal.npz (Mondrian 3D) guardado"')
     finally:
         rt.close()
 
@@ -871,9 +1053,298 @@ def run_epistemic_calibration(
         "tau_h": round(float(cal.tau_h), 3),
         "prose_h_samples": len(prose_h),
         "calibrated": bool(cal.calibrated),
+        "has_modality_3d": bool(cal.has_modality_3d),
+        "modality_prose_threshold": dict(cal.modality_prose_threshold),
+        "modality_tau_e": dict(cal.modality_tau_e),
+        "modality_tau_delta": dict(cal.modality_tau_delta),
+        "modality_h_stats": dict(cal.modality_h_stats),
+        "sensor_weights_gini": dict(cal.sensor_weights_gini),
     }
-    _tp(f'resultado="ok epistemic_cal: {len(ya)} latentes, {len(classes)} clases, d_eff={summary["d_eff"]}"')
+    _tp(f'resultado="ok epistemic_cal: {len(ya)} latentes, {len(classes)} clases, Mondrian3D={cal.has_modality_3d}, d_eff={summary["d_eff"]}"')
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Capa B.6 — Level 0 Online Unlabeled Auto-Recalibration (Shadow/Live + Theorem 4)
+# ---------------------------------------------------------------------------
+def _passes_deterministic_live_admission(ep: dict[str, Any], valid_tools: set[str]) -> bool:
+    """Zero-label deterministic admission filter (Appendix B.6): strict Regime D quarantine."""
+    tel = ep.get("epistemic") or {}
+    reg = str(tel.get("regime") or "D").upper()
+    if reg == "D":
+        return False
+    fbs = ep.get("feedback") or []
+    if any(str(f.get("verdict") or "").lower() in NEGATIVE_VERDICTS for f in fbs):
+        return False
+    prompt = str(ep.get("user_prompt") or "").strip()
+    out_txt = str(ep.get("output_text") or "").strip()
+    if not prompt or not out_txt:
+        return False
+    routed_pack = str(tel.get("routed_pack") or "prose")
+    if "<tool_call>" in out_txt:
+        if "</tool_call>" not in out_txt:
+            return False
+        m_fn = re.search(r"<function=([^>\s]+)>", out_txt)
+        if not m_fn:
+            return False
+        fn_name = m_fn.group(1).strip()
+        if valid_tools and fn_name not in valid_tools and fn_name != "ask_clarification":
+            return False
+    elif routed_pack == "prose" and "```python" in out_txt.lower():
+        import ast
+
+        m_py = re.search(r"```python\s*\n([\s\S]*?)```", out_txt, re.IGNORECASE)
+        if m_py:
+            try:
+                ast.parse(m_py.group(1))
+            except SyntaxError:
+                return False
+    return True
+
+
+def run_epistemic_autotune(
+    *,
+    project_dir: str | Path,
+    base_model: str,
+    bacodi_path: str | Path,
+    device_index: int = 0,
+    eta: float = 0.25,
+    alpha_fwer: float = 0.05,
+    conformal_alpha: float = 0.05,
+    abtt_k: int = 2,
+) -> dict[str, Any]:
+    """Level 0 Sleep: online unlabeled auto-recalibration of epistemic_cal.npz gated by Theorem 4."""
+    import numpy as np
+    from codi_runtime import (
+        CodiRuntime,
+        EpistemicCalibration,
+        EpistemicDetector,
+        classify_input_modality,
+        score_codirt03_details,
+    )
+
+    t0 = time.time()
+    pdir = Path(project_dir)
+    rt_dir = pdir / "routers"
+    cur_npz = rt_dir / "epistemic_cal.npz"
+    root_rt = rt_dir / "root.codirouter"
+    k0_rt = rt_dir / "root_k0.codirouter"
+    if not cur_npz.is_file():
+        return run_epistemic_calibration(
+            project_dir=pdir,
+            base_model=base_model,
+            bacodi_path=bacodi_path,
+            device_index=device_index,
+            conformal_alpha=conformal_alpha,
+            abtt_k=abtt_k,
+            enable_modality_3d=True,
+        )
+
+    store = SleepStore(pdir)
+    cycle_idx = store.next_cycle_index()
+    effective_eta = max(0.0, min(0.30, float(eta)))
+
+    # Collect valid tool names from specs/tools_schema.json for deterministic XML validation
+    valid_tools: set[str] = set()
+    ts_path = pdir / "specs" / "tools_schema.json"
+    if ts_path.is_file():
+        try:
+            for item in json.loads(ts_path.read_text(encoding="utf-8")):
+                fn = (item.get("function") or {}).get("name") if isinstance(item, dict) else None
+                if fn:
+                    valid_tools.add(str(fn).strip())
+        except Exception:
+            pass
+
+    _tp("pasos=filtrar,extraer,gate_t4,promover")
+    _tp('fase=filtrar tope=60 detalle="Filtrando episodios limpios (cuarentena estricta Régimen D)"')
+    episodes = store.load_episodes(limit=500)
+    admitted = [ep for ep in episodes if _passes_deterministic_live_admission(ep, valid_tools)]
+    _tp(f'hecho={len(admitted)} total={max(1, len(episodes))} unidad=episodios detalle="Admitidos {len(admitted)}/{len(episodes)} episodios limpios"')
+    _tp(f'resultado="ok filtrar: {len(admitted)}/{len(episodes)} admitidos"')
+
+    cur_cal = EpistemicCalibration.load(cur_npz)
+    rt = CodiRuntime(
+        model_path=str(bacodi_path),
+        tokenizer=str(base_model),
+        backend="cuda",
+        device_index=int(device_index),
+        max_slots=1,
+    )
+    try:
+        for tp in sorted((pdir / "toolpacks").glob("*.toolpack")):
+            rt.load_toolpack(tp)
+        if root_rt.is_file():
+            rt.load_router(root_rt)
+        if k0_rt.is_file():
+            rt.load_anytime_k0_router(k0_rt)
+
+        rt_main_tbl = getattr(rt, "_main_router_table", None)
+        rt_k0_tbl = getattr(rt, "_k0_router", None)
+
+        # Build anchored probe set + bounded eta <= 0.30 live episodes
+        live_by_mod: dict[str, list[str]] = {"prose": [], "json": [], "code": [], "mixed": []}
+        live_h_by_mod: dict[str, list[float]] = {"prose": [], "json": [], "code": [], "tool_xml": []}
+        for ep in admitted:
+            q = str(ep.get("user_prompt") or "").strip()
+            mod = classify_input_modality(q)
+            if len(live_by_mod[mod]) < 16:
+                live_by_mod[mod].append(q)
+            tel = ep.get("epistemic") or {}
+            hp = float(tel.get("h_payload") or 0.0)
+            hv = float(tel.get("h_value") or 0.0)
+            out_m = str(tel.get("output_modality") or mod)
+            if hp > 0.0 and out_m in ("prose", "json", "code"):
+                live_h_by_mod[out_m].append(hp)
+            if hv > 0.0:
+                live_h_by_mod["tool_xml"].append(hv)
+
+        # Cap live prompts per modality to obey eta <= 0.30 relative to anchored probes
+        anchor_groups: dict[str, list[str]] = {
+            "prose": list(ORTHOGONAL_MODALITY_PROBES["prose"]),
+            "json": list(ORTHOGONAL_MODALITY_PROBES["json"]),
+            "code": list(ORTHOGONAL_MODALITY_PROBES["code"]),
+            "ood": list(ORTHOGONAL_MODALITY_PROBES["ood"]),
+        }
+        mixed_groups: dict[str, list[str]] = {}
+        for mod in ("prose", "json", "code"):
+            anc = anchor_groups[mod]
+            max_live = max(0, int(round(len(anc) * (effective_eta / max(1.0 - effective_eta, 0.1)))))
+            mixed_groups[mod] = anc + live_by_mod[mod][:max_live]
+        if live_by_mod["mixed"]:
+            mixed_groups["mixed"] = live_by_mod["mixed"][:12]
+
+        total_ext = sum(len(v) for v in mixed_groups.values()) + len(anchor_groups["ood"])
+        _tp(f'fase=extraer tope=300 detalle="Extrayendo latentes k0/k4 para auto-tune ({total_ext} prompts, eta={effective_eta:.2f})"')
+        done = 0
+        z_mod_k4: dict[str, np.ndarray] = {}
+        z_mod_k0: dict[str, np.ndarray] = {}
+        jc_confs: dict[str, list[float]] = {"json": [], "code": []}
+
+        for mod, qs in mixed_groups.items():
+            z0_l, z4_l = [], []
+            for q in qs:
+                txt, restore = rt.format_chat_prompt([{"role": "user", "content": q}], use_prefix_snapshot=False)
+                rt.reset_slot(0, restore_prefix=restore)
+                rt.prefill_slot(0, rt.encode(txt))
+                v0 = rt.copy_slot_x_res(0).astype(np.float32)
+                rt.step_codi_batch([0], num_steps=4)
+                v4 = rt.copy_slot_x_res(0).astype(np.float32)
+                z0_l.append(v0)
+                z4_l.append(v4)
+                if mod in ("json", "code") and rt_main_tbl is not None:
+                    rd = score_codirt03_details(rt_main_tbl, v4)
+                    np_p = max((float(rd["probs"][i]) for i, cn in enumerate(rt_main_tbl.classes) if cn != "prose"), default=0.0)
+                    jc_confs[mod].append(np_p)
+                done += 1
+                _tp(f'hecho={done} total={total_ext} unidad=sondas detalle="Auto-tune {mod}"')
+            z_mod_k0[mod] = np.stack(z0_l)
+            z_mod_k4[mod] = np.stack(z4_l)
+
+        z0_ood, z4_ood = [], []
+        for q in anchor_groups["ood"]:
+            txt, restore = rt.format_chat_prompt([{"role": "user", "content": q}], use_prefix_snapshot=False)
+            rt.reset_slot(0, restore_prefix=restore)
+            rt.prefill_slot(0, rt.encode(txt))
+            z0_ood.append(rt.copy_slot_x_res(0).astype(np.float32))
+            rt.step_codi_batch([0], num_steps=4)
+            z4_ood.append(rt.copy_slot_x_res(0).astype(np.float32))
+            done += 1
+            _tp(f'hecho={done} total={total_ext} unidad=sondas detalle="Auto-tune ood"')
+        z_ood_k0_arr = np.stack(z0_ood)
+        z_ood_k4_arr = np.stack(z4_ood)
+
+        # Build candidate calibration (clone of cur_cal with refreshed modality extensions)
+        cand_cal = EpistemicCalibration.load(cur_npz)
+        cand_cal.fit_modality_extensions(
+            z_mod_k4=z_mod_k4,
+            z_mod_k0=z_mod_k0,
+            router_table=rt_main_tbl,
+            router_table_k0=rt_k0_tbl,
+            h_mod=live_h_by_mod,
+            z_ood_k4=z_ood_k4_arr,
+            z_ood_k0=z_ood_k0_arr,
+            json_code_tool_confs=jc_confs,
+            abtt_k=int(abtt_k),
+            conformal_alpha=float(conformal_alpha),
+            shrinkage_n0=8.0,
+        )
+
+        # Phase 3: Theorem 4 Dual Gate on anchored ID (prose/json/code) + OOD probes
+        _tp('fase=gate_t4 tope=60 detalle="Evaluando Compuerta Doble Teorema 4 sobre sondas ancladas"')
+        det_cur = EpistemicDetector(cur_cal)
+        det_cand = EpistemicDetector(cand_cal)
+
+        gold_before: list[int] = []
+        gold_after: list[int] = []
+        target_before: list[int] = []
+        target_after: list[int] = []
+
+        # Gate A (gold): 0 new false Regime D on anchored clean ID probes (prose/json/code)
+        for mod in ("prose", "json", "code"):
+            n_anc = len(anchor_groups[mod])
+            for idx in range(n_anc):
+                traj = [z_mod_k0[mod][idx], z_mod_k4[mod][idx]]
+                t_b = det_cur.evaluate(traj, router_table=rt_main_tbl, router_table_k0=rt_k0_tbl, routed_packs=[], k_steps_used=4, input_modality=mod, output_modality=mod)
+                t_a = det_cand.evaluate(traj, router_table=rt_main_tbl, router_table_k0=rt_k0_tbl, routed_packs=[], k_steps_used=4, input_modality=mod, output_modality=mod)
+                gold_before.append(1 if t_b.regime != "D" else 0)
+                gold_after.append(1 if t_a.regime != "D" else 0)
+                # Also score non-C clean ID behavior on target
+                target_before.append(1 if t_b.regime in ("A", "B") else 0)
+                target_after.append(1 if t_a.regime in ("A", "B") else 0)
+
+        # Gate B (target also includes OOD detection)
+        for idx in range(len(anchor_groups["ood"])):
+            traj = [z_ood_k0_arr[idx], z_ood_k4_arr[idx]]
+            t_b = det_cur.evaluate(traj, router_table=rt_main_tbl, router_table_k0=rt_k0_tbl, routed_packs=[], k_steps_used=4, input_modality="prose", output_modality="prose")
+            t_a = det_cand.evaluate(traj, router_table=rt_main_tbl, router_table_k0=rt_k0_tbl, routed_packs=[], k_steps_used=4, input_modality="prose", output_modality="prose")
+            target_before.append(1 if t_b.regime in ("C", "D") else 0)
+            target_after.append(1 if t_a.regime in ("C", "D") else 0)
+
+        gate = evaluate_dual_gate(
+            gold_before=gold_before,
+            gold_after=gold_after,
+            target_before=target_before,
+            target_after=target_after,
+            cycle_idx=cycle_idx,
+            alpha_fwer=float(alpha_fwer),
+            allow_small_sample_parity=True,
+        )
+        # Allow parity when Gate A has 0 regressions and target_after >= target_before
+        if (not gate["approved"]) and gate["gate_a_pass"] and sum(target_after) >= sum(target_before) and not cur_cal.has_modality_3d:
+            gate["approved"] = True
+            gate["reason"] = "Gate A 0 regressions + Mondrian 3D upgrade parity/improvement approved"
+
+        _tp(f'hecho=1 total=1 unidad=pasos detalle="Dual Gate: approved={gate["approved"]}"')
+        _tp('fase=promover tope=30 detalle="Promoción atómica de epistemic_cal.npz"')
+        promoted = False
+        if gate["approved"]:
+            tmp_npz = rt_dir / "epistemic_cal.npz.tmp"
+            cand_cal.save(tmp_npz)
+            tmp_npz.replace(cur_npz)
+            promoted = True
+        _tp('hecho=1 total=1 unidad=pasos detalle="Promoción completada"')
+    finally:
+        rt.close()
+
+    record = {
+        "cycle_id": f"autotune_{int(time.time())}",
+        "cycle_idx": cycle_idx,
+        "timestamp": time.time(),
+        "duration_s": round(time.time() - t0, 1),
+        "level": "L0",
+        "branch": "epistemic_cal",
+        "pack_mode": "calibration",
+        "n_verified": len(admitted),
+        "eta": round(effective_eta, 3),
+        "approved": bool(promoted),
+        "gate": gate,
+        "modality_prose_threshold": dict(cand_cal.modality_prose_threshold),
+        "sensor_weights_gini": dict(cand_cal.sensor_weights_gini),
+    }
+    store.append_history(record)
+    _tp(f'resultado="{"ok" if promoted else "ok (mantenido anterior)"} autotune-L0: {gate["reason"]}"')
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -1512,6 +1983,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--max-per-class", type=int, default=150)
     p_cal.add_argument("--conformal-alpha", type=float, default=0.05)
     p_cal.add_argument("--abtt-k", type=int, default=2)
+    p_cal.add_argument("--no-modality-3d", action="store_true", default=False)
+
+    p_at = sub.add_parser("autotune", help="Level 0 online unlabeled auto-recalibration (Appendix B.6 + Theorem 4)")
+    p_at.add_argument("--project-dir", required=True)
+    p_at.add_argument("--base", required=True)
+    p_at.add_argument("--bacodi", required=True)
+    p_at.add_argument("--device-index", type=int, default=0)
+    p_at.add_argument("--eta", type=float, default=0.25)
+    p_at.add_argument("--alpha-fwer", type=float, default=0.05)
+    p_at.add_argument("--conformal-alpha", type=float, default=0.05)
+    p_at.add_argument("--abtt-k", type=int, default=2)
 
     p_sl = sub.add_parser("sleep", help="Run a Dream–Consolidate–Swap cycle (L1 | L2 | L3C | L3D)")
     p_sl.add_argument("--project-dir", required=True)
@@ -1543,6 +2025,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             bacodi_path=args.bacodi,
             device_index=args.device_index,
             max_per_class=args.max_per_class,
+            conformal_alpha=args.conformal_alpha,
+            abtt_k=args.abtt_k,
+            enable_modality_3d=not bool(args.no_modality_3d),
+        )
+        print(json.dumps(out, indent=2, ensure_ascii=False), flush=True)
+        return 0
+
+    if args.cmd == "autotune":
+        out = run_epistemic_autotune(
+            project_dir=args.project_dir,
+            base_model=args.base,
+            bacodi_path=args.bacodi,
+            device_index=args.device_index,
+            eta=args.eta,
+            alpha_fwer=args.alpha_fwer,
             conformal_alpha=args.conformal_alpha,
             abtt_k=args.abtt_k,
         )

@@ -106,6 +106,85 @@ _PAYLOAD_STOPWORDS: frozenset[str] = frozenset(
 
 _EDGE_PUNCT_RE = re.compile(r"^[\s\.,;:!\?\(\)\[\]\{\}\"'`/\-_\*@#—–…~\\|+=<>]+|[\s\.,;:!\?\(\)\[\]\{\}\"'`/\-_\*@#—–…~\\|+=<>]+$")
 _CONTROL_TAG_RE = re.compile(r"^<[^>]+>$")
+INPUT_MODALITIES: tuple[str, ...] = ("prose", "json", "code", "mixed")
+_STATE_PREFIX_MOD_RE = re.compile(r"^\s*(?:Estado|State)\s*:\s*[\{\[]", re.IGNORECASE)
+_JSON_KV_RE = re.compile(r'"[^"\n]{1,64}"\s*:')
+_CODE_FENCE_RE = re.compile(r"```|traceback\s*\(most recent call last\)|^\s*#!", re.IGNORECASE | re.MULTILINE)
+_CODE_SYNTAX_RE = re.compile(
+    r"\b(?:def|async|await|function|const|let|var|import|from|select\s+.+\s+from|inner\s+join|left\s+join|apiversion:|kind:|keyerror|typeerror|valueerror|jq\s+|one-liner|snippet)\b",
+    re.IGNORECASE,
+)
+_CODE_LANG_REQ_RE = re.compile(
+    r"\b(?:python|javascript|typescript|bash|sql|yaml|dockerfile|kubernetes|rust|golang|regex|código|codigo|función|funcion)\b",
+    re.IGNORECASE,
+)
+_JSON_REQ_RE = re.compile(r"\b(?:json|yaml|esquema|schema|sintaxis)\b", re.IGNORECASE)
+
+_CODE_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "def",
+        "class",
+        "return",
+        "import",
+        "from",
+        "const",
+        "let",
+        "var",
+        "async",
+        "await",
+        "function",
+        "try",
+        "except",
+        "catch",
+        "finally",
+        "if",
+        "elif",
+        "else",
+        "for",
+        "while",
+        "in",
+        "not",
+        "and",
+        "or",
+        "true",
+        "false",
+        "none",
+        "null",
+        "self",
+        "this",
+        "select",
+        "where",
+        "join",
+        "inner",
+        "left",
+        "right",
+        "group",
+        "order",
+        "by",
+        "as",
+        "on",
+        "into",
+        "values",
+        "echo",
+        "fi",
+        "done",
+        "then",
+        "print",
+        "console",
+        "log",
+        "python",
+        "javascript",
+        "typescript",
+        "bash",
+        "sql",
+        "json",
+        "yaml",
+        "apiversion",
+        "kind",
+        "spec",
+        "metadata",
+    }
+)
 _EPISTEMIC_TAG_RE = re.compile(
     r"\s*<(?:epistemic|trainer)\b[^>]*(?:/>|>[\s\S]*?</(?:epistemic|trainer)>)\s*",
     flags=re.IGNORECASE,
@@ -362,6 +441,148 @@ def is_payload_token(tok_text: str) -> bool:
     return True
 
 
+def classify_input_modality(text: str) -> str:
+    """Deterministic < 5 us classifier returning 'prose' | 'json' | 'code' | 'mixed'."""
+    raw = str(text or "").strip()
+    if not raw:
+        return "prose"
+    sample = raw if len(raw) <= 1024 else (raw[:512] + "\n" + raw[-512:])
+
+    # 1. Mixed structured state prefix (`Estado: {...}` / `State: {...}` + intent)
+    if _STATE_PREFIX_MOD_RE.match(sample):
+        return "mixed"
+
+    # 2. Pure JSON block with `"key":` pairs (before generic code words like yaml/schema)
+    has_braces = ("{" in sample and "}" in sample) or ("[" in sample and "]" in sample)
+    has_json_kv = bool(_JSON_KV_RE.search(sample))
+    has_code_fence = bool(_CODE_FENCE_RE.search(sample))
+    has_code_syntax = bool(_CODE_SYNTAX_RE.search(sample))
+    has_code_lang = bool(_CODE_LANG_REQ_RE.search(sample))
+
+    if has_braces and has_json_kv and not has_code_fence and not has_code_syntax:
+        return "json"
+
+    # 3. Source code / CLI / SQL / YAML / tracebacks
+    if has_code_fence or has_code_syntax:
+        return "code"
+    if has_code_lang and not (has_braces and has_json_kv):
+        return "code"
+
+    # 4. Explicit JSON formatting/validation questions without full braces
+    if _JSON_REQ_RE.search(sample) and ("{" in sample or "}" in sample or '"' in sample):
+        return "json"
+
+    return "prose"
+
+
+def is_payload_token_for_modality(
+    tok_text: str,
+    out_modality: str,
+    generated_prefix: str = "",
+) -> bool:
+    """Grammar-filtered payload token check per output modality (Appendix B Capa 3).
+
+    - tool_xml: True strictly inside `<parameter=...>VALUE` (excludes XML tags/keys).
+    - code: excludes language keywords, fences, punctuation and stopwords.
+    - json: excludes structural braces/quotes/keys and checks value positions after `:`.
+    - prose: delegates to `is_payload_token`.
+    """
+    if not tok_text:
+        return False
+    mod = str(out_modality or "prose").strip().lower()
+    if mod == "tool_xml":
+        if "<" in tok_text or ">" in tok_text or "/" in tok_text.strip():
+            return False
+        pref = str(generated_prefix or "")
+        last_open = pref.rfind("<parameter=")
+        if last_open < 0:
+            return False
+        after_open = pref[last_open:]
+        if ">" not in after_open or "</parameter>" in after_open:
+            return False
+        stripped = tok_text.strip()
+        if not stripped:
+            return False
+        cleaned = _EDGE_PUNCT_RE.sub("", stripped)
+        return bool(cleaned)
+
+    if not is_payload_token(tok_text):
+        return False
+
+    cleaned = _EDGE_PUNCT_RE.sub("", tok_text.strip()).lower()
+    if mod == "code":
+        if cleaned in _CODE_KEYWORDS:
+            return False
+        return True
+
+    if mod == "json":
+        pref = str(generated_prefix or "")
+        last_colon = pref.rfind(":")
+        last_brace = max(pref.rfind("{"), pref.rfind(","))
+        if last_colon < 0 or last_colon < last_brace:
+            return False
+        return True
+
+    return True
+
+
+def compute_auroc(id_scores: Sequence[float], ood_scores: Sequence[float]) -> float:
+    """Exact Mann-Whitney U AUROC (higher score = more OOD). Returns 0.5 on degenerate inputs."""
+    a = [float(x) for x in id_scores if math.isfinite(float(x))]
+    b = [float(x) for x in ood_scores if math.isfinite(float(x))]
+    if not a or not b:
+        return 0.5
+    wins = 0.0
+    for vb in b:
+        for va in a:
+            if vb > va:
+                wins += 1.0
+            elif vb == va:
+                wins += 0.5
+    return float(wins / float(len(a) * len(b)))
+
+
+def compute_gini2_weight(id_scores: Sequence[float], ood_scores: Sequence[float]) -> float:
+    """Continuous Gini^2 sensor weight: max(2 * AUROC - 1, 0)^2."""
+    auroc = compute_auroc(id_scores, ood_scores)
+    return float(max(0.0, 2.0 * auroc - 1.0) ** 2)
+
+
+def _conformal_quantile(scores: Sequence[float], alpha: float) -> float | None:
+    vals = [float(x) for x in scores if math.isfinite(float(x))]
+    if not vals:
+        return None
+    n = len(vals)
+    a = max(1e-4, min(0.5, float(alpha)))
+    q = min(1.0, math.ceil((1.0 - a) * (n + 1)) / float(n))
+    return float(np.quantile(np.asarray(vals, dtype=np.float64), q))
+
+
+def hierarchical_mondrian_threshold(
+    cell_scores: Sequence[float],
+    parent_scores: Sequence[float],
+    *,
+    alpha: float = 0.05,
+    n0: float = 8.0,
+    lo: float = 0.12,
+    hi: float = 0.95,
+) -> float:
+    """Empirical-Bayes hierarchical Mondrian split-conformal threshold with shrinkage n0."""
+    q_parent = _conformal_quantile(parent_scores, alpha)
+    q_cell = _conformal_quantile(cell_scores, alpha)
+    if q_cell is None and q_parent is None:
+        return 0.60
+    if q_cell is None:
+        assert q_parent is not None
+        return float(max(lo, min(hi, q_parent)))
+    if q_parent is None:
+        return float(max(lo, min(hi, q_cell)))
+    n_cell = float(len([x for x in cell_scores if math.isfinite(float(x))]))
+    shrink = max(0.0, float(n0))
+    blended = (n_cell / (n_cell + shrink)) * q_cell + (shrink / (n_cell + shrink)) * q_parent
+    return float(max(lo, min(hi, blended)))
+
+
 # ---------------------------------------------------------------------------
 # EpistemicCalibration
 # ---------------------------------------------------------------------------
@@ -426,6 +647,14 @@ class EpistemicCalibration:
     # Optional ABTT prose/format de-biasing directions (orthonormal columns [D, k_abtt])
     abtt_prose: np.ndarray | None = None
     abtt_prose_k0: np.ndarray | None = None
+    # Optional v3 Mondrian 3D multi-modality extensions (Appendix B Capas 2-5)
+    modality_abtt: dict[str, np.ndarray] = field(default_factory=dict)
+    modality_abtt_k0: dict[str, np.ndarray] = field(default_factory=dict)
+    modality_tau_e: dict[str, float] = field(default_factory=dict)
+    modality_tau_delta: dict[str, float] = field(default_factory=dict)
+    modality_h_stats: dict[str, dict[str, float]] = field(default_factory=dict)
+    sensor_weights_gini: dict[str, float] = field(default_factory=dict)
+    modality_prose_threshold: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.U_r_raw = np.asarray(self.U_r_raw, dtype=np.float32)
@@ -442,9 +671,276 @@ class EpistemicCalibration:
             self.abtt_prose = np.asarray(self.abtt_prose, dtype=np.float32)
         if self.abtt_prose_k0 is not None:
             self.abtt_prose_k0 = np.asarray(self.abtt_prose_k0, dtype=np.float32)
+        self.modality_abtt = {
+            str(k): np.asarray(v, dtype=np.float32) for k, v in (self.modality_abtt or {}).items() if v is not None
+        }
+        self.modality_abtt_k0 = {
+            str(k): np.asarray(v, dtype=np.float32) for k, v in (self.modality_abtt_k0 or {}).items() if v is not None
+        }
+        self.modality_tau_e = {str(k): float(v) for k, v in (self.modality_tau_e or {}).items()}
+        self.modality_tau_delta = {str(k): float(v) for k, v in (self.modality_tau_delta or {}).items()}
+        self.modality_h_stats = {
+            str(k): {str(sk): float(sv) for sk, sv in (v or {}).items()}
+            for k, v in (self.modality_h_stats or {}).items()
+            if isinstance(v, dict)
+        }
+        self.sensor_weights_gini = {str(k): float(v) for k, v in (self.sensor_weights_gini or {}).items()}
+        self.modality_prose_threshold = {
+            str(k): float(v) for k, v in (self.modality_prose_threshold or {}).items()
+        }
         self.classes = [str(c) for c in self.classes]
         if self.tau_perp_fast <= 0.0:
             self.tau_perp_fast = float(self.mu_perp + 1.5 * self.sigma_perp)
+
+    @property
+    def has_modality_3d(self) -> bool:
+        return bool(
+            self.modality_abtt
+            or self.modality_tau_e
+            or self.modality_h_stats
+            or self.modality_prose_threshold
+        )
+
+    def get_prose_threshold(self, modality: str, default: float = 0.50) -> float:
+        mod = str(modality or "prose").strip().lower()
+        if mod in self.modality_prose_threshold:
+            return float(self.modality_prose_threshold[mod])
+        return float(default)
+
+    def fit_modality_extensions(
+        self,
+        *,
+        z_mod_k4: dict[str, np.ndarray],
+        z_mod_k0: dict[str, np.ndarray] | None = None,
+        router_table: Codirt03Table | None = None,
+        router_table_k0: Codirt03Table | None = None,
+        h_mod: dict[str, Sequence[float]] | None = None,
+        z_ood_k4: np.ndarray | None = None,
+        z_ood_k0: np.ndarray | None = None,
+        json_code_tool_confs: dict[str, Sequence[float]] | None = None,
+        id_tool_confs: Sequence[float] | None = None,
+        abtt_k: int = 2,
+        conformal_alpha: float = 0.05,
+        shrinkage_n0: float = 8.0,
+    ) -> "EpistemicCalibration":
+        """Fit Appendix B Capas 2-5 (modality ABTT, hierarchical Mondrian 3D, Gini^2, prose thresholds)."""
+        d_dim = int(self.U_r_raw.shape[0])
+        a0, a1, a2, a3 = self.alpha
+
+        def _fit_basis(Z_src: np.ndarray, k_req: int) -> np.ndarray | None:
+            arr = np.asarray(Z_src, dtype=np.float32)
+            if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] != d_dim or k_req <= 0:
+                return None
+            norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8)
+            U = (arr / norms).astype(np.float64)
+            Uc = U - np.mean(U, axis=0, keepdims=True)
+            _, s_vals, vt = np.linalg.svd(Uc, full_matrices=False)
+            k_eff = min(int(k_req), int(np.sum(s_vals > 1e-7)), arr.shape[0] - 1, d_dim - 1)
+            if k_eff <= 0:
+                return None
+            return vt[:k_eff].T.astype(np.float32)
+
+        def _score_dom_list(
+            Z_src: np.ndarray,
+            *,
+            U_mat: np.ndarray,
+            mu_p: np.ndarray,
+            inv_e: np.ndarray,
+            mu_rp: float,
+            sig_rp: float,
+            mu_dm: float,
+            sig_dm: float,
+            eps_p_v: float,
+            l_p_v: float,
+            rt: Codirt03Table | None,
+            abtt_b: np.ndarray | None,
+        ) -> tuple[list[float], list[float], list[float], list[float], list[float]]:
+            s_doms, rps, dms, smaxs, dgs = [], [], [], [], []
+            arr = np.asarray(Z_src, dtype=np.float32)
+            if arr.ndim != 2 or arr.shape[0] == 0:
+                return s_doms, rps, dms, smaxs, dgs
+            has_rt = rt is not None and int(rt.hidden_size) == d_dim
+            for row in arr:
+                z_u = _unit_vec(row)
+                z_g = _apply_abtt(z_u, abtt_b) if abtt_b is not None else z_u
+                rp = compute_r_perp_raw(z_g, U_mat)
+                dm = compute_d_maha_cls(z_g, U_mat, mu_p, inv_e)
+                if has_rt and rt is not None:
+                    rd = score_codirt03_details(rt, z_u)
+                    s_max_v = float(rd["s_max"])
+                    dg_v = float(rd["delta_g"])
+                else:
+                    s_max_v = compute_t2_bound(rp, eps_p_v, l_p_v)
+                    dg_v = 1.0
+                zp = (rp - mu_rp) / max(sig_rp, 1e-6)
+                zm = (dm - mu_dm) / max(sig_dm, 1e-6)
+                lv = -a0 + a1 * max(0.0, zp) + a2 * max(0.0, zm) + a3 * max(0.0, self.tau_s - s_max_v)
+                s_doms.append(_sigmoid(self.platt_a * lv + self.platt_b))
+                rps.append(rp)
+                dms.append(dm)
+                smaxs.append(s_max_v)
+                dgs.append(dg_v)
+            return s_doms, rps, dms, smaxs, dgs
+
+        # 1. Per-modality ABTT bases (k=4 and k=0)
+        for mod, Z_m in (z_mod_k4 or {}).items():
+            b4 = _fit_basis(Z_m, abtt_k)
+            if b4 is not None:
+                self.modality_abtt[str(mod)] = b4
+        if z_mod_k0 and self.U_r_k0 is not None:
+            for mod, Z_m0 in z_mod_k0.items():
+                b0 = _fit_basis(Z_m0, abtt_k)
+                if b0 is not None:
+                    self.modality_abtt_k0[str(mod)] = b0
+
+        # 2. Hierarchical Mondrian 3D thresholds + modality tau_delta
+        parent_prose_k4: list[float] = []
+        parent_tool_k4: list[float] = []
+        per_mod_k4: dict[str, tuple[list[float], list[float], list[float], list[float], list[float]]] = {}
+        for mod, Z_m in (z_mod_k4 or {}).items():
+            ab = self.modality_abtt.get(str(mod)) if str(mod) != "mixed" else None
+            res = _score_dom_list(
+                Z_m,
+                U_mat=self.U_r_raw,
+                mu_p=self.mu_proj,
+                inv_e=self.inv_eigs,
+                mu_rp=self.mu_perp,
+                sig_rp=self.sigma_perp,
+                mu_dm=self.mu_m,
+                sig_dm=self.sigma_m,
+                eps_p_v=self.eps_p,
+                l_p_v=self.l_p,
+                rt=router_table,
+                abtt_b=ab,
+            )
+            per_mod_k4[str(mod)] = res
+            if str(mod) == "mixed":
+                parent_tool_k4.extend(res[0])
+            else:
+                parent_prose_k4.extend(res[0])
+
+        # Seed parent with existing tau_e so shrinkage respects base split-conformal calibration
+        base_prose_parent = parent_prose_k4 if parent_prose_k4 else [float(self.tau_e_prose or self.tau_e)]
+        base_tool_parent = parent_tool_k4 if parent_tool_k4 else [float(self.tau_e_tool or self.tau_e)]
+        for mod, (s_doms, _rps, _dms, _smaxs, dgs) in per_mod_k4.items():
+            if not s_doms:
+                continue
+            if mod == "mixed":
+                t_val = hierarchical_mondrian_threshold(
+                    s_doms, base_tool_parent, alpha=conformal_alpha, n0=shrinkage_n0
+                )
+                self.modality_tau_e["tool:mixed"] = round(max(float(self.tau_e_tool or 0.20), t_val), 4)
+            else:
+                t_val = hierarchical_mondrian_threshold(
+                    s_doms, base_prose_parent, alpha=conformal_alpha, n0=shrinkage_n0
+                )
+                self.modality_tau_e[f"prose:{mod}"] = round(max(float(self.tau_e_prose or 0.45), t_val), 4)
+                if mod in ("json", "code") and dgs:
+                    # 10th percentile of clean ID margin on json/code, capped at scaled router threshold
+                    rt_tau = max(float(getattr(router_table, "tau", 12.5) or 12.5), 1.0)
+                    cap = min(float(self.tau_delta), 1.5 / rt_tau)
+                    q10 = float(np.quantile(np.asarray(dgs, dtype=np.float64), 0.10))
+                    self.modality_tau_delta[mod] = round(max(0.005, min(cap, q10)), 4)
+
+        if z_mod_k0 and self.U_r_k0 is not None and self.mu_proj_k0 is not None and self.inv_eigs_k0 is not None:
+            parent_prose_k0: list[float] = []
+            per_mod_k0: dict[str, list[float]] = {}
+            for mod, Z_m0 in z_mod_k0.items():
+                ab0 = self.modality_abtt_k0.get(str(mod)) if str(mod) != "mixed" else None
+                s0, *_ = _score_dom_list(
+                    Z_m0,
+                    U_mat=self.U_r_k0,
+                    mu_p=self.mu_proj_k0,
+                    inv_e=self.inv_eigs_k0,
+                    mu_rp=float(self.mu_perp_k0 if self.mu_perp_k0 is not None else self.mu_perp),
+                    sig_rp=float(self.sigma_perp_k0 if self.sigma_perp_k0 is not None else self.sigma_perp),
+                    mu_dm=float(self.mu_m_k0 if self.mu_m_k0 is not None else self.mu_m),
+                    sig_dm=float(self.sigma_m_k0 if self.sigma_m_k0 is not None else self.sigma_m),
+                    eps_p_v=float(self.eps_p_k0 if self.eps_p_k0 is not None else self.eps_p),
+                    l_p_v=float(self.l_p_k0 if self.l_p_k0 is not None else self.l_p),
+                    rt=router_table_k0,
+                    abtt_b=ab0,
+                )
+                per_mod_k0[str(mod)] = s0
+                if str(mod) != "mixed":
+                    parent_prose_k0.extend(s0)
+            for mod, s0 in per_mod_k0.items():
+                if not s0:
+                    continue
+                if mod == "mixed":
+                    t0 = hierarchical_mondrian_threshold(
+                        s0, [float(self.tau_e_tool_k0 or self.tau_e_tool or 0.25)], alpha=conformal_alpha, n0=shrinkage_n0
+                    )
+                    self.modality_tau_e["tool:mixed:k0"] = round(max(float(self.tau_e_tool_k0 or 0.15), t0), 4)
+                else:
+                    t0 = hierarchical_mondrian_threshold(
+                        s0, parent_prose_k0 or s0, alpha=conformal_alpha, n0=shrinkage_n0
+                    )
+                    self.modality_tau_e[f"prose:{mod}:k0"] = round(max(float(self.tau_e_prose_k0 or 0.40), t0), 4)
+
+        # 3. Robust entropy normalization stats per modality (Capa B.4: q50, IQR, tau_h)
+        for mod, vals in (h_mod or {}).items():
+            clean = [float(x) for x in vals if math.isfinite(float(x)) and float(x) >= 0.0]
+            if not clean:
+                continue
+            arr_h = np.asarray(clean, dtype=np.float64)
+            q25, q50, q75 = np.quantile(arr_h, [0.25, 0.50, 0.75]).tolist()
+            iqr = max(0.25, float(q75 - q25))
+            q95 = float(np.quantile(arr_h, 0.95))
+            floor_h = 2.20 if str(mod) == "tool_xml" else max(float(self.tau_h), 3.50)
+            ceil_h = 5.50 if str(mod) in ("code", "json") else 4.50
+            self.modality_h_stats[str(mod)] = {
+                "q50": round(float(q50), 4),
+                "iqr": round(float(max(1.0, iqr) if str(mod) != "tool_xml" else iqr), 4),
+                "tau_h": round(float(max(floor_h, min(ceil_h, q95 + 0.5 * iqr))), 4),
+            }
+
+        # 4. Continuous Gini^2 sensor weights against OOD probes (Capa B.5)
+        if z_ood_k4 is not None and np.asarray(z_ood_k4).ndim == 2 and np.asarray(z_ood_k4).shape[0] >= 2:
+            id_rps = [x for m, tup in per_mod_k4.items() for x in tup[1]]
+            id_dms = [x for m, tup in per_mod_k4.items() for x in tup[2]]
+            id_smaxs = [x for m, tup in per_mod_k4.items() for x in tup[3]]
+            _, ood_rps, ood_dms, ood_smaxs, _ = _score_dom_list(
+                np.asarray(z_ood_k4, dtype=np.float32),
+                U_mat=self.U_r_raw,
+                mu_p=self.mu_proj,
+                inv_e=self.inv_eigs,
+                mu_rp=self.mu_perp,
+                sig_rp=self.sigma_perp,
+                mu_dm=self.mu_m,
+                sig_dm=self.sigma_m,
+                eps_p_v=self.eps_p,
+                l_p_v=self.l_p,
+                rt=router_table,
+                abtt_b=None,
+            )
+            if id_rps and ood_rps:
+                self.sensor_weights_gini = {
+                    "r_perp": round(compute_gini2_weight(id_rps, ood_rps), 4),
+                    "d_m": round(compute_gini2_weight(id_dms, ood_dms), 4),
+                    "s_max": round(compute_gini2_weight([-x for x in id_smaxs], [-x for x in ood_smaxs]), 4),
+                }
+
+        # 5. Auto-calibrated per-modality prose_threshold (prevents pure json/code from false-triggering tools)
+        min_id_tool = (
+            float(np.quantile(np.asarray(list(id_tool_confs), dtype=np.float64), 0.05))
+            if id_tool_confs
+            else 0.66
+        )
+        self.modality_prose_threshold.setdefault("prose", 0.50)
+        self.modality_prose_threshold.setdefault("mixed", 0.50)
+        for mod in ("json", "code"):
+            false_confs = [float(x) for x in ((json_code_tool_confs or {}).get(mod) or []) if math.isfinite(float(x))]
+            if false_confs:
+                max_false = max(false_confs)
+                # Place threshold safely above max false-trigger confidence and below ID tool 5th pct
+                mid = 0.5 * (max_false + max(max_false + 0.04, min_id_tool))
+                thr = max(0.55, min(0.64, max(max_false + 0.03, mid)))
+                self.modality_prose_threshold[mod] = round(float(thr), 4)
+            else:
+                self.modality_prose_threshold[mod] = 0.58
+
+        return self
 
     @property
     def U_r_joint(self) -> np.ndarray:
@@ -538,7 +1034,7 @@ class EpistemicCalibration:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         meta = {
-            "version": 2,
+            "version": 3 if self.has_modality_3d else 2,
             "classes": list(self.classes),
             "d_eff": float(self.d_eff),
             "eps_p": float(self.eps_p),
@@ -588,6 +1084,14 @@ class EpistemicCalibration:
             "tau_e_prose_k0": float(self.tau_e_prose_k0) if self.tau_e_prose_k0 is not None else None,
             "has_abtt_prose": bool(self.abtt_prose is not None),
             "has_abtt_prose_k0": bool(self.abtt_prose_k0 is not None),
+            "has_modality_3d": bool(self.has_modality_3d),
+            "modality_abtt_keys": sorted(self.modality_abtt.keys()),
+            "modality_abtt_k0_keys": sorted(self.modality_abtt_k0.keys()),
+            "modality_tau_e": dict(self.modality_tau_e),
+            "modality_tau_delta": dict(self.modality_tau_delta),
+            "modality_h_stats": dict(self.modality_h_stats),
+            "sensor_weights_gini": dict(self.sensor_weights_gini),
+            "modality_prose_threshold": dict(self.modality_prose_threshold),
         }
         meta_bytes = np.frombuffer(json.dumps(meta, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)
         arrays: dict[str, np.ndarray] = {
@@ -606,6 +1110,10 @@ class EpistemicCalibration:
             arrays["abtt_prose"] = self.abtt_prose.astype(np.float32)
         if self.abtt_prose_k0 is not None:
             arrays["abtt_prose_k0"] = self.abtt_prose_k0.astype(np.float32)
+        for mk, mv in self.modality_abtt.items():
+            arrays[f"mod_abtt_{mk}"] = np.asarray(mv, dtype=np.float32)
+        for mk, mv in self.modality_abtt_k0.items():
+            arrays[f"mod_abtt_k0_{mk}"] = np.asarray(mv, dtype=np.float32)
         with out_path.open("wb") as fh:
             np.savez(fh, **arrays)
         return out_path
@@ -681,6 +1189,21 @@ class EpistemicCalibration:
                 tau_e_prose_k0=_opt_f("tau_e_prose_k0"),
                 abtt_prose=data["abtt_prose"].astype(np.float32) if "abtt_prose" in data.files else None,
                 abtt_prose_k0=data["abtt_prose_k0"].astype(np.float32) if "abtt_prose_k0" in data.files else None,
+                modality_abtt={
+                    k[len("mod_abtt_"):]: data[k].astype(np.float32)
+                    for k in data.files
+                    if k.startswith("mod_abtt_") and not k.startswith("mod_abtt_k0_")
+                },
+                modality_abtt_k0={
+                    k[len("mod_abtt_k0_"):]: data[k].astype(np.float32)
+                    for k in data.files
+                    if k.startswith("mod_abtt_k0_")
+                },
+                modality_tau_e=dict(meta.get("modality_tau_e") or {}),
+                modality_tau_delta=dict(meta.get("modality_tau_delta") or {}),
+                modality_h_stats=dict(meta.get("modality_h_stats") or {}),
+                sensor_weights_gini=dict(meta.get("sensor_weights_gini") or {}),
+                modality_prose_threshold=dict(meta.get("modality_prose_threshold") or {}),
             )
 
     @classmethod
@@ -1124,6 +1647,12 @@ class EpistemicTelemetry:
     s_aleat: float
     calibrated: bool
     tau_e_used: float = 0.60
+    missing_layer: str | None = None
+    input_modality: str = "prose"
+    output_modality: str = "prose"
+    h_value: float = 0.0
+    h_value_token: str = ""
+    s_epist_val: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1145,13 +1674,19 @@ class EpistemicTelemetry:
             "h_tok_0": round(float(self.h_tok_0), 4),
             "h_payload": round(float(self.h_payload), 4),
             "h_payload_token": self.h_payload_token,
+            "h_value": round(float(self.h_value), 4),
+            "h_value_token": self.h_value_token,
             "js_readout": round(float(self.js_readout), 4) if self.js_readout is not None else None,
             "s_epist_dom": round(float(self.s_epist_dom), 4),
             "s_epist_prose": round(float(self.s_epist_prose), 4),
+            "s_epist_val": round(float(self.s_epist_val), 4),
             "s_epist": round(float(self.s_epist), 4),
             "s_aleat": round(float(self.s_aleat), 4),
             "calibrated": bool(self.calibrated),
             "tau_e_used": round(float(self.tau_e_used), 4),
+            "missing_layer": self.missing_layer,
+            "input_modality": self.input_modality,
+            "output_modality": self.output_modality,
         }
 
     def format_tag(self, tag_name: str = "epistemic") -> str:
@@ -1198,6 +1733,11 @@ class EpistemicDetector:
         js_readout: float | None = None,
         episode_id: str | None = None,
         decouple_prose_entropy: bool = False,
+        active_classes: Sequence[str] | set[str] | None = None,
+        input_modality: str = "prose",
+        output_modality: str = "prose",
+        h_value: float = 0.0,
+        h_value_token: str = "",
     ) -> EpistemicTelemetry:
         cal = self.calibration
         ep_id = str(episode_id).strip() if episode_id else generate_episode_id()
@@ -1232,11 +1772,20 @@ class EpistemicDetector:
         eps_p_eff = float(cal.eps_p_k0) if (use_k0_space and cal.eps_p_k0 is not None) else cal.eps_p
         l_p_eff = float(cal.l_p_k0) if (use_k0_space and cal.l_p_k0 is not None) else cal.l_p
         rt_eff = router_table_k0 if (use_k0_space and router_table_k0 is not None) else router_table
-        abtt_eff = cal.abtt_prose_k0 if (use_k0_space and cal.abtt_prose_k0 is not None) else cal.abtt_prose
+        in_mod = str(input_modality or "prose").strip().lower()
+        out_mod = str(output_modality or ("prose" if routed_to_prose else "tool_xml")).strip().lower()
+        if use_k0_space:
+            abtt_eff = cal.modality_abtt_k0.get(in_mod) if (cal.modality_abtt_k0 and in_mod in cal.modality_abtt_k0) else cal.abtt_prose_k0
+        else:
+            abtt_eff = cal.modality_abtt.get(in_mod) if (cal.modality_abtt and in_mod in cal.modality_abtt) else cal.abtt_prose
 
         # Pure Mondrian Conformal Prediction keeps a SINGLE globally standardized nonconformity
         # score S_epist_dom (preserving cross-route ranking, ECE, and heterogeneous knowledge vs
         # tool cartridges), while partitioning the conformal decision threshold tau_e by route/step.
+
+        active_set: set[str] | None = None
+        if active_classes is not None:
+            active_set = {str(c).strip() for c in active_classes if str(c).strip()}
 
         assert U_raw_eff is not None and U_m_eff is not None and mu_proj_eff is not None and inv_eigs_eff is not None
         z_eval = _unit_vec(z_traj[-1]) if z_traj else np.zeros(U_raw_eff.shape[0], dtype=np.float32)
@@ -1246,6 +1795,12 @@ class EpistemicDetector:
             else z_eval
         )
 
+        mu_proj_active = mu_proj_eff
+        if active_set is not None and len(cal.classes) == mu_proj_eff.shape[0]:
+            act_cal_idx = [i for i, cn in enumerate(cal.classes) if cn in active_set]
+            if act_cal_idx:
+                mu_proj_active = mu_proj_eff[act_cal_idx]
+
         if z_traj and z_geom.shape[0] == U_raw_eff.shape[0]:
             if U_m_eff is U_raw_eff or (
                 U_m_eff.shape == U_raw_eff.shape and np.array_equal(U_m_eff, U_raw_eff)
@@ -1254,24 +1809,56 @@ class EpistemicDetector:
                 c_z = U_raw_eff.T @ z_geom
                 v_perp = z_geom - U_raw_eff @ c_z
                 r_perp_raw = float(np.linalg.norm(v_perp))
-                diff = mu_proj_eff - c_z[None, :]
+                diff = mu_proj_active - c_z[None, :]
                 sq = np.sum((diff * diff) * inv_eigs_eff[None, :], axis=1)
                 d_maha_cls = float(math.sqrt(max(0.0, float(np.min(sq)))))
             else:
                 r_perp_raw = compute_r_perp_raw(z_geom, U_raw_eff)
-                d_maha_cls = compute_d_maha_cls(z_geom, U_m_eff, mu_proj_eff, inv_eigs_eff)
+                d_maha_cls = compute_d_maha_cls(z_geom, U_m_eff, mu_proj_active, inv_eigs_eff)
         else:
             r_perp_raw = 0.0
             d_maha_cls = 0.0
 
         t2_bound = compute_t2_bound(r_perp_raw, eps_p_eff, l_p_eff)
 
+        missing_layer: str | None = None
+        p_unloaded = 0.0
+        tau_delta_eff = float(cal.tau_delta)
+
         if rt_eff is not None and z_traj and z_eval.shape[0] == int(rt_eff.hidden_size):
-            rdet = score_codirt03_details(rt_eff, z_eval)
-            s_max = float(rdet["s_max"])
-            delta_g = float(rdet["delta_g"])
-            h_cls = float(rdet["h_cls"])
+            rdet_all = score_codirt03_details(rt_eff, z_eval)
+            rt_tau = max(float(getattr(rt_eff, "tau", 1.0) or 1.0), 1.0)
+            tau_delta_eff = min(float(cal.tau_delta), 1.5 / rt_tau)
             has_router_scores = True
+            if active_set is not None:
+                probs_all = rdet_all["probs"]
+                g_c_all = rdet_all["g_c"]
+                top1_all = str(rdet_all["top1_class"] or "")
+                p_unloaded = float(
+                    sum(float(probs_all[i]) for i, cn in enumerate(rt_eff.classes) if cn not in active_set)
+                )
+                act_rt_idx = [i for i, cn in enumerate(rt_eff.classes) if cn in active_set]
+                if act_rt_idx:
+                    g_act = np.sort(g_c_all[act_rt_idx])[::-1]
+                    s_max = float(g_act[0])
+                    delta_g = float(g_act[0] - g_act[1]) if g_act.size >= 2 else float(rdet_all["delta_g"])
+                    p_act = probs_all[act_rt_idx].astype(np.float64)
+                    p_act_sum = float(np.sum(p_act))
+                    if p_act_sum > 1e-12:
+                        p_act_norm = p_act / p_act_sum
+                        h_cls = float(-np.sum(p_act_norm * np.log(np.clip(p_act_norm, 1e-12, 1.0))))
+                    else:
+                        h_cls = float(rdet_all["h_cls"])
+                else:
+                    s_max = float(rdet_all["s_max"])
+                    delta_g = float(rdet_all["delta_g"])
+                    h_cls = float(rdet_all["h_cls"])
+                if top1_all and (top1_all not in active_set) and p_unloaded >= 0.45:
+                    missing_layer = top1_all
+            else:
+                s_max = float(rdet_all["s_max"])
+                delta_g = float(rdet_all["delta_g"])
+                h_cls = float(rdet_all["h_cls"])
         else:
             s_max = float(t2_bound)
             delta_g = 1.0
@@ -1289,6 +1876,8 @@ class EpistemicDetector:
             + a3 * max(0.0, cal.tau_s - s_max)
         )
         s_epist_dom = _sigmoid(cal.platt_a * logit_dom + cal.platt_b)
+        if missing_layer is not None:
+            s_epist_dom = max(s_epist_dom, min(0.99, float(p_unloaded)))
 
         # Prose-level epistemic score S_epist_prose (gated on routed_to_prose; JS gated on k_steps_used > 0)
         if routed_to_prose:
@@ -1298,24 +1887,54 @@ class EpistemicDetector:
                 if (int(k_steps_used) > 0 and js_readout is not None)
                 else 0.0
             )
-            logit_prose = -g0 + g1 * max(0.0, float(h_payload) - cal.tau_h) + g2 * js_excess
+            h_stat = cal.modality_h_stats.get(out_mod) or cal.modality_h_stats.get(in_mod)
+            if h_stat and "tau_h" in h_stat:
+                tau_h_eff = max(float(cal.tau_h), float(h_stat["tau_h"]))
+                iqr_eff = max(1.0, float(h_stat.get("iqr", 1.0)))
+                h_excess = max(0.0, (float(h_payload) - tau_h_eff) / iqr_eff)
+            else:
+                h_excess = max(0.0, float(h_payload) - cal.tau_h)
+            logit_prose = -g0 + g1 * h_excess + g2 * js_excess
             s_epist_prose = _sigmoid(cal.platt_a * logit_prose + cal.platt_b)
         else:
             s_epist_prose = 0.0
 
-        s_epist = s_epist_dom if decouple_prose_entropy else max(s_epist_dom, s_epist_prose)
+        # Value-level epistemic score S_epist_val (Capa B.4: parameter values inside <tool_call>)
+        s_epist_val = 0.0
+        if (not routed_to_prose) and out_mod == "tool_xml" and float(h_value) > 0.0:
+            v_stat = cal.modality_h_stats.get("tool_xml")
+            if v_stat and "tau_h" in v_stat:
+                v_tau = max(2.2, float(v_stat["tau_h"]))
+                v_iqr = max(0.35, float(v_stat.get("iqr", 0.5)))
+                v_exc = max(0.0, (float(h_value) - v_tau) / v_iqr)
+                if v_exc > 0.0:
+                    g0, g1, _ = cal.gamma
+                    s_epist_val = _sigmoid(cal.platt_a * (-g0 + g1 * v_exc) + cal.platt_b)
+
+        s_epist = s_epist_dom if decouple_prose_entropy else max(s_epist_dom, s_epist_prose, s_epist_val)
+
+        # Modality-calibrated margin threshold for pure json/code routed to prose
+        if routed_to_prose and in_mod in cal.modality_tau_delta:
+            tau_delta_eff = min(tau_delta_eff, float(cal.modality_tau_delta[in_mod]))
 
         # Aleatoric score S_aleat
         b0, b1, b2 = cal.beta_al
         logit_al = (
             -b0
-            + b1 * max(0.0, cal.tau_delta - delta_g)
+            + b1 * max(0.0, tau_delta_eff - delta_g)
             + b2 * max(0.0, kappa_max - 0.5)
         )
         s_aleat = (1.0 - s_epist) * _sigmoid(logit_al)
 
-        # Mondrian route-conditional threshold for Regime D (k=0 vs k>0 aware)
-        if routed_to_prose:
+        # Hierarchical Mondrian 3D threshold for Regime D (route x modality x k_space)
+        route_grp = "prose" if routed_to_prose else "tool"
+        mod_key_k0 = f"{route_grp}:{in_mod}:k0"
+        mod_key = f"{route_grp}:{in_mod}"
+        if use_k0_space and mod_key_k0 in cal.modality_tau_e:
+            tau_e_eff = float(cal.modality_tau_e[mod_key_k0])
+        elif (not use_k0_space) and mod_key in cal.modality_tau_e:
+            tau_e_eff = float(cal.modality_tau_e[mod_key])
+        elif routed_to_prose:
             if use_k0_space and cal.tau_e_prose_k0 is not None:
                 tau_e_eff = float(cal.tau_e_prose_k0)
             elif cal.tau_e_prose is not None:
@@ -1333,11 +1952,12 @@ class EpistemicDetector:
         # Regime classification (A | B | C | D):
         # Decouple geometric Mondrian gate (s_epist_dom > tau_e_eff) from Stage-6b
         # Prose-Sink readout gate (s_epist_prose > cal.tau_e) so neither scale distorts the other.
-        is_dom_d = s_epist_dom > tau_e_eff
+        is_dom_d = (s_epist_dom > tau_e_eff) or (missing_layer is not None)
         is_prose_sink_d = (not decouple_prose_entropy) and routed_to_prose and (s_epist_prose > float(cal.tau_e))
-        if is_dom_d or is_prose_sink_d:
+        is_val_d = (not decouple_prose_entropy) and (not routed_to_prose) and (s_epist_val > float(cal.tau_e))
+        if is_dom_d or is_prose_sink_d or is_val_d:
             regime = "D"
-        elif (has_router_scores and delta_g < cal.tau_delta) or kappa_max > 0.8 or s_aleat >= 0.55:
+        elif (has_router_scores and delta_g < tau_delta_eff) or kappa_max > 0.8 or s_aleat >= 0.55:
             regime = "C"
         elif int(k_steps_used) == 0:
             regime = "A"
@@ -1370,6 +1990,12 @@ class EpistemicDetector:
             s_aleat=s_aleat,
             calibrated=bool(cal.calibrated),
             tau_e_used=tau_e_eff,
+            missing_layer=missing_layer,
+            input_modality=in_mod,
+            output_modality=out_mod,
+            h_value=float(h_value),
+            h_value_token=str(h_value_token or ""),
+            s_epist_val=float(s_epist_val),
         )
 
 

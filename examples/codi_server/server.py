@@ -48,9 +48,27 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 _USER_TURN_RE = re.compile(r"<\|im_start\|>user\s*\n([\s\S]*?)<\|im_end\|>")
 _ASSISTANT_TURN_RE = re.compile(r"<\|im_start\|>assistant\s*\n([\s\S]*?)<\|im_end\|>")
+_CHATML_ANY_RE = re.compile(r"<\|im_start\|>(?:system|user|assistant)\s*\n?|<\|im_end\|>")
 _FUNC_TAG_RE = re.compile(r"<function=([^>\s]+)>")
 _TOOL_CALL_RE = re.compile(r"<tool_call>([\s\S]*?)</tool_call>")
 _JSON_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
+
+
+def _strip_chatml_user(raw: str) -> str:
+    """Extract clean human user text from a raw prompt string that may contain ChatML control tags."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "<|im_start|>" in s or "<|im_end|>" in s:
+        m_u = _USER_TURN_RE.search(s)
+        if m_u:
+            s = m_u.group(1).strip()
+        else:
+            s = re.sub(r"^[\s\S]*?<\|im_start\|>user\s*\n?", "", s)
+            s = re.sub(r"<\|im_end\|>[\s\S]*$", "", s)
+            s = re.sub(r"<\|im_start\|>assistant[\s\S]*$", "", s)
+        s = _CHATML_ANY_RE.sub("", s).strip()
+    return s
 
 
 def _extract_tool_call_info(text: str) -> tuple[bool, str | None]:
@@ -74,18 +92,26 @@ def _extract_tool_call_info(text: str) -> tuple[bool, str | None]:
 
 def _normalize_sample_entry(item: Any, *, default_source: str) -> dict[str, Any] | None:
     if isinstance(item, str):
-        p = item.strip()
+        p = _strip_chatml_user(item)
         if not p:
             return None
+        st_parsed, _, clean_intent = split_state_and_intent(p)
+        if st_parsed and clean_intent:
+            return {"prompt": clean_intent.strip(), "expected_tool": "", "state": st_parsed, "source": default_source}
         return {"prompt": p, "expected_tool": "", "state": None, "source": default_source}
     if isinstance(item, dict):
-        p = str(item.get("prompt") or item.get("text") or item.get("input") or "").strip()
+        p = _strip_chatml_user(str(item.get("prompt") or item.get("text") or item.get("input") or ""))
         if not p:
             return None
         et = str(item.get("expected_tool") or item.get("tool") or item.get("function") or "").strip()
         st = item.get("state")
         if not isinstance(st, dict):
             st = None
+        st_parsed, _, clean_intent = split_state_and_intent(p)
+        if st_parsed and clean_intent:
+            if st is None:
+                st = st_parsed
+            p = clean_intent.strip()
         src = str(item.get("source") or default_source).strip() or default_source
         return {"prompt": p, "expected_tool": et, "state": st, "source": src}
     return None
@@ -179,6 +205,7 @@ def _parse_jsonl_row(row: dict[str, Any]) -> tuple[str, str, dict[str, Any] | No
     row_branch = str(
         row.get("branch") or row.get("branch_name") or row.get("domain") or row.get("category") or ""
     ).strip()
+    called_fn = str(row.get("called_function") or "").strip()
     expected_tool = str(row.get("expected_tool") or row.get("tool") or row.get("function") or "").strip()
     state_obj = row.get("state") if isinstance(row.get("state"), dict) else None
     user_raw = ""
@@ -204,12 +231,20 @@ def _parse_jsonl_row(row: dict[str, Any]) -> tuple[str, str, dict[str, Any] | No
                 assistant_raw = content
     else:
         user_raw = str(row.get("prompt") or row.get("input") or row.get("query") or "").strip()
-        assistant_raw = str(row.get("response") or row.get("output") or "").strip()
+        assistant_raw = str(row.get("completion") or row.get("response") or row.get("output") or "").strip()
 
-    if not expected_tool and assistant_raw:
+    user_raw = _strip_chatml_user(user_raw)
+
+    if called_fn == "ask_clarification":
+        expected_tool = "ask_clarification"
+    elif not expected_tool and assistant_raw:
         _, fn_name = _extract_tool_call_info(assistant_raw)
         if fn_name:
             expected_tool = fn_name
+    elif assistant_raw and expected_tool:
+        _, fn_name = _extract_tool_call_info(assistant_raw)
+        if fn_name == "ask_clarification":
+            expected_tool = "ask_clarification"
 
     if user_raw:
         st_parsed, _, clean_intent = split_state_and_intent(user_raw)
@@ -263,7 +298,9 @@ def _extract_from_split_jsonl(
 
         by_tool: dict[str, dict[str, Any]] = {}
         extras: list[dict[str, Any]] = []
+        clarifications: list[dict[str, Any]] = []
         seen_prompts: set[str] = set()
+        target_real_tools = {t for t in tool_set if t != "ask_clarification"}
         try:
             with cand.open("r", encoding="utf-8", errors="replace") as fh:
                 for idx, line in enumerate(fh):
@@ -293,12 +330,19 @@ def _extract_from_split_jsonl(
                         "state": st_obj,
                         "source": f"jsonl:{cand.name}",
                     }
+                    if exp_tool == "ask_clarification":
+                        if len(clarifications) < max_items:
+                            clarifications.append(entry)
+                        continue
                     cat_key = exp_tool or f"__cat_{len(by_tool)}"
                     if cat_key not in by_tool:
                         by_tool[cat_key] = entry
                     else:
-                        extras.append(entry)
-                    if len(by_tool) >= max_items:
+                        if len(extras) < max_items:
+                            extras.append(entry)
+                    if target_real_tools and target_real_tools.issubset(by_tool.keys()) and len(by_tool) >= min(max_items, len(target_real_tools)):
+                        break
+                    if not target_real_tools and len(by_tool) >= max_items:
                         break
         except Exception:
             continue
@@ -306,6 +350,8 @@ def _extract_from_split_jsonl(
         picked = list(by_tool.values())[:max_items]
         if len(picked) < max_items and extras:
             picked.extend(extras[: max_items - len(picked)])
+        if len(picked) < max_items and clarifications:
+            picked.extend(clarifications[: max_items - len(picked)])
         if picked:
             return picked
     return []

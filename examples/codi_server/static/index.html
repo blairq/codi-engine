@@ -970,7 +970,7 @@
       det.className = `ep-details${urgent ? ' open' : ''}`;
       det.innerHTML = `
         <div class="ep-bar-head">
-          <span>Riesgo epistémico <strong class="num">${f(sEp)}</strong> (dom ${f(ep.s_epist_dom)} · prosa ${f(ep.s_epist_prose)})</span>
+          <span>Riesgo epistémico <strong class="num">${f(sEp)}</strong> (dom ${f(ep.s_epist_dom)} · prosa ${f(ep.s_epist_prose)}${ep.s_epist_val > 0 ? ` · val ${f(ep.s_epist_val)}` : ''})${ep.input_modality ? ` · <span class="num" style="color:var(--text-3)">${escapeHtml(ep.input_modality)}→${escapeHtml(ep.output_modality || ep.input_modality)}</span>` : ''}${ep.missing_layer ? ` · <strong style="color:var(--danger)">Capa apagada/bloqueada: ${escapeHtml(ep.missing_layer)}</strong>` : ''}</span>
           <span class="num" style="color:var(--text-3)">umbral τₑ=${f(tau)} · ${ep.calibrated ? 'Mondrian calibrado' : 'bootstrap'}</span>
         </div>
         <div class="ep-bar-track" title="Riesgo S_epist frente al umbral conforme τ_e">
@@ -983,7 +983,7 @@
           <div class="ep-m"><span class="k">s_max / cota T₂</span><span class="v">${f(ep.s_max, 2)} / ${f(ep.t2_bound, 2)}</span></div>
           <div class="ep-m"><span class="k">Margen Δg / aleat</span><span class="v">${f(ep.delta_g, 2)} / ${f(ep.s_aleat, 2)}</span></div>
           <div class="ep-m"><span class="k">ρ_max / κ_max</span><span class="v">${f(ep.rho_max, 2)} / ${f(ep.kappa_max, 2)}</span></div>
-          <div class="ep-m"><span class="k">H_payload</span><span class="v">${f(ep.h_payload, 2)}${ep.h_payload_token ? ` (${escapeHtml(ep.h_payload_token)})` : ''}</span></div>
+          <div class="ep-m"><span class="k">H_payload${ep.h_value > 0 ? ' / H_val' : ''}</span><span class="v">${f(ep.h_payload, 2)}${ep.h_value > 0 ? ` / ${f(ep.h_value, 2)}` : ''}${ep.h_payload_token ? ` (${escapeHtml(ep.h_payload_token)})` : ''}</span></div>
         </div>
         <div class="ep-traj">
           <span>δ: ${escapeHtml(deltas)}</span>
@@ -1328,11 +1328,21 @@
       const hint = layer.loaded ? '' : `<div class="lp-hint">${know
         ? 'Capa apagada: probá las mismas preguntas para ver que el modelo pierde el conocimiento especializado.'
         : 'Capa apagada: probá las mismas preguntas para ver que ya no dispara tool calling.'}</div>`;
+      const cleanSamplePrompt = (raw) => {
+        let s = String(raw || '').trim();
+        if (s.includes('<|im_start|>') || s.includes('<|im_end|>')) {
+          const m = s.match(/<\|im_start\|>user\s*\n([\s\S]*?)<\|im_end\|>/);
+          s = m ? m[1].trim() : s.replace(/^[\s\S]*?<\|im_start\|>user\s*\n?/, '').replace(/<\|im_end\|>[\s\S]*$/, '').replace(/<\|im_start\|>assistant[\s\S]*$/, '');
+          s = s.replace(/<\|im_start\|>(?:system|user|assistant)\s*\n?|<\|im_end\|>/g, '').trim();
+        }
+        return s;
+      };
       const chips = (layer.prompts || []).slice(0, 8).map((sp, idx) => {
+        const cleanQ = cleanSamplePrompt(sp.prompt);
         const tool = sp.expected_tool ? `<span class="lp-chip-tool">${escapeHtml(sp.expected_tool)}</span>` : '';
         const st = sp.state && Object.keys(sp.state).length ? `<span class="lp-chip-state" title="Incluye estado de muestra">+estado</span>` : '';
         return `<div class="lp-chip">
-          <button type="button" class="lp-chip-send" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Enviar esta pregunta"${S.busy ? ' disabled' : ''}><span class="q">${escapeHtml(sp.prompt)}</span>${st}${tool}</button>
+          <button type="button" class="lp-chip-send" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Enviar esta pregunta"${S.busy ? ' disabled' : ''}><span class="q">${escapeHtml(cleanQ)}</span>${st}${tool}</button>
           <button type="button" class="lp-chip-cmp" data-layer="${escapeHtml(layer.name)}" data-idx="${idx}" title="Comparar ON vs OFF con esta pregunta"${S.busy ? ' disabled' : ''}>${ico('scale', 'i-sm')}ON/OFF</button>
         </div>`;
       }).join('');
@@ -1481,7 +1491,8 @@
       if (!resp.ok) return;
       const payload = await resp.json();
       const dp = $('disableProseChk');
-      if (dp && payload.router_config && document.activeElement !== dp) dp.checked = Boolean(payload.router_config.disable_prose);
+      const noProseNow = Boolean(payload.router_config?.disable_prose);
+      if (dp && payload.router_config && document.activeElement !== dp) dp.checked = noProseNow;
       const packs = payload.data || [];
       S.activePacks = packs.map(p => p.branch_name);
       const catalog = payload.catalog || packs.map(p => ({
@@ -1493,7 +1504,8 @@
       for (const it of catalog) S.catalog.set(it.name, it);
       syncPinned(catalog);
       $('ttPacksCount').textContent = `${packs.length}/${catalog.length}`;
-      $('activeLayersLbl').textContent = packs.length ? `· ${packs.length} capa${packs.length > 1 ? 's' : ''} activa${packs.length > 1 ? 's' : ''}` : '· solo modelo base';
+      const baseLbl = packs.length ? `· ${packs.length} capa${packs.length > 1 ? 's' : ''} activa${packs.length > 1 ? 's' : ''}` : '· solo modelo base';
+      $('activeLayersLbl').textContent = noProseNow ? `${baseLbl} · solo tools (prosa bloqueada)` : baseLbl;
       const sig = JSON.stringify(catalog.map(c => [c.name, c.loaded, c.pack_id, c.lora_rank_max, (c.sample_prompts || []).length, c.parent_branch]));
       if (force || sig !== S.rackSig) { S.rackSig = sig; renderRack(catalog); }
       renderLayerPromptsPanel(force);
@@ -1618,6 +1630,7 @@
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) { disableProseChk.checked = !disableProseChk.checked; setStatus(`Error: ${data.error?.message || resp.statusText}`, 'err'); return; }
       setStatus(disableProseChk.checked ? 'Prosa bloqueada: solo herramientas' : 'Prosa habilitada', disableProseChk.checked ? 'warn' : 'ok');
+      await refreshToolpacks(false);
     } finally { disableProseChk.disabled = false; }
   });
 
