@@ -11,6 +11,7 @@ struct CapiBridge {
     static bool run_codi_graph(Engine& e, uint32_t k, uint32_t* out_tok);
     static bool decode_step_graph(Engine& e, uint32_t in_tok, uint32_t* out_tok);
     static size_t copy_last_logits(Engine& e, float* out, size_t max_n);
+    static bool get_last_logit_entropy(Engine& e, float* out_entropy, float* out_logit_max, int* out_has_nan_inf);
     static void fill_info(Engine& e, codi_model_info_t* info);
     static size_t eval_logits(Engine& e, const uint32_t* ids, size_t n, int run_codi,
                               int use_prefix_snap, float* out, size_t max_n);
@@ -19,6 +20,9 @@ struct CapiBridge {
                               uint32_t* out_tokens, size_t* out_n_accepted);
     static bool set_max_slots(Engine& e, uint32_t max_slots);
     static uint32_t get_max_slots(Engine& e);
+    static bool set_max_context(Engine& e, uint32_t max_context);
+    static uint32_t get_max_context(Engine& e);
+    static bool get_vram_info(Engine& e, uint64_t* out_free_bytes, uint64_t* out_total_bytes);
     static bool reset_slot(Engine& e, uint32_t slot_id, int restore_prefix_snapshot);
     static bool prefill_slot(Engine& e, uint32_t slot_id, const uint32_t* token_ids, size_t num_tokens);
     static bool run_codi_batch(Engine& e, const uint32_t* slot_ids, size_t batch_size,
@@ -138,6 +142,14 @@ size_t codi_engine_copy_last_logits(codi_engine_t* eng, float* out_logits, size_
     return codi::CapiBridge::copy_last_logits(*eng->engine, out_logits, max_logits);
 }
 
+int codi_engine_get_last_logit_entropy(codi_engine_t* eng,
+                                       float* out_entropy,
+                                       float* out_logit_max,
+                                       int* out_has_nan_inf) {
+    if (!eng) return -1;
+    return codi::CapiBridge::get_last_logit_entropy(*eng->engine, out_entropy, out_logit_max, out_has_nan_inf) ? 0 : -1;
+}
+
 void codi_engine_hibernate(codi_engine_t* eng) {
     if (eng) eng->engine->hibernate();
 }
@@ -178,6 +190,21 @@ int codi_engine_set_max_slots(codi_engine_t* eng, uint32_t max_slots) {
 uint32_t codi_engine_get_max_slots(codi_engine_t* eng) {
     if (!eng) return 0;
     return codi::CapiBridge::get_max_slots(*eng->engine);
+}
+
+int codi_engine_set_max_context(codi_engine_t* eng, uint32_t max_context) {
+    if (!eng) return -1;
+    return codi::CapiBridge::set_max_context(*eng->engine, max_context) ? 0 : -1;
+}
+
+uint32_t codi_engine_get_max_context(codi_engine_t* eng) {
+    if (!eng) return 0;
+    return codi::CapiBridge::get_max_context(*eng->engine);
+}
+
+int codi_engine_get_vram_info(codi_engine_t* eng, uint64_t* out_free_bytes, uint64_t* out_total_bytes) {
+    if (!eng) return -1;
+    return codi::CapiBridge::get_vram_info(*eng->engine, out_free_bytes, out_total_bytes) ? 0 : -1;
 }
 
 int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot) {

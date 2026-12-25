@@ -1087,6 +1087,47 @@ class TestEpistemicServerE2E(unittest.TestCase):
         self.assertEqual(allowed_chars, {"c"})
         self.assertNotIn("v", allowed_chars)
 
+        # Parameter exclusion: once `service` is emitted, `<parameter=` must only allow `e` (`environment`), not `s`
+        txt_after_one = (
+            "<tool_call>\n<function=devops_check_health>\n"
+            "<parameter=service>auth</parameter>\n<parameter="
+        )
+        allowed_p2 = sc.get_allowed_orig_tokens(txt_after_one)
+        self.assertIsNotNone(allowed_p2)
+        assert allowed_p2 is not None
+        self.assertEqual({tok.decode([tid]) for tid in allowed_p2}, {"e"})
+
+        # Parameter values remain completely unconstrained
+        txt_in_val = (
+            "<tool_call>\n<function=devops_check_health>\n"
+            "<parameter=service>auth</parameter>\n<parameter=environment>stag"
+        )
+        self.assertIsNone(sc.get_allowed_orig_tokens(txt_in_val))
+
+        # Forced close: once ALL valid parameters are emitted & closed, constrain to `</function>\n</tool_call>`
+        txt_all_done = (
+            "<tool_call>\n<function=devops_check_health>\n"
+            "<parameter=service>auth</parameter>\n"
+            "<parameter=environment>staging</parameter>"
+        )
+        allowed_close = sc.get_allowed_orig_tokens(txt_all_done)
+        self.assertIsNotNone(allowed_close)
+        assert allowed_close is not None
+        self.assertEqual({tok.decode([tid]) for tid in allowed_close}, {"\n", "<"})
+
+        # After `\n<`, must force `/` (for `</function>`), NEVER `p` (`<parameter=`)
+        allowed_slash = sc.get_allowed_orig_tokens(txt_all_done + "\n<")
+        self.assertIsNotNone(allowed_slash)
+        assert allowed_slash is not None
+        self.assertEqual({tok.decode([tid]) for tid in allowed_slash}, {"/"})
+
+        # Zero-parameter tool closes immediately after `<function=ping>`
+        sc0 = ToolSchemaConstrainer(tok, act_to_orig, [{"tools": [{"name": "ping", "parameters": []}]}])
+        allowed_z = sc0.get_allowed_orig_tokens("<tool_call>\n<function=ping>\n<")
+        self.assertIsNotNone(allowed_z)
+        assert allowed_z is not None
+        self.assertEqual({tok.decode([tid]) for tid in allowed_z}, {"/"})
+
 
 def main() -> int:
     loader = unittest.TestLoader()

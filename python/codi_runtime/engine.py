@@ -312,9 +312,9 @@ class ToolSpecTrie:
             trie.add_sequence(seq1, weight=5)
 
         for prm in sorted(param_names):
-            seqp = tok.encode(f"<parameter={prm}>\n", add_special_tokens=False)
+            seqp = tok.encode(f"<parameter={prm}>", add_special_tokens=False)
             trie.add_sequence(seqp, weight=5)
-            seqp2 = tok.encode("\n</parameter>\n</function>\n</tool_call>", add_special_tokens=False) + end_tok
+            seqp2 = tok.encode("</parameter>\n</function>\n</tool_call>", add_special_tokens=False) + end_tok
             trie.add_sequence(seqp2, weight=10)
 
         return trie
@@ -358,22 +358,35 @@ class ToolSpecTrie:
             if not isinstance(tool, dict):
                 continue
             fn = str(tool.get("name") or "").strip()
+            raw_params = tool.get("parameters") if "parameters" in tool else tool.get("params", [])
+            params = [str(p).strip() for p in (raw_params or []) if str(p).strip()]
             if fn:
-                seq0 = tok.encode(
-                    f"<tool_call>\n<function={fn}>\n</function>\n</tool_call>",
-                    add_special_tokens=False,
-                ) + end_tok
-                trie.add_sequence(seq0, weight=5)
-                seq1 = tok.encode(f"<tool_call>\n<function={fn}>\n<parameter=", add_special_tokens=False)
-                trie.add_sequence(seq1, weight=5)
-            for prm in tool.get("parameters") or []:
-                p_name = str(prm).strip()
-                if not p_name:
-                    continue
-                seqp = tok.encode(f"<parameter={p_name}>\n", add_special_tokens=False)
-                trie.add_sequence(seqp, weight=5)
-                seqp2 = tok.encode("\n</parameter>\n</function>\n</tool_call>", add_special_tokens=False) + end_tok
-                trie.add_sequence(seqp2, weight=10)
+                if not params:
+                    seq0 = tok.encode(
+                        f"<tool_call>\n<function={fn}>\n</function>\n</tool_call>",
+                        add_special_tokens=False,
+                    ) + end_tok
+                    trie.add_sequence(seq0, weight=10)
+                else:
+                    seq1 = tok.encode(
+                        f"<tool_call>\n<function={fn}>\n<parameter={params[0]}>",
+                        add_special_tokens=False,
+                    )
+                    trie.add_sequence(seq1, weight=10)
+                    for idx_p, p_name in enumerate(params):
+                        seqp = tok.encode(f"<parameter={p_name}>", add_special_tokens=False)
+                        trie.add_sequence(seqp, weight=5)
+                        if idx_p + 1 < len(params):
+                            seq_next = tok.encode(
+                                f"</parameter>\n<parameter={params[idx_p + 1]}>",
+                                add_special_tokens=False,
+                            )
+                            trie.add_sequence(seq_next, weight=6)
+                    seq_close = tok.encode(
+                        "</parameter>\n</function>\n</tool_call>",
+                        add_special_tokens=False,
+                    ) + end_tok
+                    trie.add_sequence(seq_close, weight=10)
 
         return trie
 
@@ -606,6 +619,27 @@ class _MockTokenizer:
         return "".join(out)
 
 
+def get_host_ram_info() -> dict[str, int]:
+    """Read host RAM stats (MiB) from /proc/meminfo on Linux; returns 0s on other OS."""
+    total_kb = 0
+    avail_kb = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb and avail_kb:
+                    break
+    except Exception:
+        pass
+    return {
+        "ram_total_mb": total_kb // 1024,
+        "ram_available_mb": avail_kb // 1024,
+    }
+
+
 class CodiRuntime:
     """High-level runtime managing native CODI library, tokenizer, prefix snapshot and slots."""
 
@@ -618,6 +652,8 @@ class CodiRuntime:
         device_index: int = 0,
         threads: int = 16,
         max_slots: int = 8,
+        max_context: int = 4096,
+        vram_reserve_mb: int = 1536,
         enable_trie: bool = True,
         mtp_path: str | Path | None = None,
         codi_k_override: int | None = None,
@@ -633,6 +669,8 @@ class CodiRuntime:
         self.device_index = int(device_index)
         self.threads = int(threads)
         self._requested_max_slots = max(1, int(max_slots))
+        self._requested_max_context = max(512, min(32768, int(max_context)))
+        self._requested_vram_reserve_mb = max(128, min(8192, int(vram_reserve_mb)))
 
         self._lib: ctypes.CDLL | None = None
         self._handle: int | None = None
@@ -682,6 +720,13 @@ class CodiRuntime:
         if not self.model_path or not self.model_path.is_file():
             raise FileNotFoundError(f"Modelo .bacodi no encontrado: {model_path!r}")
 
+        ram_info = get_host_ram_info()
+        if ram_info["ram_total_mb"] > 0 and ram_info["ram_available_mb"] < 1024:
+            raise MemoryError(
+                f"Host RAM demasiado baja ({ram_info['ram_available_mb']} MiB disponibles, "
+                f"mínimo 1024 MiB) para abrir {self.model_path}"
+            )
+
         self._load_native(backend=backend, lib_path=Path(lib_path) if lib_path else None)
         self._load_active_vocab()
         self._load_prefix_text()
@@ -729,30 +774,44 @@ class CodiRuntime:
                 )
 
         errors: list[str] = []
-        for bname, path in candidates:
-            try:
-                lib = ctypes.CDLL(str(path))
-                self._bind_signatures(lib)
-                err_buf = ctypes.create_string_buffer(512)
-                dev = -1 if bname == "vulkan" and self.device_index == 0 else self.device_index
-                handle = lib.codi_engine_open(
-                    str(self.model_path).encode("utf-8"),
-                    ctypes.c_int32(dev),
-                    err_buf,
-                    ctypes.c_size_t(len(err_buf)),
-                )
-                if not handle:
-                    msg = err_buf.value.decode("utf-8", errors="replace")
-                    errors.append(f"{bname} ({path.name}): {msg}")
-                    continue
+        old_ctx_env = os.environ.get("CODI_MAX_CONTEXT")
+        old_res_env = os.environ.get("CODI_VRAM_RESERVE_MB")
+        os.environ["CODI_MAX_CONTEXT"] = str(self._requested_max_context)
+        os.environ["CODI_VRAM_RESERVE_MB"] = str(self._requested_vram_reserve_mb)
+        try:
+            for bname, path in candidates:
+                try:
+                    lib = ctypes.CDLL(str(path))
+                    self._bind_signatures(lib)
+                    err_buf = ctypes.create_string_buffer(512)
+                    dev = -1 if bname == "vulkan" and self.device_index == 0 else self.device_index
+                    handle = lib.codi_engine_open(
+                        str(self.model_path).encode("utf-8"),
+                        ctypes.c_int32(dev),
+                        err_buf,
+                        ctypes.c_size_t(len(err_buf)),
+                    )
+                    if not handle:
+                        msg = err_buf.value.decode("utf-8", errors="replace")
+                        errors.append(f"{bname} ({path.name}): {msg}")
+                        continue
 
-                self._lib = lib
-                self._handle = handle
-                self.lib_path = path
-                self.backend_name = bname
-                break
-            except Exception as exc:
-                errors.append(f"{bname} ({path.name}): {exc}")
+                    self._lib = lib
+                    self._handle = handle
+                    self.lib_path = path
+                    self.backend_name = bname
+                    break
+                except Exception as exc:
+                    errors.append(f"{bname} ({path.name}): {exc}")
+        finally:
+            if old_ctx_env is None:
+                os.environ.pop("CODI_MAX_CONTEXT", None)
+            else:
+                os.environ["CODI_MAX_CONTEXT"] = old_ctx_env
+            if old_res_env is None:
+                os.environ.pop("CODI_VRAM_RESERVE_MB", None)
+            else:
+                os.environ["CODI_VRAM_RESERVE_MB"] = old_res_env
 
         if not self._handle or not self._lib:
             raise RuntimeError("Falló la apertura del motor nativo:\n  - " + "\n  - ".join(errors))
@@ -765,6 +824,7 @@ class CodiRuntime:
 
         self.has_verify_tokens = hasattr(self._lib, "codi_engine_verify_tokens")
         self._has_copy_last_logits = hasattr(self._lib, "codi_engine_copy_last_logits")
+        self._has_gpu_logit_entropy = hasattr(self._lib, "codi_engine_get_last_logit_entropy")
         self.has_toolpacks = (
             hasattr(self._lib, "codi_engine_load_toolpack")
             and hasattr(self._lib, "codi_engine_unload_toolpack")
@@ -871,6 +931,22 @@ class CodiRuntime:
             L.codi_engine_get_max_slots.argtypes = [ctypes.c_void_p]
             L.codi_engine_get_max_slots.restype = ctypes.c_uint32
 
+        if hasattr(L, "codi_engine_set_max_context"):
+            L.codi_engine_set_max_context.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            L.codi_engine_set_max_context.restype = ctypes.c_int
+
+        if hasattr(L, "codi_engine_get_max_context"):
+            L.codi_engine_get_max_context.argtypes = [ctypes.c_void_p]
+            L.codi_engine_get_max_context.restype = ctypes.c_uint32
+
+        if hasattr(L, "codi_engine_get_vram_info"):
+            L.codi_engine_get_vram_info.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            L.codi_engine_get_vram_info.restype = ctypes.c_int
+
         if hasattr(L, "codi_engine_reset_slot"):
             L.codi_engine_reset_slot.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
             L.codi_engine_reset_slot.restype = ctypes.c_int
@@ -901,6 +977,15 @@ class CodiRuntime:
                 ctypes.c_size_t,
             ]
             L.codi_engine_copy_last_logits.restype = ctypes.c_size_t
+
+        if hasattr(L, "codi_engine_get_last_logit_entropy"):
+            L.codi_engine_get_last_logit_entropy.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            L.codi_engine_get_last_logit_entropy.restype = ctypes.c_int
 
         if hasattr(L, "codi_engine_decode_batch"):
             L.codi_engine_decode_batch.argtypes = [
@@ -1108,12 +1193,62 @@ class CodiRuntime:
     def __exit__(self, *args: object) -> None:
         self.close()
 
+    def get_max_context(self) -> int:
+        if self.mock or not self._lib or not self._handle:
+            return int(self._requested_max_context)
+        if hasattr(self._lib, "codi_engine_get_max_context"):
+            return int(self._lib.codi_engine_get_max_context(self._handle))
+        return int(self._requested_max_context)
+
+    def set_max_context(self, max_context: int) -> int:
+        val = max(512, min(32768, int(max_context)))
+        self._requested_max_context = val
+        if self.mock or not self._lib or not self._handle:
+            return val
+        if hasattr(self._lib, "codi_engine_set_max_context"):
+            rc = self._lib.codi_engine_set_max_context(self._handle, ctypes.c_uint32(val))
+            if rc != 0:
+                raise RuntimeError(f"codi_engine_set_max_context({val}) failed")
+            self._lib.codi_engine_get_info(self._handle, ctypes.byref(self.info))
+            return self.get_max_context()
+        return val
+
+    def get_vram_info(self) -> tuple[int, int]:
+        if self.mock or not self._lib or not self._handle:
+            return (0, 0)
+        if not hasattr(self._lib, "codi_engine_get_vram_info"):
+            return (0, 0)
+        free_b = ctypes.c_uint64(0)
+        total_b = ctypes.c_uint64(0)
+        rc = self._lib.codi_engine_get_vram_info(self._handle, ctypes.byref(free_b), ctypes.byref(total_b))
+        if rc != 0:
+            return (0, 0)
+        return (int(free_b.value), int(total_b.value))
+
+    def get_system_memory_info(self) -> dict[str, int]:
+        free_b, total_b = self.get_vram_info()
+        ram = get_host_ram_info()
+        vram_free_mb = free_b // (1024 * 1024)
+        vram_total_mb = total_b // (1024 * 1024)
+        vram_used_mb = max(0, vram_total_mb - vram_free_mb) if vram_total_mb > 0 else 0
+        return {
+            "vram_free_mb": vram_free_mb,
+            "vram_total_mb": vram_total_mb,
+            "vram_used_mb": vram_used_mb,
+            "vram_weights_mb": int(self.info.vram_weights_bytes) // (1024 * 1024),
+            "vram_state_mb": int(self.info.vram_state_bytes) // (1024 * 1024),
+            "ram_available_mb": ram["ram_available_mb"],
+            "ram_total_mb": ram["ram_total_mb"],
+        }
+
     def hardware_info(self) -> dict[str, Any]:
+        mem = self.get_system_memory_info()
         return {
             "backend": self.backend_name,
             "library": str(self.lib_path.name) if self.lib_path else ("mock" if self.mock else "unknown"),
             "model": self.model_name,
             "max_slots": self.max_slots,
+            "max_context": self.get_max_context(),
             "level2_batching": self.supports_level2,
             "trie_enabled": self.trie is not None,
             "mtp_enabled": self.has_mtp,
@@ -1124,6 +1259,11 @@ class CodiRuntime:
             "hidden_size": int(self.info.hidden_size),
             "vram_weights_bytes": int(self.info.vram_weights_bytes),
             "vram_state_bytes": int(self.info.vram_state_bytes),
+            "vram_free_mb": mem["vram_free_mb"],
+            "vram_total_mb": mem["vram_total_mb"],
+            "vram_used_mb": mem["vram_used_mb"],
+            "ram_available_mb": mem["ram_available_mb"],
+            "ram_total_mb": mem["ram_total_mb"],
             "toolpacks_supported": self.has_toolpacks,
             "loaded_toolpacks": len(self.list_toolpacks()) if self.has_toolpacks else 0,
             "mock": self.mock,
@@ -1856,6 +1996,30 @@ class CodiRuntime:
             self._epistemic_detector = EpistemicDetector(cal)
             return self._epistemic_detector
         return None
+
+    def compute_last_logit_entropy(self) -> float | None:
+        """Fast GPU-native exact Shannon entropy (nats) of last logits (< 25 us, 0 PCIe logits copy)."""
+        if self.mock or not self._lib or not self._handle:
+            return None
+        if getattr(self, "_has_gpu_logit_entropy", False):
+            try:
+                ent = ctypes.c_float(0.0)
+                lmax = ctypes.c_float(0.0)
+                has_nan = ctypes.c_int(0)
+                rc = int(
+                    self._lib.codi_engine_get_last_logit_entropy(
+                        self._handle,
+                        ctypes.byref(ent),
+                        ctypes.byref(lmax),
+                        ctypes.byref(has_nan),
+                    )
+                )
+                if rc == 0:
+                    return float(ent.value)
+            except Exception:
+                pass
+        t64 = self.compute_last_logit_top64()
+        return float(t64[0]) if t64 is not None else None
 
     def compute_last_logit_top64(self) -> tuple[float, Any, Any, float] | None:
         """Fast NumPy extraction of `(entropy_nats, top64_ids, top64_probs, tail_prob)` from last logits."""

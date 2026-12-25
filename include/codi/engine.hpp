@@ -23,7 +23,7 @@ struct EngineConfig {
     std::string model_path;              // Ruta al .bacodi / .codi (mapeado zero-copy vía mmap)
     std::string mmproj_path;             // Opcional: proyector visual externo si no viene embebido
     BackendKind backend          = BackendKind::Auto;
-    uint32_t    max_context      = 32768;
+    uint32_t    max_context      = 4096;
     int32_t     codi_steps       = -1;   // -1 = usar codi_k del manifiesto (4); 0 = forzar sin CODI
     bool        enable_trie_spec = true; // Activa especulación determinista M<=8 cuando hay tool_trie
     int32_t     device_index     = 0;    // Índice de dispositivo GPU (p.ej. 0 o 1)

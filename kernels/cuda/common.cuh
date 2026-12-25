@@ -167,7 +167,8 @@ void launch_gdn_fused(
     int conv_kernel,
     int had_out_block,
     float rms_norm_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __half2* d_out_rot_h2_or_null = nullptr);
 
 void launch_gdn_fused_batch(
     const float* d_qkvz_batch,
@@ -239,6 +240,29 @@ void launch_qsa_prep_write(
     bool kv_int8,
     cudaStream_t stream);
 
+void launch_qsa_prep_write_batch(
+    const float* d_qkvg_batch,
+    const float* d_q_norm_w,
+    const float* d_k_norm_w,
+    const int32_t* d_pos_batch,
+    const int32_t* d_prefix_len,
+    float* d_q_work_batch,
+    float* d_gate_batch_or_null,
+    void* d_k_cache,
+    __half* d_k_scales_or_null,
+    void* d_v_cache,
+    __half* d_v_scales_or_null,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    bool attn_output_gate,
+    int rotary_dim,
+    float rope_theta,
+    float rms_norm_eps,
+    int batch_m,
+    bool kv_int8,
+    cudaStream_t stream);
+
 void launch_qsa_prep_write_multislot(
     const float* d_qkvg_batch,
     const float* d_q_norm_w,
@@ -287,7 +311,8 @@ void launch_qsa_decode_and_reduce(
     int head_dim,
     int had_o_block,
     bool kv_int8,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __half2* d_attn_out_h2_or_null = nullptr);
 
 void launch_qsa_prefill_batch(
     const float* d_q_work_batch,
@@ -346,7 +371,8 @@ void launch_mlp_swiglu_had(
     float* d_mlp_act,
     int intermediate_size,
     int had_down_block,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __half2* d_mlp_act_h2_or_null = nullptr);
 
 void launch_mlp_swiglu_had_batch(
     const float* d_gate_up,
@@ -426,6 +452,16 @@ void launch_argmax_deterministic_batch(
     int batch_b,
     cudaStream_t stream);
 
+void launch_logit_entropy_stats(
+    const float* d_logits,
+    float* d_block_max,
+    float* d_block_z,
+    float* d_block_s,
+    uint32_t* d_block_nan,
+    float* d_out_stats,
+    int vocab_size,
+    cudaStream_t stream);
+
 // 7) Super-Kernel LoRA ToolPack (CODITP01) — 0 spills, multi-slot heterogéneo, 100% capturable en CUDA Graph
 struct LoraMatrixPairGpu {
     const __half* A;       // [rank, in_f] FP16 row-major (256B aligned; nullptr si ausente)
@@ -450,6 +486,15 @@ void launch_transpose_fp16(
     int cols,
     cudaStream_t stream);
 
+struct LoraMultiSpec {
+    int n_targets;
+    int target_id[3];
+    int out_f[3];
+    int dst_off[3];
+    int mlp_blk[3];
+    int max_rank[3];
+};
+
 void launch_lora_apply_batch(
     const float* d_x,
     int x_stride,
@@ -468,6 +513,25 @@ void launch_lora_apply_batch(
     int dst_off,
     int mlp_interleave_blk,
     int max_rank,
+    int batch_m,
+    cudaStream_t stream,
+    const __half2* d_x_h2_or_null = nullptr);
+
+void launch_lora_apply_multi_batch(
+    const float* d_x,
+    const __half2* d_x_h2_or_null,
+    int x_stride,
+    float* d_y,
+    int y_stride,
+    const LoraMatrixPairGpu* d_pack_table,
+    const SlotLoraDescGpu* d_slot_lora,
+    const uint32_t* d_slot_ids_or_null,
+    uint32_t fixed_slot_id,
+    float* d_lora_mid_b,
+    int num_layers,
+    int layer_idx,
+    int in_f,
+    const LoraMultiSpec& spec,
     int batch_m,
     cudaStream_t stream);
 

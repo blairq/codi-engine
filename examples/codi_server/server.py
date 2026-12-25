@@ -683,6 +683,11 @@ class CodiRequestHandler(BaseHTTPRequestHandler):
                     "backend": hw["backend"],
                     "model": hw["model"],
                     "max_slots": hw["max_slots"],
+                    "max_context": hw.get("max_context", 4096),
+                    "vram_used_mb": hw.get("vram_used_mb", 0),
+                    "vram_free_mb": hw.get("vram_free_mb", 0),
+                    "vram_total_mb": hw.get("vram_total_mb", 0),
+                    "ram_available_mb": hw.get("ram_available_mb", 0),
                     "level2_batching": hw["level2_batching"],
                     "auth_enabled": bool(self.server.api_key),
                     "mock": hw["mock"],
@@ -1898,7 +1903,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--device", type=int, default=0, help="GPU device index (default: 0)")
     ap.add_argument("--threads", type=int, default=16, help="CPU threads for CPU backend (default: 16)")
-    ap.add_argument("--max-slots", type=int, default=8, help="Max concurrent slots for Continuous Batching (default: 8)")
+    ap.add_argument("--max-slots", type=int, default=4, help="Max concurrent slots for Continuous Batching (default: 4)")
+    ap.add_argument("--max-context", type=int, default=4096, help="Max KV context tokens per slot (default: 4096)")
+    ap.add_argument("--vram-reserve-mb", type=int, default=1536, help="GPU VRAM headroom reserved for other processes in MiB (default: 1536)")
     ap.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument(
@@ -1984,6 +1991,8 @@ def main(argv: list[str] | None = None) -> int:
         device_index=args.device,
         threads=args.threads,
         max_slots=args.max_slots,
+        max_context=args.max_context,
+        vram_reserve_mb=args.vram_reserve_mb,
         enable_trie=not args.no_trie,
         codi_k_override=args.codi_k,
         toolpacks=args.toolpack,

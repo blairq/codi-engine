@@ -9,6 +9,7 @@ __global__ void k_qsa_reduce_gate_had(const float* __restrict__ part_o,
                                       const float* __restrict__ part_ml,
                                       const float* __restrict__ gate_in,
                                       float* __restrict__ attn_out,
+                                      __half2* __restrict__ attn_out_h2,
                                       int head_dim, int had_o_block, bool kv_int8) {
     extern __shared__ float smem[];
     float* s_vec = smem; // [head_dim]
@@ -62,6 +63,9 @@ __global__ void k_qsa_reduce_gate_had(const float* __restrict__ part_o,
     }
 
     attn_out[hq * head_dim + tid] = s_vec[tid];
+    if (attn_out_h2 != nullptr && tid < (head_dim >> 1)) {
+        attn_out_h2[hq * (head_dim >> 1) + tid] = __floats2half2_rn(s_vec[tid * 2], s_vec[tid * 2 + 1]);
+    }
 }
 
 // Variante batcheada: grid = (num_q_heads, batch_m), blockDim.x = head_dim
@@ -127,11 +131,12 @@ __global__ void k_qsa_reduce_gate_had_batch(const float* __restrict__ part_o_bat
 
 void launch_qsa_reduce_gate_had_internal(const float* d_part_o, const float* d_part_ml,
                                          const float* d_gate_or_null, float* d_attn_out,
+                                         __half2* d_attn_out_h2_or_null,
                                          int num_q_heads, int head_dim, int had_o_block,
                                          bool kv_int8, cudaStream_t stream) {
     size_t smem_bytes = static_cast<size_t>(head_dim) * sizeof(float);
     k_qsa_reduce_gate_had<<<num_q_heads, head_dim, smem_bytes, stream>>>(
-        d_part_o, d_part_ml, d_gate_or_null, d_attn_out, head_dim, had_o_block, kv_int8);
+        d_part_o, d_part_ml, d_gate_or_null, d_attn_out, d_attn_out_h2_or_null, head_dim, had_o_block, kv_int8);
 }
 
 void launch_qsa_reduce_gate_had_batch_internal(const float* d_part_o_batch, const float* d_part_ml_batch,

@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 
 _FN_DONE_RE = re.compile(r"<function=([^>\s]+)>")
+_PARAM_DONE_RE = re.compile(r"<parameter=([^>\s]+)>")
 
 
 class ToolSchemaConstrainer:
@@ -54,6 +55,10 @@ class ToolSchemaConstrainer:
             fn: [f"<parameter={p}>" for p in sorted(params)]
             for fn, params in self.fn_params.items()
         }
+        self._close_fn_targets: list[str] = [
+            "\n</function>\n</tool_call>",
+            "</function>\n</tool_call>",
+        ]
 
         # Mapas precomputados prefix -> set[orig_token_id] a partir de la tokenización BPE
         # canónica en contexto completo (O(1) en decode y exacto ante merges BPE).
@@ -68,12 +73,26 @@ class ToolSchemaConstrainer:
             self._index_canonical_target(self._bare_fn_map, tgt, context_prefix="")
 
         self._param_map: dict[str, dict[str, set[int]]] = {}
-        for fn, targets in self._param_targets.items():
+        self._per_param_map: dict[str, dict[str, dict[str, set[int]]]] = {}
+        for fn, params in self.fn_params.items():
             pmap: dict[str, set[int]] = {}
-            for tgt in targets:
-                self._index_canonical_target(pmap, tgt, context_prefix="\n")
-                self._index_canonical_target(pmap, tgt, context_prefix="")
+            per_p: dict[str, dict[str, set[int]]] = {}
+            for p in sorted(params):
+                tgt = f"<parameter={p}>"
+                sub: dict[str, set[int]] = {}
+                self._index_canonical_target(sub, tgt, context_prefix="\n")
+                self._index_canonical_target(sub, tgt, context_prefix="")
+                per_p[p] = sub
+                for k_pfx, v_ids in sub.items():
+                    pmap.setdefault(k_pfx, set()).update(v_ids)
             self._param_map[fn] = pmap
+            self._per_param_map[fn] = per_p
+
+        self._close_fn_map: dict[str, set[int]] = {}
+        for tgt in self._close_fn_targets:
+            self._index_canonical_target(self._close_fn_map, tgt, context_prefix="</parameter>")
+            self._index_canonical_target(self._close_fn_map, tgt, context_prefix=">")
+            self._index_canonical_target(self._close_fn_map, tgt, context_prefix="")
 
     def _index_canonical_target(
         self,
@@ -138,9 +157,12 @@ class ToolSchemaConstrainer:
         return reachable if reachable else None
 
     def get_allowed_orig_tokens(self, generated_text: str) -> set[int] | None:
-        """Si estamos dentro de `<tool_call>...<function=...>` o `<parameter=...>`, retorna el set
-        de orig_ids permitidos; si no, retorna None (0 overhead, usar argmax libre en GPU)."""
+        """Si estamos dentro de `<tool_call>...<function=...>` o `<parameter=...>`, o tras cerrar
+        todos los parámetros válidos de la función actual, retorna el set de orig_ids permitidos;
+        si no, retorna None (0 overhead, usar argmax libre en GPU)."""
         if not self.fn_params:
+            return None
+        if "<tool_call>" not in generated_text and "<function" not in generated_text:
             return None
 
         # 1) Desde `<tool_call>` hasta el cierre `>` de `<function=...>`, usando targets completos
@@ -161,22 +183,67 @@ class ToolSchemaConstrainer:
             if allowed:
                 return allowed
 
-        # 3) Tag abierto `<parameter...` sin `>` (permite también merges `=param` sobre `<parameter`)
+        # 3) Tag abierto `<parameter...` sin `>`: excluir parámetros ya emitidos en la llamada actual
         idx_pr = generated_text.rfind("<parameter")
         if idx_pr >= 0 and ">" not in generated_text[idx_pr:]:
-            fns = _FN_DONE_RE.findall(generated_text[:idx_pr])
-            if not fns:
+            fn_matches = list(_FN_DONE_RE.finditer(generated_text[:idx_pr]))
+            if not fn_matches:
                 return None
-            cur_fn = fns[-1].strip()
-            targets = self._param_targets.get(cur_fn)
-            if not targets:
+            m_fn = fn_matches[-1]
+            cur_fn = m_fn.group(1).strip()
+            fn_body = generated_text[m_fn.end():idx_pr]
+            if "</function>" in fn_body:
+                return None
+            all_params = self.fn_params.get(cur_fn)
+            if not all_params:
+                return None
+            used_params = {p.strip() for p in _PARAM_DONE_RE.findall(fn_body)}
+            remaining = sorted(all_params - used_params)
+            if not remaining:
                 return None
             after_pr = generated_text[idx_pr:]
+            per_p = self._per_param_map.get(cur_fn, {})
+            canon_for_prefix: set[int] = set()
+            for p in remaining:
+                canon_ids = per_p.get(p, {}).get(after_pr)
+                if canon_ids:
+                    canon_for_prefix.update(canon_ids)
+            targets = [f"<parameter={p}>" for p in remaining]
             return self._allowed_for_prefix(
                 after_pr,
-                self._param_map.get(cur_fn, {}),
+                {after_pr: canon_for_prefix} if canon_for_prefix else {},
                 targets,
             )
+
+        # 4) Cierre obligatorio de función cuando TODOS los parámetros válidos ya fueron emitidos
+        #    y cerrados (evita bucles infinitos repitiendo parámetros como service/environment).
+        fn_matches = list(_FN_DONE_RE.finditer(generated_text))
+        if fn_matches:
+            m_fn = fn_matches[-1]
+            fn_body = generated_text[m_fn.end():]
+            if "</tool_call>" not in fn_body:
+                cur_fn = m_fn.group(1).strip()
+                all_params = self.fn_params.get(cur_fn)
+                if all_params is not None:
+                    used_params = {p.strip() for p in _PARAM_DONE_RE.findall(fn_body)}
+                    if not (all_params - used_params):
+                        tail: str | None = None
+                        if not all_params:
+                            tail = fn_body
+                        else:
+                            idx_close_p = fn_body.rfind("</parameter>")
+                            idx_open_p = fn_body.rfind("<parameter=")
+                            if idx_close_p > idx_open_p:
+                                tail = fn_body[idx_close_p + len("</parameter>"):]
+                        if tail is not None and any(
+                            t.startswith(tail) and len(t) > len(tail)
+                            for t in self._close_fn_targets
+                        ):
+                            return self._allowed_for_prefix(
+                                tail,
+                                self._close_fn_map,
+                                self._close_fn_targets,
+                            )
 
         return None
 

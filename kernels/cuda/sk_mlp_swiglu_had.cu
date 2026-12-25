@@ -7,6 +7,7 @@ namespace {
 // grid = (intermediate_size / blk, batch_m), blockDim.x = min(blk, 512)
 __global__ void k_mlp_swiglu_had(const float* __restrict__ gate_up,
                                  float* __restrict__ mlp_act,
+                                 __half2* __restrict__ mlp_act_h2,
                                  int intermediate_size, int blk, bool do_hadamard) {
     extern __shared__ float s_act[];
     int b_idx = blockIdx.x;
@@ -30,6 +31,14 @@ __global__ void k_mlp_swiglu_had(const float* __restrict__ gate_up,
     for (int i = tid; i < blk; i += bdim) {
         out_ptr[i] = s_act[i];
     }
+    if (mlp_act_h2 != nullptr && (blk & 1) == 0) {
+        __half2* out_h2 = mlp_act_h2 + static_cast<size_t>(m_idx) * (intermediate_size >> 1) +
+                          static_cast<size_t>(b_idx) * (blk >> 1);
+        int half_blk = blk >> 1;
+        for (int i = tid; i < half_blk; i += bdim) {
+            out_h2[i] = __floats2half2_rn(s_act[i * 2], s_act[i * 2 + 1]);
+        }
+    }
 }
 
 __global__ void k_silu_mul(const float* __restrict__ gate,
@@ -45,8 +54,17 @@ __global__ void k_silu_mul(const float* __restrict__ gate,
 } // namespace
 
 void launch_mlp_swiglu_had(const float* d_gate_up, float* d_mlp_act,
-                           int intermediate_size, int had_down_block, cudaStream_t stream) {
-    launch_mlp_swiglu_had_batch(d_gate_up, d_mlp_act, intermediate_size, had_down_block, 1, stream);
+                           int intermediate_size, int had_down_block, cudaStream_t stream,
+                           __half2* d_mlp_act_h2_or_null) {
+    bool do_had = (had_down_block > 0 && (intermediate_size % had_down_block) == 0);
+    int blk = do_had ? had_down_block : intermediate_size;
+    int n_blk = intermediate_size / blk;
+    int threads = (blk < 512) ? blk : 512;
+    if (threads < 32) threads = 32;
+    size_t smem_bytes = static_cast<size_t>(blk) * sizeof(float);
+    dim3 grid(n_blk, 1);
+    k_mlp_swiglu_had<<<grid, threads, smem_bytes, stream>>>(
+        d_gate_up, d_mlp_act, d_mlp_act_h2_or_null, intermediate_size, blk, do_had);
 }
 
 void launch_mlp_swiglu_had_batch(const float* d_gate_up, float* d_mlp_act,
@@ -58,7 +76,8 @@ void launch_mlp_swiglu_had_batch(const float* d_gate_up, float* d_mlp_act,
     if (threads < 32) threads = 32;
     size_t smem_bytes = static_cast<size_t>(blk) * sizeof(float);
     dim3 grid(n_blk, batch_m);
-    k_mlp_swiglu_had<<<grid, threads, smem_bytes, stream>>>(d_gate_up, d_mlp_act, intermediate_size, blk, do_had);
+    k_mlp_swiglu_had<<<grid, threads, smem_bytes, stream>>>(
+        d_gate_up, d_mlp_act, nullptr, intermediate_size, blk, do_had);
 }
 
 void launch_silu_mul(const float* d_gate, const float* d_up, float* d_out, int n, cudaStream_t stream) {

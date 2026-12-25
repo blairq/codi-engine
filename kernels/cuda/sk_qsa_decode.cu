@@ -527,6 +527,7 @@ void launch_qsa_reduce_gate_had_internal(
     const float* d_part_ml,
     const float* d_gate_or_null,
     float* d_attn_out,
+    __half2* d_attn_out_h2_or_null,
     int num_q_heads,
     int head_dim,
     int had_o_block,
@@ -554,7 +555,7 @@ void launch_qsa_decode_and_reduce(const float* d_q_work, const float* d_gate_or_
                                    float* d_part_o, float* d_part_ml,
                                    float* d_attn_out, int num_q_heads, int num_kv_heads,
                                    int head_dim, int had_o_block, bool kv_int8,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, __half2* d_attn_out_h2_or_null) {
     dim3 grid(num_q_heads, kQsaNumSplits);
     if (head_dim == 256) {
         k_qsa_decode_splitk_warp<256><<<grid, 32, 0, stream>>>(
@@ -574,7 +575,7 @@ void launch_qsa_decode_and_reduce(const float* d_q_work, const float* d_gate_or_
     }
 
     launch_qsa_reduce_gate_had_internal(
-        d_part_o, d_part_ml, d_gate_or_null, d_attn_out,
+        d_part_o, d_part_ml, d_gate_or_null, d_attn_out, d_attn_out_h2_or_null,
         num_q_heads, head_dim, had_o_block, kv_int8, stream);
 }
 

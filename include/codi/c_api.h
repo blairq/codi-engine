@@ -52,6 +52,12 @@ int codi_engine_decode_step_graph(codi_engine_t* eng, uint32_t in_token_id, uint
 // Copia los últimos logits calculados en VRAM [V_act] hacia host.
 size_t codi_engine_copy_last_logits(codi_engine_t* eng, float* out_logits, size_t max_logits);
 
+// Calcula entropía exacta de Shannon (en nats), máximo logit y detección NaN/Inf directamente en GPU (< 25 us).
+int codi_engine_get_last_logit_entropy(codi_engine_t* eng,
+                                       float* out_entropy,
+                                       float* out_logit_max,
+                                       int* out_has_nan_inf);
+
 void codi_engine_hibernate(codi_engine_t* eng);
 int  codi_engine_wake(codi_engine_t* eng, char* err_buf, size_t err_cap);
 int  codi_engine_is_hibernated(codi_engine_t* eng);
@@ -89,6 +95,13 @@ int codi_engine_verify_tokens(codi_engine_t* eng,
 // los mismos pesos en VRAM/RAM y el mismo snapshot de prefijo.
 int codi_engine_set_max_slots(codi_engine_t* eng, uint32_t max_slots);
 uint32_t codi_engine_get_max_slots(codi_engine_t* eng);
+
+// Configura la capacidad máxima de contexto KV (512..32768) y re-asigna slots si ya están alocados.
+int      codi_engine_set_max_context(codi_engine_t* eng, uint32_t max_context);
+uint32_t codi_engine_get_max_context(codi_engine_t* eng);
+
+// Consulta la memoria VRAM libre y total del dispositivo GPU activo (via cudaMemGetInfo).
+int codi_engine_get_vram_info(codi_engine_t* eng, uint64_t* out_free_bytes, uint64_t* out_total_bytes);
 
 // Resetea un slot específico (0..max_slots-1), restaurando opcionalmente el snapshot de prefijo.
 int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot);

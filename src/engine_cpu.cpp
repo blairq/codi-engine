@@ -6151,6 +6151,25 @@ uint32_t codi_engine_get_max_slots(codi_engine_t* eng) {
     return eng->eng->max_slots;
 }
 
+int codi_engine_set_max_context(codi_engine_t* eng, uint32_t max_context) {
+    if (!eng) return -1;
+    uint32_t clamped = std::max<uint32_t>(512u, std::min<uint32_t>(32768u, max_context));
+    eng->eng->max_ctx = clamped;
+    return 0;
+}
+
+uint32_t codi_engine_get_max_context(codi_engine_t* eng) {
+    if (!eng) return 0;
+    return eng->eng->max_ctx;
+}
+
+int codi_engine_get_vram_info(codi_engine_t* eng, uint64_t* out_free_bytes, uint64_t* out_total_bytes) {
+    if (!eng) return -1;
+    if (out_free_bytes) *out_free_bytes = 0;
+    if (out_total_bytes) *out_total_bytes = 0;
+    return 0;
+}
+
 int codi_engine_reset_slot(codi_engine_t* eng, uint32_t slot_id, int restore_prefix_snapshot) {
     if (!eng) return -1;
     return eng->eng->reset_slot(slot_id, restore_prefix_snapshot != 0) ? 0 : -1;

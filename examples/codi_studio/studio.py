@@ -447,6 +447,9 @@ class ManagedTestServer:
         model_path = str(cfg.get("model") or "")
         tokenizer = str(cfg.get("tokenizer") or "Qwen/Qwen3.5-4B")
         backend = str(cfg.get("backend") or "auto")
+        max_slots = int(cfg.get("max_slots") or 4)
+        max_context = int(cfg.get("max_context") or 4096)
+        vram_reserve_mb = int(cfg.get("vram_reserve_mb") or 1536)
         no_prose = bool(cfg.get("no_prose", False))
         use_mock = bool(cfg.get("mock", False)) or not (model_path and Path(model_path).is_file())
 
@@ -460,6 +463,12 @@ class ManagedTestServer:
             str(port),
             "--api-key",
             api_key,
+            "--max-slots",
+            str(max_slots),
+            "--max-context",
+            str(max_context),
+            "--vram-reserve-mb",
+            str(vram_reserve_mb),
         ]
         if use_mock:
             cmd.append("--mock")
